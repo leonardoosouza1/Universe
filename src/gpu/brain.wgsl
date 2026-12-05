@@ -881,6 +881,11 @@ fn main(
         let dt: f32     = params.dt;
         // PER-CHANNEL τ: the decay rate inherited from the genome, in s⁻¹.
         let d: f32       = buf_tau[being * L1_OUT + i];
+        // "No liquid" (carro-vivo bench, #274): a negative rate is the host's
+        // per-channel bypass sentinel (gpu_evolve ghost_bench::LIQUID_BYPASS_RATE).
+        // The filter output is its input and the channel's state/fatigue are not
+        // written. A genome τ is always a positive rate, so this never fires by default.
+        let liquid_bypass: bool = d < 0.0;
         let decay: f32   = exp(-d * dt);
         // Normalised DC gain — reuses the `decay` already computed, with no extra exp.
         // Steady state: s* = x·G·(1-decay)/(1-decay) = x·G, for any τ.
@@ -920,13 +925,15 @@ fn main(
         // With alpha=0.3 and dt=1/64, fat grows ~0.0047 per tick while |s|=2.0, and
         // reaches 90% of its saturation value in about τ = 1/alpha ≈ 3.3 s ≈ 210 ticks.
         fat = fat + FATIGUE_ALPHA * (abs(s) - fat) * dt;
-        buf_fatigue[fat_base + i] = fat;
+        if !liquid_bypass {
+            buf_fatigue[fat_base + i] = fat;
 
-        // Store the updated state (resident — read again on the next tick)
-        buf_cfc[cfc_base + i] = s;
+            // Store the updated state (resident — read again on the next tick)
+            buf_cfc[cfc_base + i] = s;
+        }
 
-        // filtered = tanh(state) → i8 (cfc.rs:84-85)
-        let cfc_emission = i32(clamp(tanh(s) * 127.0, -127.0, 127.0));
+        // filtered = tanh(state) → i8 (cfc.rs:84-85); bypass: the KAN output itself.
+        let cfc_emission = select(i32(clamp(tanh(s) * 127.0, -127.0, 127.0)), w_kan[i], liquid_bypass);
         w_cfc[i] = select(cfc_emission, 0, output_is_ablated(being, ABLATION_CFC_WORD, i));
 
         // Only tid==0 updates the counter (this avoids a write race)

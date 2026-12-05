@@ -36,6 +36,15 @@ const FLAG_EXCLUSIVE_PEDALS: u32 = 8u;
 // mutation of the brake row moves the applied command (no dead zone). The
 // slow-brain inhibition path stays rectified and is never vetoed by it.
 const FLAG_SIGNED_BRAKE: u32 = 16u;
+// Per-car physics config bit 20 (physics.rs BENCH_PARKED_FLAG): the parked
+// reference R0 of the carro-vivo bench. Applied throttle is forced to 0; the
+// brain still runs and steering/brake/gearbox are untouched.
+const BENCH_PARKED_BIT: u32 = 1048576u;
+// Per-car physics config bit 21 (physics.rs BENCH_STRAIGHT_FLAG): the brainless
+// "straight" reference of the carro-vivo bench (review HIGH-1). Throttle 1, brake 0,
+// wheel centred, no reverse request, no neural shift, starter always requested.
+// The brain still runs; none of its motor rows reaches the body.
+const BENCH_STRAIGHT_BIT: u32 = 2097152u;
 
 fn spline(b: u32, output: u32, x: f32) -> f32 {
   let xc = clamp(x, -DOMAIN, DOMAIN);
@@ -91,15 +100,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     throttle = select(throttle_before_arbitration, 0.0, requested_brake);
     brake_arbitrated = select(0.0, brake_before_gate, requested_brake);
   }
+  if ((bitcast<u32>(physics[pb + 87u]) & BENCH_PARKED_BIT) != 0u) { throttle = 0.0; }
+  let straight = (bitcast<u32>(physics[pb + 87u]) & BENCH_STRAIGHT_BIT) != 0u;
+  if (straight) { throttle = 1.0; brake_arbitrated = 0.0; }
+  let steer_applied = select(steer, 0.0, straight);
+  let reverse_request = select(intent[ib + 8u], 0.0, straight);
+  let shift_up = select(intent[ib + 3u], 0.0, straight);
+  let shift_down = select(intent[ib + 4u], 0.0, straight);
   let brake = select(brake_arbitrated, 0.0, brake_arbitrated <= 0.0 || suppress_low_speed);
-  let filtered = clamp(previous_steer[b] * (1.0 - p.steering_alpha) + steer * p.steering_alpha, -1.0, 1.0);
+  let filtered = clamp(previous_steer[b] * (1.0 - p.steering_alpha) + steer_applied * p.steering_alpha, -1.0, 1.0);
   physics[pb + 51u] = throttle;
   physics[pb + 53u] = filtered;
   physics[pb + 52u] = brake;
   previous_steer[b] = filtered;
   let tr=b*16u;
   trace[tr]=after0;trace[tr+1u]=after1;trace[tr+2u]=after2;
-  trace[tr+3u]=throttle;trace[tr+4u]=steer;trace[tr+5u]=brake_before_gate;
+  trace[tr+3u]=throttle;trace[tr+4u]=steer_applied;trace[tr+5u]=brake_before_gate;
   trace[tr+6u]=speed;trace[tr+7u]=filtered;
   trace[tr+8u]=select(0.0,1.0,suppress_low_speed && brake_before_gate>0.0);
   for(var k=9u;k<16u;k++){trace[tr+k]=0.0;}
@@ -110,7 +126,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let powertrain_v2 = (bitcast<u32>(physics[pb+87u]) & 8192u) != 0u;
   if (powertrain_v2) {
     // Request is overwritten every tick; only body pre can authorize paid cranking.
-    physics[pb+83u] = select(0.0,1.0,intent[ib+9u]>0.5);
+    physics[pb+83u] = select(0.0,1.0,select(intent[ib+9u], 1.0, straight)>0.5);
     trace[tr+9u] = physics[pb+83u];
   }
   // Resident gearbox state mirrors context.rs: automatic thresholds are 85%/30%
@@ -124,13 +140,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let near_stop = speed < 0.5;
     let previous_gear = gs.gear;
     let cranking = powertrain_v2 && physics[pb+58u] > 0.0;
-    if (near_stop && !cranking && intent[ib + 8u] > 0.5) {
+    if (near_stop && !cranking && reverse_request > 0.5) {
       gs.gear = 0u;
-    } else if (near_stop && !cranking && intent[ib + 8u] <= 0.5 && gs.gear == 0u) {
+    } else if (near_stop && !cranking && reverse_request <= 0.5 && gs.gear == 0u) {
       gs.gear = 2u;
     }
     gs.cooldown = max(0.0, gs.cooldown - p.dt);
-    if (gs.cooldown <= 0.0 && !cranking && !(near_stop && intent[ib + 8u] > 0.5)) {
+    if (gs.cooldown <= 0.0 && !cranking && !(near_stop && reverse_request > 0.5)) {
       let engaged = gs.gear >= 2u && speed > 3.5;
       var request: i32 = 0;
       let automatic = !powertrain_v2 || p.gearbox_mode == 1u;
@@ -139,9 +155,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       } else if (automatic && (engaged || powertrain_v2) && rpm < max_rpm * 0.30 && gs.gear > 2u) {
         request = -1;
       } else if (p.gearbox_mode == 2u && (engaged || powertrain_v2)) {
-        if (intent[ib + 3u] > 0.5 && gs.prev_up <= 0.5 && gs.gear < p.gear_cap) {
+        if (shift_up > 0.5 && gs.prev_up <= 0.5 && gs.gear < p.gear_cap) {
           request = 1;
-        } else if (intent[ib + 4u] > 0.5 && gs.prev_down <= 0.5 && gs.gear > 2u) {
+        } else if (shift_down > 0.5 && gs.prev_down <= 0.5 && gs.gear > 2u) {
           request = -1;
         }
       }
@@ -149,8 +165,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         gs.gear = u32(clamp(i32(gs.gear) + request, 2, i32(p.gear_cap)));
         gs.cooldown = 0.35;
       }
-      gs.prev_up = intent[ib + 3u];
-      gs.prev_down = intent[ib + 4u];
+      gs.prev_up = shift_up;
+      gs.prev_down = shift_down;
     }
     if (powertrain_v2 && gs.gear != previous_gear) {
       gs.cooldown = 0.35;

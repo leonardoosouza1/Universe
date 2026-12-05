@@ -2,7 +2,8 @@
 // State is 128 f32/being; genes 16 f32; physics input 92 f32; output 56 f32.
 // One authoritative writer owns energy, water, material, wear, fatigue and temperature.
 
-struct Params { n: u32, _pad: u32, dt: f32, config_flags: u32 }
+// life_flags bit 0 = LIFE_FROZEN (organism.rs): kernel-only, never stored in state.
+struct Params { n: u32, life_flags: u32, dt: f32, config_flags: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read_write> state: array<f32>;
 @group(0) @binding(2) var<storage, read> genes: array<f32>;
@@ -13,6 +14,7 @@ const GENE_STRIDE: u32 = 16u;
 const INPUT_STRIDE: u32 = 92u;
 const OUTPUT_STRIDE: u32 = 56u;
 const DISABLE_OLD_THERMAL: u32 = 256u;
+const LIFE_FROZEN: u32 = 1u;
 
 fn clamp01(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
 fn idx(being: u32, slot: u32) -> u32 { return being * STATE_STRIDE + slot; }
@@ -38,7 +40,7 @@ fn encode_pre(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Reserve basal metabolism first. Aborted crank intervals remain paid.
     let basal_reserve_j = 120.0 * max(0.25,state[s+24u]) * p.dt;
     if (request && stopped && eligible && state[s+29u] > 0.5 && state[s] >= starter_cost_j + basal_reserve_j) {
-      state[s] -= starter_cost_j;
+      if ((p.life_flags & LIFE_FROZEN) == 0u) { state[s] -= starter_cost_j; }
       io[iidx(b,83u)] = 1.0;
     }
   }
@@ -122,18 +124,22 @@ fn encode_post(@builtin(global_invocation_id) gid: vec3<u32>) {
   let damage = clamp01(1.0 - integrity);
 
   let chemical_power = mechanical_power / efficiency;
-  let basal_paid = min(state[s], state[s + 41u] * dt);
-  state[s] -= basal_paid;
+  // Frozen life (bench): the full metabolic cost is computed and reported, never drawn.
+  let frozen = (p.life_flags & LIFE_FROZEN) != 0u;
+  let basal_paid = select(min(state[s], state[s + 41u] * dt), state[s + 41u] * dt, frozen);
+  if (!frozen) { state[s] -= basal_paid; }
   let motion_request = chemical_power * dt;
-  let motion_paid = min(state[s], motion_request);
-  state[s] -= motion_paid;
+  let motion_paid = select(min(state[s], motion_request), motion_request, frozen);
+  if (!frozen) { state[s] -= motion_paid; }
   state[s + 51u] = basal_paid;
   state[s + 52u] = motion_paid;
   state[s + 63u] = max(0.0, motion_request - motion_paid);
   state[s + 3u] += dt;
   let durability = 1.0 + genes[b * GENE_STRIDE + 13u];
+  if (!frozen) {
   state[s + 6u] = clamp01(state[s + 6u] + dt * (crank_torque / max(1.0, state[s + 47u])) * 0.0001 / max(0.25, durability));
   state[s + 7u] = clamp01(state[s + 7u] + dt * speed * 0.00001 / max(0.25, durability));
+  }
 
   let growth_request = dt * state[s + 39u] * (1.0 - state[s + 4u]);
   let growth_energy = growth_request * 1000.0;
@@ -142,13 +148,16 @@ fn encode_post(@builtin(global_invocation_id) gid: vec3<u32>) {
   let water_gate = select(0.0, 1.0, state[s + 1u] > 0.2 * state[s + 35u]);
   let growth_scale = min(temperature_gate * water_gate, min(1.0, min(state[s + 0u] / max(1.0, growth_energy), state[s + 2u] / max(0.001, growth_material))));
   let growth = growth_request * clamp01(growth_scale);
+  // Frozen life keeps development (maturity) on its normal clock but never pays for it.
+  if (!frozen) {
   state[s + 0u] = max(0.0, state[s + 0u] - growth * 1000.0);
   state[s + 2u] = max(0.0, state[s + 2u] - growth * 0.2);
+  }
   state[s + 4u] = clamp01(state[s + 4u] + growth);
   state[s + 12u] += growth * 1000.0;
 
   let resting = speed < 0.25 && torque < 1.0;
-  let repair_request = min(state[s + 6u] + state[s + 7u], dt * state[s + 38u] * (1.0 + genes[b * GENE_STRIDE + 14u]));
+  let repair_request = select(min(state[s + 6u] + state[s + 7u], dt * state[s + 38u] * (1.0 + genes[b * GENE_STRIDE + 14u])), 0.0, frozen);
   let repair_engine = min(state[s + 6u], repair_request * 0.5);
   let repair_tyre = min(state[s + 7u], repair_request - repair_engine);
   let repair_energy = (repair_engine + repair_tyre) * 500.0;
@@ -179,7 +188,7 @@ fn encode_post(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Declared bounded model time scales: 120 s at maximum load to fatigue=1;
   // 60 s of unloaded rest to recover from fatigue=1. Both rates are per second.
   let fatigue_recovery = select(0.0, 1.0 / 60.0, speed < 0.25 && torque < 1.0);
-  state[s + 5u] = clamp01(state[s + 5u] + dt * (fatigue_load / 120.0 - fatigue_recovery));
+  if (!frozen) { state[s + 5u] = clamp01(state[s + 5u] + dt * (fatigue_load / 120.0 - fatigue_recovery)); }
   let water_fraction = clamp01(state[s + 1u] / max(0.001, state[s + 35u]));
   let cooling_coeff = 120.0 * state[s + 37u] * (0.25 + 0.75 * water_fraction) * (1.0 + speed);
   var water_vapor = 0.0;
@@ -190,7 +199,7 @@ fn encode_post(@builtin(global_invocation_id) gid: vec3<u32>) {
   // higher resistance reduces leakage without accidentally clamping it to zero.
   let leak = select(0.0, damage * (1.0 / max(0.25, state[s + 26u])) * 0.001 * dt, damage > 0.0);
   let latent_power = water_vapor * 2260000.0 / max(dt, 0.0001);
-  state[s + 1u] = max(0.0, state[s + 1u] - water_vapor - leak);
+  if (!frozen) { state[s + 1u] = max(0.0, state[s + 1u] - water_vapor - leak); }
 
   // Two-temperature implicit Euler balance. Body heat capacity and oil heat
   // capacity are fixed model coefficients (12 kJ/K and 6 kJ/K); exchange and

@@ -1155,6 +1155,10 @@ pub struct EvoParams {
     pub fly_p_on: f32,
     /// FLY MAP — σ of the LOG-normal step on `gain` and `scale` (`--fly-sigma`, 0.1).
     pub fly_sigma: f32,
+    /// carro-vivo bench (#274, M4): the τ bank does not mutate ("τ travado"). The τ
+    /// draws are still consumed from the stream, so every other block of the child
+    /// is byte-identical to the unlocked operator; only the τ write is skipped.
+    pub freeze_tau: bool,
 }
 
 /// L2 rows with a consumer in the Bevy pipeline (compat for tests and default).
@@ -1207,6 +1211,7 @@ impl Default for EvoParams {
             fly_p_off: 0.05,
             fly_p_on: 0.015,
             fly_sigma: 0.1,
+            freeze_tau: false,
         }
     }
 }
@@ -1781,7 +1786,10 @@ fn evolve_legacy(
         let d_hi = 1.0 / crate::cfc::TAU_MIN_S;
         for d in filho.tau.iter_mut() {
             if rng.f32() < params.p_mutate * 3.0 {
-                *d = (*d * (rng.gauss() * 0.20).exp()).clamp(d_lo, d_hi);
+                let step = (rng.gauss() * 0.20).exp();
+                if !params.freeze_tau {
+                    *d = (*d * step).clamp(d_lo, d_hi);
+                }
             }
         }
         // Sensor bank mutation (SENSORS PHASE) — only when sensor evolution is
@@ -2370,6 +2378,7 @@ mod tests {
             fly_p_off: 0.05,
             fly_p_on: 0.015,
             fly_sigma: 0.1,
+            freeze_tau: false,
         };
         let fitnesses: Vec<f64> = (0..n).map(|i| i as f64).collect();
 
@@ -2410,6 +2419,7 @@ mod tests {
             fly_p_off: 0.05,
             fly_p_on: 0.015,
             fly_sigma: 0.1,
+            freeze_tau: false,
         };
         let fitnesses: Vec<f64> = (0..n).map(|i| i as f64).collect();
 
@@ -2480,6 +2490,7 @@ mod tests {
             fly_p_off: 0.05,
             fly_p_on: 0.015,
             fly_sigma: 0.1,
+            freeze_tau: false,
         };
         let fitnesses: Vec<f64> = (0..n).map(|i| i as f64).collect();
 
@@ -2802,6 +2813,7 @@ mod tests {
             fly_p_off: 0.05,
             fly_p_on: 0.015,
             fly_sigma: 0.1,
+            freeze_tau: false,
         };
         let fitnesses: Vec<f64> = (0..n).map(|i| i as f64).collect();
 
@@ -3067,6 +3079,7 @@ mod tests {
             fly_p_off: 0.05,
             fly_p_on: 0.015,
             fly_sigma: 0.1,
+            freeze_tau: false,
         };
         let fitnesses: Vec<f64> = (0..n).map(|i| i as f64).collect();
         assert!(
@@ -3173,6 +3186,7 @@ mod tests {
             fly_p_off: 1.0,
             fly_p_on: 0.0,
             fly_sigma: 0.3,
+            freeze_tau: false,
         };
         let fitnesses: Vec<f64> = (0..n).map(|i| i as f64).collect();
 

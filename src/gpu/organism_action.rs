@@ -749,8 +749,21 @@ mod tests {
 
         // The scenario-only gate keeps braking available while a taxi is nearly
         // stopped; the legacy path would suppress this at every speed below 2 m/s.
+        // The signed-brake cases above rewrote the shared intent (brake -0.7) and slow
+        // (inhibition 0) buffers; restore the first fixture's brake request
+        // min(0.7 + 0.5 * 0.8, 1) = 1 so this case tests the low-speed gate, not them.
         input[0] = 0.1;
         queue.write_buffer(&physics, 0, bytemuck::cast_slice(&input));
+        queue.write_buffer(
+            &action.buf_intent,
+            0,
+            bytemuck::cast_slice(&[0.5f32, -0.4, 0.7]),
+        );
+        queue.write_buffer(
+            &action.buf_slow,
+            0,
+            bytemuck::cast_slice(&[0.2f32, 0.5, -0.25]),
+        );
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("organism-action-low-speed-fixture"),
         });
@@ -785,5 +798,124 @@ mod tests {
         assert_eq!(output[52].to_bits(), 1.0f32.to_bits());
         drop(mapped);
         staging.unmap();
+    }
+
+    /// Review HIGH-1 (carro-vivo bench): the brainless R-reto row. Same neural inputs
+    /// with and without `BENCH_STRAIGHT_FLAG`: the brain asks for reverse near a stop,
+    /// steers -0.4 and brakes 0.7; the straight row must apply throttle 1, brake 0, a
+    /// centred wheel (previous 0.1 smoothed toward 0 = 0.05), stay in gear 2 and request
+    /// the starter. The control row (flag off) must show the brain's own commands.
+    #[test]
+    #[ignore = "exclusive real GPU; bench straight reference fixture"]
+    fn gpu_bench_straight_row_ignores_every_motor_head() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .expect("real Vulkan adapter");
+        assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu, "CPU fallback forbidden");
+        eprintln!("adapter: {}", adapter.get_info().name);
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("organism-action-straight-fixture"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits {
+                    max_storage_buffers_per_shader_stage: 8,
+                    ..wgpu::Limits::downlevel_defaults()
+                },
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        ))
+        .expect("real GPU device");
+        let run = |straight: bool| -> Vec<f32> {
+            let action = OrganismActionGpu::new(&device, 1);
+            action.upload_heads(&queue, &[[[0.0; KNOTS]; 3]]).unwrap();
+            action.upload_hip_bias(&queue, &[[0.0; 3]]).unwrap();
+            action
+                .upload_gear_state(&queue, &[GearState { cooldown: 0.0, prev_up: 0.0, prev_down: 0.0, gear: 2 }])
+                .unwrap();
+            let mut intent = [0.0f32; INTENT_STRIDE];
+            intent[0] = 0.5;
+            intent[1] = -0.4;
+            intent[2] = 0.7;
+            intent[8] = 1.0; // reverse request
+            intent[9] = 0.0; // no starter request
+            queue.write_buffer(&action.buf_intent, 0, bytemuck::cast_slice(&intent));
+            queue.write_buffer(&action.buf_slow, 0, bytemuck::cast_slice(&[0.2f32, 0.5, -0.25]));
+            queue.write_buffer(&action.buf_previous_steer, 0, bytemuck::bytes_of(&0.1f32));
+            let mut input = [0.0f32; PHYSICS_STRIDE];
+            input[0] = 0.1; // near stop: the reverse request would engage
+            let mut flags = crate::gpu::physics::POWERTRAIN_V2_FLAG;
+            if straight {
+                flags |= crate::gpu::physics::BENCH_STRAIGHT_FLAG;
+            }
+            input[87] = f32::from_bits(flags);
+            let physics = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("organism-action-straight-physics"),
+                contents: bytemuck::cast_slice(&input),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            });
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("organism-action-straight-readback"),
+                size: (PHYSICS_STRIDE * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            action
+                .encode(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &physics,
+                    1,
+                    ActionParams {
+                        n: 1,
+                        flags: FLAG_LINEAR_HEAD | FLAG_SIGNED_THROTTLE | FLAG_ALLOW_LOW_SPEED_BRAKE | FLAG_EXCLUSIVE_PEDALS,
+                        steering_alpha: 0.5,
+                        slow_steering_authority: 0.2,
+                        gearbox_mode: GEARBOX_AUTO,
+                        gear_cap: 6,
+                        dt: 1.0 / 64.0,
+                        _pad: 0.0,
+                    },
+                )
+                .unwrap();
+            encoder.copy_buffer_to_buffer(&physics, 0, &staging, 0, staging.size());
+            queue.submit(Some(encoder.finish()));
+            let slice = staging.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let out = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range()).to_vec();
+            staging.unmap();
+            out
+        };
+        let brain = run(false);
+        let straight = run(true);
+        eprintln!(
+            "brain: thr {} steer {} brake {} gear {} starter {}",
+            brain[51], brain[53], brain[52], brain[55].to_bits(), brain[83]
+        );
+        eprintln!(
+            "straight: thr {} steer {} brake {} gear {} starter {}",
+            straight[51], straight[53], straight[52], straight[55].to_bits(), straight[83]
+        );
+        // Control: exclusive net 0.6 - min(0.7 + 0.4, 1) < 0 -> brake, reverse engaged.
+        assert_eq!(brain[51], 0.0, "brain row: throttle loses to the brake");
+        assert!(brain[52] > 0.0, "brain row brakes");
+        assert_eq!(brain[55].to_bits(), 0, "brain row engages reverse near a stop");
+        assert_eq!(straight[51].to_bits(), 1.0f32.to_bits(), "straight: full throttle");
+        assert_eq!(straight[52].to_bits(), 0.0f32.to_bits(), "straight: no brake");
+        assert_eq!(straight[53].to_bits(), 0.05f32.to_bits(), "straight: wheel smoothed toward 0");
+        assert_eq!(straight[55].to_bits(), 2, "straight: never reverse");
+        assert_eq!(straight[83], 1.0, "straight: starter requested");
     }
 }

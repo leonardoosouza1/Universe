@@ -9,8 +9,12 @@ pub const OBSERVATION_ID: &str = crate::gpu::traffic::TRAFFIC_OBSERVATION_ID;
 /// Navigation channels 178/179/183..188/190 change meaning in v3 (see taxi.wgsl).
 pub const OBSERVATION_ID_V3: &str = "organism-city-observation-v3";
 pub const OBSERVATION_ID_V4: &str = "organism-city-observation-v4";
+/// Nothing is told: station/task/passenger position channels read 0 (taxi.wgsl v6).
+pub const OBSERVATION_ID_V6: &str = "organism-city-observation-v6-hidden";
 pub fn observation_id(navigation_observation: u32) -> &'static str {
-    if navigation_observation == 5 {
+    if navigation_observation == crate::gpu::taxi::NAVIGATION_OBSERVATION_V6 {
+        OBSERVATION_ID_V6
+    } else if navigation_observation == 5 {
         "organism-city-observation-v5"
     } else if navigation_observation == 4 {
         OBSERVATION_ID_V4

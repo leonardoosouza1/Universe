@@ -9,7 +9,9 @@
 // mode=0 production, 1 isolated motor bench, 2 isolated service bench. Benches do
 // not consume shared genesis stocks or receive production passengers; their judges
 // own the task slots. The production taxi world keeps conservation.
-struct Params { n:u32, stations:u32, tick:u32, wave_words:u32, dt:f32, observation:u32, mode:u32, _c:u32 }
+// home/home_on: hidden home of the ghost bench, read only by observation v6.
+struct Params { n:u32, stations:u32, tick:u32, wave_words:u32, dt:f32, observation:u32, mode:u32, _c:u32,
+  home:vec2<f32>, home_on:u32, _d:u32 }
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var<storage,read_write> body:array<f32>;
 @group(0) @binding(2) var<storage,read_write> world:array<f32>;
@@ -381,6 +383,22 @@ fn senses(@builtin(global_invocation_id) gid:vec3<u32>){
  wave[words+42u]=pack4(body[s+4u],body[s+3u]/7200.0,body[s+32u]/max(body[s+16u],0.000001),body[s+33u]/max(body[s+17u],0.000001));
  wave[words+43u]=pack4(body[s+42u],body[s+43u],body[s+46u],body[s+29u]);
  let base=words+44u;
+ // v6 (p.observation==6, motor bench only): nothing is told. 178..180 and 183..188,
+ // the only bytes that carry a station/task/passenger position, direction, distance,
+ // stock or availability, are written as 0. Kept: 176 money/100, 177 onboard,
+ // 181 taskage/300, 189 service available (station within 4 m, body83).
+ // New: 190 = 1 when the hidden home is within 4 m of the pose, else 0.
+ // 182 and 191 still belong to traffic.wgsl.
+ if(p.observation==6u){
+  let i=b*92u;
+  let pos=vec2<f32>(physics[i+36u],physics[i+38u]);
+  let at_home=select(0.0,1.0,p.home_on!=0u && distance(pos,p.home)<=4.0);
+  wave[base]=pack4(body[s+64u]/100.0,body[s+65u],0.0,0.0);
+  wave[base+1u]=pack4(0.0,body[s+74u]/300.0,0.0,0.0);
+  wave[base+2u]=0u;
+  wave[base+3u]=pack4(0.0,body[s+83u],at_home,0.0);
+  return;
+ }
  if(p.observation==3u || p.observation==4u || p.observation==5u){
   let i=b*92u;
   let fwd=vec2<f32>(physics[i+40u],physics[i+42u]);

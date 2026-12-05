@@ -49,6 +49,14 @@ pub const PHYSICS_OUTPUT_STRIDE_F32: usize = 56;
 pub const SCHEMA_VERSION: u32 = 1;
 pub const CONFIG_DISABLE_OLD_THERMAL: u32 = 1 << 8;
 pub const CONFIG_STATIC_REST: u32 = 1 << 9;
+/// Kernel-only life flag (never stored in state slot 30, never ORed into the
+/// physics config word): the "frozen life" of the carro-vivo bench (#274).
+/// Energy, water and material are never drawn (fuel is infinite); fatigue, engine
+/// and tyre wear stay at their birth values and no repair runs. Development
+/// (maturity) keeps its normal clock but is not paid for. Basal and motion
+/// metabolism are still computed and reported in slots 51/52, heat and temperature
+/// still evolve, and integrity still falls with impacts and overheating.
+pub const LIFE_FROZEN: u32 = 1;
 
 const WORKGROUP: u32 = 64;
 
@@ -95,7 +103,7 @@ pub struct OrganismState {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct Params {
     n: u32,
-    _pad: u32,
+    life_flags: u32,
     dt: f32,
     config_flags: u32,
 }
@@ -109,6 +117,7 @@ pub struct OrganismGpu {
     buf_snapshot: wgpu::Buffer,
     pub capacity: usize,
     config_flags: u32,
+    life_flags: u32,
 }
 
 impl OrganismGpu {
@@ -192,6 +201,7 @@ impl OrganismGpu {
             buf_snapshot,
             capacity,
             config_flags: 0,
+            life_flags: 0,
         }
     }
 
@@ -205,11 +215,37 @@ impl OrganismGpu {
         Ok(())
     }
 
+    /// Select kernel-only life flags ([`LIFE_FROZEN`]). Zero is the historical body.
+    pub fn set_life_flags(&mut self, flags: u32) -> Result<(), &'static str> {
+        if flags & !LIFE_FROZEN != 0 {
+            return Err("organism-taxi-v1: unknown life flag");
+        }
+        self.life_flags = flags;
+        Ok(())
+    }
+
+    pub fn life_flags(&self) -> u32 {
+        self.life_flags
+    }
+
     /// Start births with finite bounded DNA and immutable birth capacities.
     pub fn reset(
         &self,
         queue: &wgpu::Queue,
         genes: &[[f32; GENE_STRIDE_F32]],
+    ) -> Result<(), &'static str> {
+        self.reset_with_initial(queue, genes, &[])
+    }
+
+    /// `reset` plus an optional scenario body per slot (carro-vivo bench S200, #274):
+    /// `[fuel_fraction, fatigue, integrity, tyre_wear]`, applied to the birth state
+    /// before upload. Energy = fuel_fraction × birth energy capacity (slot 18). An empty
+    /// `initial` (or `None` entries) is exactly `reset`.
+    pub fn reset_with_initial(
+        &self,
+        queue: &wgpu::Queue,
+        genes: &[[f32; GENE_STRIDE_F32]],
+        initial: &[Option<[f32; 4]>],
     ) -> Result<(), &'static str> {
         if genes.len() > self.capacity {
             return Err("organism-taxi-v1: birth count exceeds capacity");
@@ -227,6 +263,9 @@ impl OrganismGpu {
         for (i, genome) in genes.iter().enumerate() {
             flat_genes[i * GENE_STRIDE_F32..(i + 1) * GENE_STRIDE_F32].copy_from_slice(genome);
             states[i] = birth_state(genome, self.config_flags)?;
+            if let Some(Some(body)) = initial.get(i) {
+                apply_initial_body(&mut states[i], *body)?;
+            }
         }
         queue.write_buffer(&self.buf_state, 0, bytemuck::cast_slice(&states));
         queue.write_buffer(&self.buf_genes, 0, bytemuck::cast_slice(&flat_genes));
@@ -334,7 +373,7 @@ impl OrganismGpu {
             label: Some("organism-step-params"),
             contents: bytemuck::bytes_of(&Params {
                 n: n as u32,
-                _pad: 0,
+                life_flags: self.life_flags,
                 dt,
                 config_flags: self.config_flags,
             }),
@@ -509,6 +548,22 @@ mod tests {
 }
 
 /// Canonical newborn; acquired state never enters hereditary initialization.
+/// Scenario body `[fuel_fraction, fatigue, integrity, tyre_wear]`, each in [0, 1]
+/// (integrity > 0, a dead-born car is not a scenario).
+pub fn apply_initial_body(state: &mut OrganismState, body: [f32; 4]) -> Result<(), &'static str> {
+    let [fuel, fatigue, integrity, tyre] = body;
+    if body.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) || integrity <= 0.0 {
+        return Err("organism-taxi-v1: initial body outside [0,1]");
+    }
+    let v = &mut state.values;
+    v[S_ENERGY_J] = fuel * v[S_BIRTH_ENERGY_CAP];
+    v[S_FATIGUE] = fatigue;
+    v[S_INTEGRITY] = integrity;
+    v[S_DAMAGE] = 1.0 - integrity;
+    v[S_TYRE_WEAR] = tyre;
+    Ok(())
+}
+
 pub fn birth_state(genome: &[f32; 16], flags: u32) -> Result<OrganismState, &'static str> {
     if genome
         .iter()

@@ -49,6 +49,18 @@ impl GpuCtx {
                     state.phys.config_flags |= universe::gpu::physics::STATIC_REST_FLAG;
                 }
             }
+            // Parked reference rows (bench R0): the action mapper zeroes their throttle.
+            for (state, parked) in states.iter_mut().zip(&self.bench_parked) {
+                if *parked {
+                    state.phys.config_flags |= universe::gpu::physics::BENCH_PARKED_FLAG;
+                }
+            }
+            // Brainless straight reference rows (bench R-reto, review HIGH-1).
+            for (state, straight) in states.iter_mut().zip(&self.bench_straight) {
+                if *straight {
+                    state.phys.config_flags |= universe::gpu::physics::BENCH_STRAIGHT_FLAG;
+                }
+            }
             self.phys_gpu
                 .upload_resident_state(&states.iter().map(|s| s.phys).collect::<Vec<_>>())?;
             let action = self
@@ -94,6 +106,20 @@ impl GpuCtx {
             .as_ref()
             .ok_or("missing resident action")?;
         let taxi = self.taxi.as_ref().ok_or("missing resident taxi")?;
+        // carro-vivo bench (M7): zero the per-car counters and mark the birth cell before
+        // any pass of the first tick; physics input already holds the birth pose.
+        if first_resident_tick {
+            if let Some(measures) = self.bench_measures.as_ref() {
+                measures.encode_reset(
+                    &self.device,
+                    &mut enc,
+                    self.phys_gpu.input_buffer(),
+                    self.phys_gpu.output_buffer(),
+                    &body.buf_state,
+                    n,
+                )?;
+            }
+        }
         if first_resident_tick {
             if let Some(school) = self
                 .school
@@ -352,7 +378,8 @@ impl GpuCtx {
             .encode_step(&mut enc, self.phys_gpu.input_buffer(), n)?;
         // School bench isolation: no physical coupling between beings. Perception
         // of other cars is unchanged; only the contact impulse is skipped.
-        let bench_isolated = self.school.as_ref().is_some_and(|school| school.bench);
+        let bench_isolated =
+            self.ghost_bench || self.school.as_ref().is_some_and(|school| school.bench);
         if !bench_isolated {
             self.traffic.as_ref().unwrap().encode_contacts(
                 &self.device,
@@ -388,6 +415,18 @@ impl GpuCtx {
             tick as u32,
         )?;
         body.encode_post(&self.device, &mut enc, self.phys_gpu.output_buffer(), n, dt)?;
+        // After the body post pass: this tick's basal/motion payment and alive flag are final.
+        if let Some(measures) = self.bench_measures.as_ref() {
+            measures.encode_accumulate(
+                &self.device,
+                &mut enc,
+                self.phys_gpu.input_buffer(),
+                self.phys_gpu.output_buffer(),
+                &body.buf_state,
+                n,
+                tick,
+            )?;
+        }
         let taxi_intent = if self.taxi_witness.is_some() {
             &action.buf_intent
         } else {

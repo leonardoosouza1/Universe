@@ -311,6 +311,25 @@ pub fn spawn_slots(
     if !is_orthogonal_grid_city(world) {
         return crate::city_family::spawn_slots_generic(world, stations, n);
     }
+    let slots = grid_spawn_slots_up_to(world, stations, n);
+    if slots.len() == n {
+        Ok(slots)
+    } else {
+        Err(format!(
+            "city has only {} separated lane spawn slots; requested {n}",
+            slots.len()
+        ))
+    }
+}
+
+/// The separated lane slots of an orthogonal grid city, in the same order and with
+/// the same filters as [`spawn_slots`], but at most `n` of them and never an
+/// error when fewer exist. The ghost bench uses it to see the whole candidate set.
+pub fn grid_spawn_slots_up_to(
+    world: &VoxelWorld,
+    stations: &[[f32; 8]],
+    n: usize,
+) -> Vec<CitySpawn> {
     let cell = world.cell_size;
     let size = world.size as i32;
     let centers = street_centers_for_world(world);
@@ -382,14 +401,7 @@ pub fn spawn_slots(
             slots.push(candidate);
         }
     }
-    if slots.len() == n {
-        Ok(slots)
-    } else {
-        Err(format!(
-            "city has only {} separated lane spawn slots; requested {n}",
-            slots.len()
-        ))
-    }
+    slots
 }
 
 /// Per-generation rotation of the being -> slot map, so no lineage keeps the

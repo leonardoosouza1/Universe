@@ -44,6 +44,12 @@ struct Params {
     observation: u32,
     mode: u32,
     padding: u32,
+    /// Hidden home point (ghost bench, observation v6 only). `home_on == 0` leaves
+    /// every existing observation byte untouched.
+    home_x: f32,
+    home_z: f32,
+    home_on: u32,
+    padding2: u32,
 }
 
 /// Execution contract for the taxi adapter.
@@ -67,6 +73,12 @@ pub const NAVIGATION_OBSERVATION_V3: u32 = 3;
 pub const NAVIGATION_OBSERVATION_V4: u32 = 4;
 /// Bearing to a speed-dependent preview waypoint on the same immutable route field.
 pub const NAVIGATION_OBSERVATION_V5: u32 = 5;
+/// "Nothing is told" (#274, carro-vivo bench): every channel that discloses where a
+/// station, task target or passenger is reads zero. Only contact-range facts stay:
+/// 189 = station within 4 m, 190 = hidden home within 4 m. Motor-bench only.
+pub const NAVIGATION_OBSERVATION_V6: u32 = 6;
+/// Contact radius of the v6 "at home" channel, the same 4 m as station service.
+pub const HOME_CONTACT_RADIUS_M: f32 = 4.0;
 
 pub struct TaxiGpu {
     pub buf_world: wgpu::Buffer,
@@ -76,6 +88,7 @@ pub struct TaxiGpu {
     initial_world: Vec<f32>,
     observation_version: u32,
     mode: TaxiMode,
+    home: Option<[f32; 2]>,
     post_layout: wgpu::BindGroupLayout,
     birth_layout: wgpu::BindGroupLayout,
     senses_layout: wgpu::BindGroupLayout,
@@ -216,6 +229,7 @@ impl TaxiGpu {
             initial_world,
             observation_version: NAVIGATION_OBSERVATION_V2,
             mode: TaxiMode::Production,
+            home: None,
             post_layout,
             birth_layout,
             senses_layout,
@@ -234,6 +248,7 @@ impl TaxiGpu {
                     | NAVIGATION_OBSERVATION_V3
                     | NAVIGATION_OBSERVATION_V4
                     | NAVIGATION_OBSERVATION_V5
+                    | NAVIGATION_OBSERVATION_V6
             ),
             "unknown navigation observation version {version}"
         );
@@ -248,6 +263,17 @@ impl TaxiGpu {
     }
     pub fn mode(&self) -> TaxiMode {
         self.mode
+    }
+    /// Install the hidden home (world metres, x/z) before the first tick. It is
+    /// observable only through v6 channel 190 within [`HOME_CONTACT_RADIUS_M`].
+    pub fn set_home(&mut self, home: Option<[f32; 2]>) {
+        if let Some(h) = home {
+            assert!(h.iter().all(|v| v.is_finite()), "taxi home must be finite");
+        }
+        self.home = home;
+    }
+    pub fn home(&self) -> Option<[f32; 2]> {
+        self.home
     }
     /// Install the scenario's immutable road field once, never per tick.
     pub fn configure_routes(
@@ -291,6 +317,10 @@ impl TaxiGpu {
             observation: self.observation_version,
             mode: self.mode as u32,
             padding: 0,
+            home_x: self.home.map_or(0.0, |h| h[0]),
+            home_z: self.home.map_or(0.0, |h| h[1]),
+            home_on: self.home.is_some() as u32,
+            padding2: 0,
         };
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("taxi-params"),

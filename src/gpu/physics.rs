@@ -103,6 +103,13 @@ pub const BOUNDED_TCS_FLAG: u32 = 1 << 12;
 /// Versioned resident stall, paid starter and gearbox contract. Input83 is starter authorization.
 pub const POWERTRAIN_V2_FLAG: u32 = 1 << 13;
 pub const STABLE_WHEEL_FLAGS: u32 = IMPLICIT_WHEEL_FLAG | BOUNDED_TCS_FLAG;
+/// Bench-only reference R0 ("parked"): no physics kernel reads this bit; the
+/// resident action mapper (`organism_action.wgsl`) forces the applied throttle to 0.
+pub const BENCH_PARKED_FLAG: u32 = 1 << 20;
+/// Bench-only brainless "straight" reference (review HIGH-1): no physics kernel reads
+/// this bit; the resident action mapper applies throttle 1, brake 0, wheel centred,
+/// no reverse request and no neural shift.
+pub const BENCH_STRAIGHT_FLAG: u32 = 1 << 21;
 
 /// World/runtime properties inherited at ecological birth, not body genes or
 /// acquired motion/controller state. Keep morphology bit 7 with the newborn.

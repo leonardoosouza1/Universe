@@ -172,6 +172,9 @@ fn run_single(
     let sentinel_count = frames.iter().filter(|f| f.safety_flags & 0x02 != 0).count();
     let ecas_count = frames.iter().filter(|f| f.safety_flags & 0x04 != 0).count();
     let rev_count = frames.iter().filter(|f| f.safety_flags & 0x08 != 0).count();
+    // The resident organism path never sets the legacy "reversing" safety bit; its
+    // reverse gear is gear 0 (organism_action.wgsl), which every frame records.
+    let gear0_count = frames.iter().filter(|f| f.gear == 0).count();
 
     println!("Total arc:    {:.1} m ({} laps)", arc_max, laps);
     println!(
@@ -209,6 +212,11 @@ fn run_single(
         "Reversing:           {} frames = {:.1}%",
         rev_count,
         rev_count as f32 / frames.len() as f32 * 100.0
+    );
+    println!(
+        "Reverse gear (0):    {} frames = {:.1}%",
+        gear0_count,
+        gear0_count as f32 / frames.len() as f32 * 100.0
     );
     println!();
 

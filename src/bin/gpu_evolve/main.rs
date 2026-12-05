@@ -59,6 +59,12 @@ mod ecology_runtime;
 mod escada;
 mod fantasma;
 mod genome_diagnostics;
+mod bench_checkpoint;
+mod bench_exam;
+mod bench_run;
+mod bench_stage;
+mod bench_table;
+mod ghost_bench;
 mod genome_io;
 mod laps;
 #[cfg(test)]
@@ -837,6 +843,30 @@ fn resolve_world(
     }
 }
 
+/// Value of a `--bench-*` flag; a missing value is an error, never a default.
+fn bench_value(args: &[String], i: usize, flag: &str) -> String {
+    args.get(i).cloned().unwrap_or_else(|| {
+        eprintln!("{flag} requires a value");
+        std::process::exit(2);
+    })
+}
+
+/// Ghost-bench station layout (`ghost_bench::relayout_stations`), validated as a city.
+fn ghost_layout(
+    world: &universe::world::VoxelWorld,
+    stations: &[[f32; 8]],
+    cfg: &ghost_bench::GhostBenchConfig,
+) -> Vec<[f32; 8]> {
+    let stations = ghost_bench::relayout_stations(world, stations, cfg.station_rotation)
+        .unwrap_or_else(|e| {
+            eprintln!("--ghost-bench station layout: {e}");
+            std::process::exit(2);
+        });
+    universe::organism_scenario::validate_city(world, &stations)
+        .expect("ghost bench stations must sit on connected roads");
+    stations
+}
+
 fn main() {
     // This read-only query must stay before GPU/scene setup so experiment tools
     // can reject a stale executable without allocating a simulation device.
@@ -1010,6 +1040,22 @@ fn main() {
     let mut largada_aleatoria = false;
     /// organism-taxi-v1: keep the being -> spawn slot map fixed across generations.
     let mut fixed_spawn_slots = false;
+    // carro-vivo bench (#274, META/CARRO-BANCADA-DE-TESTES.md section 7): all off by default.
+    let mut ghost_bench: Option<ghost_bench::GhostBenchConfig> = None;
+    let mut ghost_start_pool: usize = 0;
+    let mut ghost_starts: Vec<[f32; 4]> = Vec::new();
+    let mut ghost_home: Option<[f32; 2]> = None;
+    let mut ghost_station_rotation: usize = 0;
+    let mut frozen_life = false;
+    let mut liquid_bypass_rows: Option<Vec<usize>> = None;
+    let mut parked_rows: Option<Vec<usize>> = None;
+    // carro-vivo groups, table and exam (M4/M7/M8): `bench_run.rs`.
+    let mut bench_args = bench_run::BenchArgs::default();
+    // carro-vivo stage runner (task B3): checkpoint/resume between lock chunks, explicit
+    // replay generations. All off by default.
+    let mut bench_checkpoint = false;
+    let mut bench_resume: Option<String> = None;
+    let mut replay_gens: Option<Vec<usize>> = None;
     /// organism-taxi-v1 navigation observation schema: 2 = dx/dz per 100 m, 3 = body-frame direction + compressed distance.
     let mut navigation_observation: u32 = 2;
     // organism school (docs/SCHOOL-LESSONS-20260922.md): one motor lesson judged per tick on the GPU.
@@ -1897,6 +1943,131 @@ fn main() {
                 "--fixed-spawn-slots" => {
                     fixed_spawn_slots = true;
                 }
+                "--ghost-bench" => {
+                    i += 1;
+                    let k = args
+                        .get(i)
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|k| *k > 0)
+                        .unwrap_or_else(|| {
+                            eprintln!("--ghost-bench requires a positive count of shared starts");
+                            std::process::exit(2);
+                        });
+                    ghost_bench = Some(ghost_bench::GhostBenchConfig {
+                        starts_per_generation: k,
+                        ..Default::default()
+                    });
+                }
+                "--ghost-start-pool" => {
+                    i += 1;
+                    ghost_start_pool = args
+                        .get(i)
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|p| *p > 0)
+                        .unwrap_or_else(|| {
+                            eprintln!("--ghost-start-pool requires a positive count");
+                            std::process::exit(2);
+                        });
+                }
+                "--ghost-start" => {
+                    i += 1;
+                    ghost_starts.push(
+                        ghost_bench::parse_start(args.get(i).map_or("", String::as_str))
+                            .unwrap_or_else(|e| {
+                                eprintln!("--ghost-start: {e}");
+                                std::process::exit(2);
+                            }),
+                    );
+                }
+                "--ghost-home" => {
+                    i += 1;
+                    ghost_home = Some(
+                        ghost_bench::parse_home(args.get(i).map_or("", String::as_str))
+                            .unwrap_or_else(|e| {
+                                eprintln!("--ghost-home: {e}");
+                                std::process::exit(2);
+                            }),
+                    );
+                }
+                "--ghost-station-rotation" => {
+                    i += 1;
+                    ghost_station_rotation = args
+                        .get(i)
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or_else(|| {
+                            eprintln!("--ghost-station-rotation requires a nonnegative integer");
+                            std::process::exit(2);
+                        });
+                }
+                "--frozen-life" => {
+                    frozen_life = true;
+                }
+                "--liquid-bypass-rows" => {
+                    i += 1;
+                    liquid_bypass_rows = Some(
+                        ghost_bench::parse_rows(args.get(i).map_or("", String::as_str))
+                            .unwrap_or_else(|e| {
+                                eprintln!("--liquid-bypass-rows: {e}");
+                                std::process::exit(2);
+                            }),
+                    );
+                }
+                "--parked-rows" => {
+                    i += 1;
+                    parked_rows = Some(
+                        ghost_bench::parse_rows(args.get(i).map_or("", String::as_str))
+                            .unwrap_or_else(|e| {
+                                eprintln!("--parked-rows: {e}");
+                                std::process::exit(2);
+                            }),
+                    );
+                }
+                "--bench-stage" => {
+                    i += 1;
+                    bench_args.stage = Some(bench_value(&args, i, "--bench-stage"));
+                }
+                "--bench-population" => {
+                    i += 1;
+                    bench_args.population = Some(bench_value(&args, i, "--bench-population"));
+                }
+                "--bench-exam" => {
+                    i += 1;
+                    bench_args.exam = Some(bench_value(&args, i, "--bench-exam"));
+                }
+                "--bench-exam-sha256" => {
+                    i += 1;
+                    bench_args.exam_sha256 = Some(bench_value(&args, i, "--bench-exam-sha256"));
+                }
+                "--bench-exam-write" => {
+                    i += 1;
+                    bench_args.exam_write = Some(bench_value(&args, i, "--bench-exam-write"));
+                }
+                "--bench-eval" => {
+                    i += 1;
+                    bench_args.eval_split = Some(bench_value(&args, i, "--bench-eval"));
+                }
+                "--bench-checkpoint" => {
+                    bench_checkpoint = true;
+                }
+                "--bench-resume" => {
+                    i += 1;
+                    bench_resume = Some(bench_value(&args, i, "--bench-resume"));
+                }
+                "--replay-gens" => {
+                    i += 1;
+                    let spec = bench_value(&args, i, "--replay-gens");
+                    replay_gens = Some(if spec == "none" {
+                        Vec::new()
+                    } else {
+                        spec.split(',')
+                            .map(|g| g.trim().parse::<usize>())
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap_or_else(|_| {
+                                eprintln!("--replay-gens takes comma-separated generations or `none`");
+                                std::process::exit(2);
+                            })
+                    });
+                }
                 "--school" => {
                     i += 1;
                     school_lesson = Some(
@@ -2040,8 +2211,9 @@ fn main() {
                         Some("v3") => 3,
                         Some("v4") => 4,
                         Some("v5") => 5,
+                        Some("v6") => 6,
                         _ => {
-                            eprintln!("--navigation-observation requires v2, v3, v4 or v5");
+                            eprintln!("--navigation-observation requires v2, v3, v4, v5 or v6");
                             std::process::exit(2);
                         }
                     };
@@ -3083,6 +3255,113 @@ fn main() {
             "fully random motor pathways (control arm)"
         }
     );
+    if let Some(cfg) = ghost_bench.as_mut() {
+        cfg.start_pool = ghost_start_pool;
+        cfg.explicit_starts = std::mem::take(&mut ghost_starts);
+        cfg.home = ghost_home;
+        cfg.station_rotation = ghost_station_rotation;
+        // A ghost car must not sense, touch or deplete another car, and its noise must
+        // not depend on its slot (brain.wgsl hashes the slot index into sensor noise).
+        let conflict = if !organism_taxi {
+            Some("requires --scenario organism-taxi-v1")
+        } else if school_lesson.is_some() || !school_lessons.is_empty() {
+            Some("conflicts with --school (the school judge owns the task slots)")
+        } else if ecology_on {
+            Some("conflicts with --ecology (births share one population)")
+        } else if taxi_reference_witness {
+            Some("conflicts with --taxi-reference-witness")
+        } else if pista_held_out.is_some() {
+            Some("conflicts with held-out evaluation (it uses the ordinary spawn slots)")
+        } else if universe::gpu::taxi::NAVIGATION_OBSERVATION_V6 != navigation_observation
+            && !matches!(navigation_observation, 2 | 3)
+        {
+            Some("supports navigation v2, v3 or v6 (v4/v5 need a station task)")
+        } else if RETINA_BEINGS_ON.load(Ordering::Relaxed) || social_sensors_on() {
+            Some("conflicts with --retina-beings/--social-sensors (cars would see each other)")
+        } else if ruido_sigma != 0.0 || ruido_drop != 0.0 {
+            Some("requires zero sensor noise/dropout (the noise hash is keyed by slot, not scenario)")
+        } else if n_seres % cfg.starts_per_generation != 0 {
+            Some("needs --beings to be a multiple of the shared start count K")
+        } else if !cfg.explicit_starts.is_empty() && ghost_start_pool != 0 {
+            Some("--ghost-start and --ghost-start-pool are exclusive")
+        } else if cfg.pool_size() < cfg.starts_per_generation {
+            Some("needs at least K starts in the pool")
+        } else {
+            None
+        };
+        if let Some(reason) = conflict {
+            eprintln!("--ghost-bench {reason}");
+            std::process::exit(2);
+        }
+    } else if ghost_start_pool != 0
+        || !ghost_starts.is_empty()
+        || ghost_home.is_some()
+        || ghost_station_rotation != 0
+    {
+        eprintln!("--ghost-start-pool/--ghost-start/--ghost-home/--ghost-station-rotation require --ghost-bench");
+        std::process::exit(2);
+    }
+    if navigation_observation == universe::gpu::taxi::NAVIGATION_OBSERVATION_V6
+        && ghost_bench.is_none()
+    {
+        eprintln!("--navigation-observation v6 requires --ghost-bench (motor bench, no task targets)");
+        std::process::exit(2);
+    }
+    if frozen_life && !organism_taxi {
+        eprintln!("--frozen-life requires --scenario organism-taxi-v1");
+        std::process::exit(2);
+    }
+    let liquid_bypass_mask = liquid_bypass_rows.as_ref().map(|rows| {
+        ghost_bench::row_mask(rows, n_seres).unwrap_or_else(|e| {
+            eprintln!("--liquid-bypass-rows: {e}");
+            std::process::exit(2);
+        })
+    });
+    let parked_mask = parked_rows.as_ref().map(|rows| {
+        if !organism_taxi {
+            eprintln!("--parked-rows requires --scenario organism-taxi-v1");
+            std::process::exit(2);
+        }
+        ghost_bench::row_mask(rows, n_seres).unwrap_or_else(|e| {
+            eprintln!("--parked-rows: {e}");
+            std::process::exit(2);
+        })
+    });
+    if liquid_bypass_mask.is_some() && ecology_on {
+        eprintln!("--liquid-bypass-rows conflicts with --ecology (slots are reborn)");
+        std::process::exit(2);
+    }
+    // carro-vivo groups/exam (M4/M8). The bench owns the population, τ and row flags.
+    let mut bench = bench_run::Bench::prepare(&bench_args, ghost_bench.as_ref(), n_seres, &mut n_gens)
+        .unwrap_or_else(|e| {
+            eprintln!("--bench: {e}");
+            std::process::exit(2);
+        });
+    if let Some(b) = bench.as_ref() {
+        let conflict = if retomar || resume_state.is_some() {
+            Some("load genomes with --bench-population, not --resume/--resume-state")
+        } else if tau_hetero {
+            Some("--tau-hetero conflicts: the stage file (or the loaded genome) owns τ")
+        } else if liquid_bypass_rows.is_some() || (b.is_eval() && parked_rows.is_some()) {
+            Some("row flags come from the stage groups / population arch lines")
+        } else if b.stage.is_some()
+            && (evolve_learning || lifetime_flags & 6 != 0 || evolving_body)
+        {
+            Some("lifetime/body-gene mutation is not split by group yet")
+        } else {
+            None
+        };
+        if let Some(reason) = conflict {
+            eprintln!("--bench: {reason}");
+            std::process::exit(2);
+        }
+    }
+    if (bench_checkpoint || bench_resume.is_some())
+        && !bench.as_ref().is_some_and(|b| b.stage.is_some())
+    {
+        eprintln!("--bench-checkpoint/--bench-resume require --bench-stage (stage mode only)");
+        std::process::exit(2);
+    }
     if taxi_reference_witness
         && (!organism_taxi
             || n_gens != 1
@@ -3663,6 +3942,27 @@ fn main() {
     } else {
         Vec::new()
     };
+    if let Some(cfg) = ghost_bench.as_ref() {
+        organism_stations = ghost_layout(&world, &organism_stations, cfg);
+        if let Some(path) = bench_args.exam_write.as_deref() {
+            match bench_run::write_exam(path, &world, &organism_stations, cfg) {
+                Ok(sha) => {
+                    println!("[bench] S200 written: {path}\n[bench] sha256 (the lock): {sha}");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("--bench-exam-write: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if let Some(exam) = bench.as_ref().and_then(|b| b.exam()) {
+            bench_run::check_exam_world(exam, &world, &organism_stations, cfg).unwrap_or_else(|e| {
+                eprintln!("--bench-exam: {e}");
+                std::process::exit(2);
+            });
+        }
+    }
     let service_course = if school_cross_city {
         Some(
             cross_city_course::build(&world, &organism_stations).unwrap_or_else(|e| {
@@ -3805,6 +4105,26 @@ fn main() {
     }
     ctx.erase_fast_memory = erase_fast_memory;
     ctx.feedback_mode = feedback_mode;
+    ctx.ghost_bench = ghost_bench.is_some();
+    ctx.frozen_life = frozen_life;
+    ctx.bench_parked = parked_mask.clone().unwrap_or_default();
+    if bench.is_some() {
+        ctx.bench_measures = Some(universe::gpu::bench_measures::BenchMeasuresGpu::new(
+            &ctx.device,
+            ctx.capacity,
+            universe::gpu::bench_measures::StreetMask::from_world(
+                &world,
+                universe::gpu::bench_measures::CELL_M,
+            ),
+        ));
+        // Top view for the stage panel (M9): road voxels as horizontal runs.
+        std::fs::create_dir_all(&out_dir).expect("create bench output directory");
+        std::fs::write(
+            format!("{out_dir}/bench_map.json"),
+            serde_json::to_vec(&bench_checkpoint::road_map(&world)).unwrap(),
+        )
+        .expect("write bench map");
+    }
     ctx.collect_contact_metrics =
         impact_cost > 0.0 || DANO_ESCALA.load(Ordering::Relaxed) > 0.0 || driving_diagnostics_on;
     ctx.brain_skip = brain_skip;
@@ -4493,6 +4813,12 @@ fn main() {
             .collect()
     };
 
+    if let Some(b) = bench.as_mut() {
+        // Stage: random founders, τ seeded per group, K replicas. Population/exam: the
+        // loaded genomes exactly as `load_genome` returns them (same parser as --resume).
+        genomes = b.founders(&genomes, pop_seed, &out_dir, mascara_regioes);
+        assert_eq!(genomes.len(), n_seres, "bench population size");
+    }
     if school_eval_starts > 1 {
         let founders = genomes[..genome_count].to_vec();
         genomes = school_batch::expand_replicas(&founders, school_eval_starts);
@@ -4554,7 +4880,10 @@ fn main() {
     }
 
     // Parâmetros evolutivos: configuráveis via CLI, default conservador.
-    if tau_semeado && !elite_carregado_do_checkpoint {
+    if tau_semeado && bench.is_some() {
+        // The bench owns τ: the stage seeds it per group, loaded genomes keep their own.
+        println!("  [tau-seeded] skipped: carro-vivo bench owns the τ bank (stage groups / loaded genomes)");
+    } else if tau_semeado && !elite_carregado_do_checkpoint {
         // `tau` follows sensory channels, not the four L1 neuron regions. Seed response
         // bandwidth by signal physics: fast control/proximity, intermediate vision and
         // slow homeostasis. Evolution keeps refining every value from this birth prior.
@@ -4631,6 +4960,22 @@ fn main() {
         assert_eq!(genomes.len(), n_seres, "checkpoint population mismatch");
         gen_offset = generation;
     }
+    // carro-vivo stage chunks: fingerprint of this run, and resume of the population the
+    // previous chunk produced. The start rotation continues with the absolute index.
+    let bench_fingerprint = bench_checkpoint::fingerprint(&args, &implementation_sha256);
+    let mut bench_rotation_offset = 0usize;
+    if let (Some(path), Some(b)) = (bench_resume.as_ref(), bench.as_ref()) {
+        let ids = b.checkpoint_ids(&bench_fingerprint);
+        let (next_gen, reps) = bench_checkpoint::load(path, &ids, n_seres / b.k)
+            .unwrap_or_else(|e| {
+                eprintln!("--bench-resume: {e}");
+                std::process::exit(2);
+            });
+        genomes = school_batch::expand_replicas(&reps, b.k);
+        gen_offset = next_gen;
+        bench_rotation_offset = next_gen;
+        println!("  [bench] resumed stage at generation {next_gen} from {path}");
+    }
     let evo_params = EvoParams {
         p_mutate: evo_p_mutate,
         sigma: evo_sigma,
@@ -4642,6 +4987,7 @@ fn main() {
         fly_p_off: evo_fly_p_off,
         fly_p_on: evo_fly_p_on,
         fly_sigma: evo_fly_sigma,
+        freeze_tau: false,
         n_elite: evo_n_elite,
         tournament_k: evo_tourney,
         congela_l2_cegas,
@@ -4874,6 +5220,13 @@ fn main() {
                 organism_stations = organism_city.as_ref().unwrap().stations.clone();
                 universe::organism_scenario::validate_city(&world, &organism_stations)
                     .expect("disconnected taxi city");
+                if let Some(cfg) = ghost_bench.as_ref() {
+                    organism_stations = ghost_layout(&world, &organism_stations, cfg);
+                    if let Some(exam) = bench.as_ref().and_then(|b| b.exam()) {
+                        bench_run::check_exam_world(exam, &world, &organism_stations, cfg)
+                            .expect("--bench-exam world changed during the run");
+                    }
+                }
                 if research_city_family.is_some() {
                     universe::organism_city::validate_city_postconditions(
                         &world,
@@ -4976,7 +5329,10 @@ fn main() {
         // 9001 faria o replay MENTIR sobre qual pista produziu aquele arquivo —
         // risco item do mapa P1. Sem `--pistas`, `seed_gen == 9001` sempre, e este
         // campo do arquivo fica idêntico ao que já era.
-        let replay_this_gen = generation_idx % replay_every == 0 || generation_idx + 1 == n_gens;
+        let replay_this_gen = match replay_gens.as_ref() {
+            Some(list) => list.contains(&gen_abs),
+            None => generation_idx % replay_every == 0 || generation_idx + 1 == n_gens,
+        };
         // Normalize against this mode's actual resource capacity, not the life-earn
         // cap when a fixed-horizon run starts with a different budget.
         let replay_life_capacity = if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
@@ -5048,7 +5404,7 @@ fn main() {
                 // old metadata reported the CLI default (`tau_semeado`) instead of the
                 // mutation that actually happened, causing exact champion exports to
                 // reject valid checkpoints.
-                "tau_reseeded": !elite_carregado_do_checkpoint && (tau_semeado || tau_hetero),
+                "tau_reseeded": bench.is_none() && !elite_carregado_do_checkpoint && (tau_semeado || tau_hetero),
                 "start_formation": start_formation,
                 "brain_trace_path": fly_spiking_trace_path.as_ref().and_then(|path| std::fs::canonicalize(path).ok()).map(|path| path.to_string_lossy().into_owned()),
                 "fuel_enabled": FUEL_ON.load(Ordering::Relaxed),
@@ -5120,7 +5476,8 @@ fn main() {
                 serde_json::json!(if elite_carregado_do_checkpoint {
                     tau_hetero && n_seres > 1
                 } else {
-                    tau_semeado || tau_hetero
+                    // The carro-vivo bench skips the sensory τ prior (stage groups or loaded genomes own τ).
+                    bench.is_none() && (tau_semeado || tau_hetero)
                 });
             metadata["motor_head"] =
                 serde_json::json!(if motor_head_linear() || taxi_reference_witness {
@@ -5398,7 +5755,14 @@ fn main() {
         ctx.upload_engines(&engines);
         // Banco de τ: vai separado porque τ vive no genoma, não no `SovereignEngine`.
         // Uma vez por geração, como os pesos — τ é herdado e fixo na vida do ser.
-        ctx.brain.upload_tau(&Genome::pack_taus(&genomes), n_seres);
+        let bench_bypass = bench.as_ref().and_then(|b| b.bypass_mask(generation_idx));
+        if let Some(mask) = bench_bypass.as_ref().or(liquid_bypass_mask.as_ref()) {
+            let mut taus = Genome::pack_taus(&genomes);
+            ghost_bench::apply_liquid_bypass(&mut taus, mask);
+            ctx.brain.upload_tau(&taus, n_seres);
+        } else {
+            ctx.brain.upload_tau(&Genome::pack_taus(&genomes), n_seres);
+        }
         ctx.brain.upload_lifetime(
             &genomes.iter().map(|g| g.lifetime).collect::<Vec<_>>(),
             lifetime_flags,
@@ -5597,8 +5961,76 @@ fn main() {
         } else {
             String::new()
         };
+        // Ghost bench (M1): one shared start pool; slot s uses start (s % K + gen*K) % pool.
+        let ghost_world = ghost_bench.as_ref().map(|cfg| {
+            let mut ghost = cfg.prepare(&world, &organism_stations).unwrap_or_else(|e| {
+                eprintln!("--ghost-bench: {e}");
+                std::process::exit(2);
+            });
+            if let Some(b) = bench.as_ref() {
+                b.override_pool(&mut ghost, [world.start_pos.x, world.start_pos.z]);
+            }
+            let k = cfg.starts_per_generation;
+            let batch: Vec<usize> = (0..k)
+                .map(|r| cfg.start_index(r, generation_idx + bench_rotation_offset, ghost.pool.len()))
+                .collect();
+            println!(
+                "  [ghost] gen {gen_abs:4} K={k} pool={} batch={batch:?} home=({:.1},{:.1}) [{}] stations={:?}",
+                ghost.pool.len(),
+                ghost.home[0],
+                ghost.home[1],
+                ghost.home_source,
+                organism_stations.iter().map(|s| (s[0], s[1])).collect::<Vec<_>>()
+            );
+            let pool_json: Vec<_> = ghost
+                .pool
+                .iter()
+                .map(|p| serde_json::json!({"x_m":p.position[0],"z_m":p.position[2],
+                    "forward":[p.forward[0],p.forward[2]],"depot_distance_m":p.depot_distance_m}))
+                .collect();
+            let manifest = serde_json::json!({
+                "schema": "carro-vivo-ghost-bench-v1", "generation": gen_abs,
+                "starts_per_generation": k, "pool_source": ghost.pool_source, "pool": pool_json,
+                "slot_start_rule": "start_index = (slot % K + generation_idx * K) % pool_len",
+                "batch_start_indices": batch,
+                "home": {"x_m": ghost.home[0], "z_m": ghost.home[1], "source": ghost.home_source,
+                    "contact_radius_m": universe::gpu::taxi::HOME_CONTACT_RADIUS_M,
+                    "observed_by": "navigation v6 channel 190 only"},
+                "station_rotation": cfg.station_rotation,
+                "stations": organism_stations.iter().map(|s| [s[0], s[1]]).collect::<Vec<_>>(),
+                "isolation": "taxi mode 1 (no passengers, no shared stock use); car-to-car contact pass skipped; retina-beings/social sensors/sensor noise rejected",
+                "frozen_life": frozen_life,
+                "navigation_observation": navigation_observation,
+                "liquid_bypass_rows": liquid_bypass_rows, "parked_rows": parked_rows,
+            });
+            std::fs::create_dir_all(&out_dir).expect("create ghost bench output directory");
+            std::fs::write(
+                format!("{out_dir}/ghost_bench_gen{gen_abs:04}.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .expect("write ghost bench manifest");
+            ghost
+        });
+        // carro-vivo bench: what every slot holds this generation (spawn, body, parked).
+        let bench_setup = match (bench.as_mut(), ghost_bench.as_ref(), ghost_world.as_ref()) {
+            (Some(b), Some(cfg), Some(ghost)) => Some(b.setup_generation(
+                generation_idx + bench_rotation_offset,
+                gen_abs,
+                cfg,
+                ghost,
+                &genomes,
+                [world.start_pos.x, world.start_pos.z],
+            )),
+            _ => None,
+        };
         let city_spawns = organism_taxi.then(|| {
-            if let Some(starts) = school_starts.as_ref() {
+            if let Some(spawns) = bench_setup.as_ref().and_then(|s| s.spawns.clone()) {
+                spawns
+            } else             if let (Some(cfg), Some(ghost)) = (ghost_bench.as_ref(), ghost_world.as_ref()) {
+                (0..n_seres)
+                    .map(|slot| ghost.pool[cfg.start_index(slot, generation_idx + bench_rotation_offset, ghost.pool.len())])
+                    .collect::<Vec<_>>()
+            } else if let Some(starts) = school_starts.as_ref() {
                 (0..n_seres)
                     .map(|slot| {
                         let start_index = if school_eval_starts > 1 {
@@ -5626,7 +6058,10 @@ fn main() {
         });
         // Rotate the being -> slot map each generation unless explicitly fixed, so no
         // lineage inherits the slot nearest the waiting passenger.
-        let spawn_rotation = if school_eval_starts > 1 {
+        let spawn_rotation = if ghost_bench.is_some() {
+            // The ghost map above already assigns every slot; never rotate it again.
+            0
+        } else if school_eval_starts > 1 {
             // Batch start rotation is already encoded by start_index above. A second
             // slot rotation would break the contiguous genome×start assignment.
             0
@@ -5979,14 +6414,25 @@ fn main() {
             // `school_bench` is the default mode *when a school lesson exists*.
             // Passing it unconditionally makes the ordinary taxi world look like
             // a bench and disables passenger issuance in `taxi.wgsl`.
-            let taxi_mode =
-                if school_bench && school_lesson.is_some_and(|lesson| lesson.is_service()) {
+            let taxi_mode = if ghost_bench.is_some() {
+                // Ghost bench: isolated motor bench, no passengers, no shared stock use.
+                TaxiMode::MotorBench
+            } else if school_bench && school_lesson.is_some_and(|lesson| lesson.is_service()) {
                     TaxiMode::ServiceBench
                 } else if school_lesson.is_some() && school_bench {
                     TaxiMode::MotorBench
                 } else {
                     TaxiMode::Production
                 };
+            if let Some(setup) = bench_setup.as_ref() {
+                ctx.bench_initial_bodies = setup.initial_bodies.clone();
+                if let Some(parked) = setup.parked.as_ref() {
+                    ctx.bench_parked = parked.clone();
+                }
+                if let Some(straight) = setup.straight.as_ref() {
+                    ctx.bench_straight = straight.clone();
+                }
+            }
             ctx.start_organism(
                 &genomes,
                 &organism_stations,
@@ -6011,6 +6457,9 @@ fn main() {
                 .unwrap()
                 .configure_routes(&ctx.device, &world, &organism_stations)
                 .expect("organism road routes");
+            if let Some(ghost) = ghost_world.as_ref() {
+                ctx.taxi.as_mut().unwrap().set_home(Some(ghost.home));
+            }
             if let Some(starts) = school_starts.as_ref() {
                 // Bench: passengers off (the judge owns the task slots). Life: passengers on.
                 ctx.taxi.as_mut().unwrap().set_mode(
@@ -7080,6 +7529,12 @@ fn main() {
                 .iter()
                 .map(universe::organism_scenario::fitness)
                 .collect();
+            if let (Some(b), Some(measures)) = (bench.as_mut(), ctx.bench_measures.as_ref()) {
+                let counters = measures
+                    .read(&ctx.device, &ctx.queue, n_seres)
+                    .expect("bench measures readback");
+                b.after_generation(gen_abs, &counters, &ctx.organism_samples, 1.0 / 64.0, &out_dir);
+            }
             if let (Some(lesson), Some(school)) = (school_lesson, ctx.school.as_ref()) {
                 use universe::gpu::school::*;
                 let records = school
@@ -7420,17 +7875,34 @@ fn main() {
         }
         let selection_fitness =
             school_batch::selection_scores(&fitness, school_aggregates.as_deref(), school_bench);
+        // carro-vivo stage: one score per genome (mean U over its K replicas).
+        let selection_fitness = bench
+            .as_mut()
+            .and_then(|b| b.take_scores())
+            .unwrap_or(selection_fitness);
+        if let Some(b) = bench.as_ref() {
+            b.record_groups(gen_abs, &genomes, &selection_fitness, &out_dir);
+        }
         if organism_taxi {
+            let (objective, evidence_genomes, evidence_replicas) = bench_run::selection_labels(
+                bench.as_ref().and_then(|b| b.selection_mode()),
+                (
+                    if school_bench && school_aggregates.is_some() {
+                        "school_bench"
+                    } else { "taxi_production" },
+                    genome_count,
+                    school_eval_starts,
+                ),
+                selection_fitness.len(),
+            );
             std::fs::write(
                 format!("{out_dir}/selection_gen{gen_abs:04}.json"),
                 serde_json::to_vec_pretty(&serde_json::json!({
                     "schema_version": 1,
-                    "objective": if school_bench && school_aggregates.is_some() {
-                        "school_bench"
-                    } else { "taxi_production" },
+                    "objective": objective,
                     "scores": selection_fitness,
-                    "genome_count": genome_count,
-                    "replicas_per_genome": school_eval_starts,
+                    "genome_count": evidence_genomes,
+                    "replicas_per_genome": evidence_replicas,
                 }))
                 .expect("serialize selection evidence"),
             )
@@ -7734,7 +8206,8 @@ fn main() {
             .map(|(i, _)| i)
             .unwrap_or(0);
         let save_path = format!("{}/evolve_best_gen{:04}.bin", out_dir, gen_abs);
-        let best_physical_slot = best_idx * school_eval_starts;
+        let bench_replicas = bench.as_ref().filter(|b| b.stage.is_some()).map_or(1, |b| b.k);
+        let best_physical_slot = best_idx * school_eval_starts * bench_replicas;
         if let Err(e) = save_genome(&genomes[best_physical_slot], &save_path) {
             eprintln!("[gen {:4}] AVISO: falha ao salvar genoma: {}", gen_abs, e);
         }
@@ -8612,7 +9085,36 @@ fn main() {
         hist_results.push(r);
 
         // ── Evolução (seleção + mutação) ───────────────────────────────────────
-        if generation_idx + 1 < n_gens {
+        let bench_reproduces = bench.as_ref().is_some_and(|b| b.reproduces());
+        // Stage checkpoint (task B3): reproduce after the LAST generation of this process
+        // too, so the next chunk starts from exactly the population an uninterrupted run
+        // would have used.
+        let bench_checkpoint_due = bench_checkpoint && bench_reproduces;
+        if (generation_idx + 1 < n_gens || bench_checkpoint_due) && bench_reproduces {
+            // carro-vivo: selection and mutation inside each group (stage), or the next
+            // exam batch (no selection). The ordinary operator below is skipped.
+            let b = bench.as_ref().unwrap();
+            let next = b.next_generation(
+                generation_idx,
+                gen_abs,
+                &genomes,
+                &selection_fitness,
+                &evo_params,
+                pop_seed,
+                organism_taxi && research_body.is_none(),
+            );
+            if bench_checkpoint_due {
+                let reps = school_batch::representatives(&next, b.k);
+                let ids = b.checkpoint_ids(&bench_fingerprint);
+                let path = bench_checkpoint::write(&out_dir, gen_abs + 1, &reps, &ids)
+                    .unwrap_or_else(|e| panic!("bench checkpoint: {e}"));
+                println!("  [bench] checkpoint gen {:4} -> {path}", gen_abs + 1);
+            }
+            if generation_idx + 1 < n_gens {
+                genomes = next;
+            }
+        }
+        if generation_idx + 1 < n_gens && !bench_reproduces {
             // SELEÇÃO sobre a fitness escolhida, não sobre o hodômetro.
             //
             // Aqui estava `&dist_acum` fixo: eu tinha trocado só o que o relatório EXIBE
@@ -8723,6 +9225,9 @@ fn main() {
         }
     }
 
+    if let Some(b) = bench.as_mut() {
+        b.finish(&out_dir);
+    }
     let total_s = t_total.elapsed().as_secs_f64();
     if organism_taxi {
         println!(

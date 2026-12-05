@@ -61,6 +61,9 @@ mod observation_tests;
 mod flow_contract_tests;
 
 #[cfg(test)]
+mod liquid_bypass_tests;
+
+#[cfg(test)]
 mod silence_tests {
     use super::{pack_silence_range, parse_silence_channels};
 

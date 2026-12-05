@@ -288,6 +288,26 @@ pub fn channel_manifest(navigation_observation: u32) -> Value {
             "sin",
         );
     }
+    if navigation_observation == crate::gpu::taxi::NAVIGATION_OBSERVATION_V6 {
+        let hidden = (
+            "HiddenZero",
+            "always 0: discloses a station/task/passenger position in v2..v5",
+            "none",
+        );
+        for ch in [178usize, 179, 180, 183, 184, 185, 186, 187, 188] {
+            body_task[ch - 160] = hidden;
+        }
+        body_task[29] = (
+            "ServiceAvailable",
+            "1 when a station with stock is within 4 m, else 0",
+            "boolean",
+        );
+        body_task[30] = (
+            "AtHome",
+            "1 when the hidden home is within 4 m, else 0",
+            "boolean",
+        );
+    }
     for (offset, (name, normalization, unit)) in body_task.iter().enumerate() {
         let ch = 160 + offset;
         let traffic = matches!(ch, 172 | 173 | 182 | 191);

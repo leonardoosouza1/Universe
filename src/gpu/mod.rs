@@ -98,6 +98,7 @@ pub const RETINA_SHADER: &str = concat!(
 pub mod organism;
 pub mod organism_action;
 pub mod organism_telemetry;
+pub mod bench_measures;
 pub mod taxi;
 pub mod taxi_witness;
 

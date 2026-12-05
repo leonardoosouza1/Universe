@@ -59,6 +59,18 @@ pub struct GpuCtx {
     /// energy term, 1 symmetric energy plus paid-money cost, 2 = 1 plus same-key task
     /// progress (`--feedback-mode`).
     pub feedback_mode: u32,
+    /// carro-vivo ghost bench (`--ghost-bench`): no car-to-car contact pass.
+    pub ghost_bench: bool,
+    /// `--frozen-life`: organism body kernel runs with `LIFE_FROZEN`.
+    pub frozen_life: bool,
+    /// `--parked-rows`: per-slot parked reference R0 (physics `BENCH_PARKED_FLAG`).
+    pub bench_parked: Vec<bool>,
+    /// carro-vivo bench R-reto rows: brainless full throttle, wheel centred.
+    pub bench_straight: Vec<bool>,
+    /// carro-vivo bench measures (M7): per-car U bitmap + counters; `None` = off.
+    pub bench_measures: Option<universe::gpu::bench_measures::BenchMeasuresGpu>,
+    /// Per-slot scenario body `[fuel, fatigue, integrity, tyre_wear]` applied at birth (S200).
+    pub bench_initial_bodies: Vec<Option<[f32; 4]>>,
     pub organism_orientation: Option<universe::gpu::organism_orientation::OrganismOrientationGpu>,
     pub taxi: Option<universe::gpu::taxi::TaxiGpu>,
     pub taxi_witness: Option<universe::gpu::taxi_witness::TaxiWitnessGpu>,
@@ -420,9 +432,13 @@ impl GpuCtx {
             universe::gpu::organism::CONFIG_DISABLE_OLD_THERMAL
                 | universe::gpu::organism::CONFIG_STATIC_REST,
         )?;
-        body.reset(
+        if self.frozen_life {
+            body.set_life_flags(universe::gpu::organism::LIFE_FROZEN)?;
+        }
+        body.reset_with_initial(
             &self.queue,
             &genomes.iter().map(|g| g.organism).collect::<Vec<_>>(),
+            &self.bench_initial_bodies,
         )?;
         let mut taxi =
             universe::gpu::taxi::TaxiGpu::new(&self.device, &self.queue, self.capacity, stations);
@@ -691,6 +707,12 @@ impl GpuCtx {
             force_organism_sample: false,
             organism_feedback: None,
             feedback_mode: 0,
+            ghost_bench: false,
+            frozen_life: false,
+            bench_parked: Vec::new(),
+            bench_straight: Vec::new(),
+            bench_measures: None,
+            bench_initial_bodies: Vec::new(),
             organism_orientation: None,
             organism_samples: Vec::new(),
             traffic: None,
