@@ -42,7 +42,7 @@ struct Params {
     // documented in `src/gpu/CLAUDE.md`.
     beings_on:  u32,
     _pad0:      u32, // 0 legacy, 1 physical road-view, 2 centered legacy grid; 96B ABI
-    _pad1:      u32,
+    _pad1:      u32, // visao step B: 1 = obstacle boxes on (RETINA_SHADER_OBST)
     _pad2:      u32,
 }
 
@@ -90,6 +90,7 @@ fn voxel_at(wx: f32, wz: f32) -> u32 {
     let x = round_away_from_zero(wx / params.cell_size);
     let y = round_away_from_zero(wz / params.cell_size);
     let n = i32(params.grid_size);
+    if (obst_cell(x, y)) { return 2u; } // visao step B: obstacle box = wall
     if (x >= 0 && x < n && y >= 0 && y < n) {
         return grid[u32(y * n + x)];
     }
@@ -102,6 +103,7 @@ fn ground_voxel_at(wx: f32, wz: f32) -> u32 {
     let x = i32(floor(wx / params.cell_size));
     let z = i32(floor(wz / params.cell_size));
     let n = i32(params.grid_size);
+    if (obst_cell(x, z)) { return 2u; } // visao step B
     if (x >= 0 && x < n && z >= 0 && z < n) {
         return grid[u32(z * n + x)];
     }
@@ -114,6 +116,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx >= params.n_beings * RETINA_TOTAL) { return; }
 
     let being = idx / RETINA_TOTAL;
+    obst_being = being;
     let pix = idx % RETINA_TOTAL;
     let row = pix / RETINA_COLS;
     let col = pix % RETINA_COLS;

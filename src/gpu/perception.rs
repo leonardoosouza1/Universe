@@ -345,6 +345,11 @@ pub struct PerceptionGpu {
     /// de curvatura de `perception_temporal.wgsl` ficam fora de escopo nesta fase, ver
     /// doc de `N_SENSOR_GENES`).
     buf_sensors: wgpu::Buffer,
+    /// visao step B: per-car obstacle box `[cx0, cz0, cx1, cz1]` (i32 grid cells), binding 8
+    /// of the spatial layout; read by the shader only while `obstacles_on`.
+    buf_obst: wgpu::Buffer,
+    /// visao step B: the spatial grid samplers treat the box cells as wall.
+    pub obstacles_on: bool,
     /// Saída: WAVE_U32S u32 por ser. Copiado para buf_readback antes de mapear.
     buf_output: wgpu::Buffer,
     /// Buffer MAP_READ, tamanho = buf_output. Separado porque STORAGE | MAP_READ é inválido.
@@ -557,6 +562,7 @@ impl PerceptionGpu {
                 // (que é o estado temporal, um buffer inteiramente diferente num pipeline
                 // separado). Ver doc de `buf_sensors` no struct.
                 storage_entry(7, true), // sensores herdáveis (read-only)
+                storage_entry(8, true), // visao step B: obstacle boxes (read-only)
             ],
         });
         eprintln!("[perception] create_pipeline_layout (spatial)...");
@@ -756,6 +762,11 @@ impl PerceptionGpu {
             contents: bytemuck::cast_slice(&sensors_init),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let buf_obst = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("percep-obstacle-boxes"),
+            contents: bytemuck::cast_slice(&vec![0i32; cap.max(1) * 4]),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
 
         // ── Buffer de estado temporal por ser ─────────────────────────────────
         // TEMPORAL_STRIDE f32 por ser, zerado na criação.
@@ -857,6 +868,8 @@ impl PerceptionGpu {
             buf_heights,
             buf_poses,
             buf_sensors,
+            buf_obst,
+            obstacles_on: false,
             buf_output,
             buf_readback,
             buf_temporal,
@@ -1005,7 +1018,7 @@ impl PerceptionGpu {
                 0.0
             },
             _pad0: 0.0,
-            _pad1: 0.0,
+            _pad1: if self.obstacles_on { 1.0 } else { 0.0 },
             _pad2: 0.0,
         };
         let buf_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1050,6 +1063,10 @@ impl PerceptionGpu {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: self.buf_sensors.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: self.buf_obst.as_entire_binding(),
                 },
             ],
         });
@@ -1675,6 +1692,11 @@ impl PerceptionGpu {
     pub fn poses_buffer(&self) -> &wgpu::Buffer {
         &self.buf_poses
     }
+    /// visao step B: obstacle boxes of the spatial pass (written by `gpu_evolve`).
+    pub fn obstacle_buffer(&self) -> &wgpu::Buffer {
+        &self.buf_obst
+    }
+
     pub fn temporal_buffer(&self) -> &wgpu::Buffer {
         &self.buf_temporal
     }
@@ -1717,7 +1739,7 @@ impl PerceptionGpu {
             // tick see the same value (see `BODY_CHANNELS_ON`).
             body_on: if legacy_body_on { 1.0 } else { 0.0 },
             _pad0: 0.0,
-            _pad1: 0.0,
+            _pad1: if self.obstacles_on { 1.0 } else { 0.0 },
             _pad2: 0.0,
         };
         // gputick S1: the uniform and the three bind groups are rebuilt only when the
@@ -1769,6 +1791,10 @@ impl PerceptionGpu {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: self.buf_sensors.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: self.buf_obst.as_entire_binding(),
                 },
             ],
         });

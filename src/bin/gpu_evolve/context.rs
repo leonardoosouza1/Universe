@@ -85,7 +85,7 @@ pub struct GpuCtx {
     pub buf_retina_out: wgpu::Buffer,
     /// gputick S1: (retina params bytes, bind group) reused while the params repeat.
     /// gputick S1: (params bytes, [grid, poses, retina-out] buffers) → bind group, reused while all repeat.
-    pub retina_bg_cache: Option<(Vec<u8>, [wgpu::Buffer; 3], wgpu::BindGroup)>,
+    pub retina_bg_cache: Option<(Vec<u8>, [wgpu::Buffer; 4], wgpu::BindGroup)>,
     /// gputick S3: GPU action stage of the fused legacy tick (created on first use).
     pub race: Option<universe::gpu::race_action::RaceActionGpu>,
     /// gputick S4: life loop, impact damage and post-tick chain (needs SHADER_F64+INT64).
@@ -138,6 +138,10 @@ pub struct GpuCtx {
     /// visao `--vision-dump N`: CSV of the host vision rows (bit-identical to the GPU rows
     /// under the shadow check) of every car every N ticks; host-only, changes nothing.
     pub vision_dump: Option<(std::io::BufWriter<std::fs::File>, usize)>,
+    /// visao step B: per-car surprise obstacle box (`--obstacles`).
+    pub obstacles: Option<crate::obstacles::Obstacles>,
+    /// visao step B: host flag "the box set the front distance" of this tick (compare).
+    obst_host_front: Vec<bool>,
     pub grid_size: u32,
     pub cell_size: f32,
     pub percept: PerceptionGpu,
@@ -716,7 +720,7 @@ impl GpuCtx {
 
         let shader_retina = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("evolve-retina"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(universe::gpu::RETINA_SHADER)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(universe::gpu::RETINA_SHADER_OBST)),
         });
         let layout_retina = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("evolve-retina-layout"),
@@ -725,6 +729,7 @@ impl GpuCtx {
                 storage_entry(1, true),
                 storage_entry(2, true),
                 storage_entry(3, false),
+                storage_entry(4, true), // visao step B: obstacle boxes
             ],
         });
         let pl_retina = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -854,6 +859,8 @@ impl GpuCtx {
             vision_box_compared: 0,
             manual_gear_compared: 0,
             vision_dump: None,
+            obstacles: None,
+            obst_host_front: Vec::new(),
             brain_skip: 1,
             brain_control_direct: false,
             modular: None,
@@ -1347,6 +1354,11 @@ impl GpuCtx {
                 states[i].dist_wall_r = sense[i].dist_r;
                 states[i].dist_wall_f = sense[i].dist_f;
                 self.lap_grass[i] = sense[i].on_grass & 1 != 0;
+                if let Some(o) = self.obstacles.as_mut() {
+                    if let Some(f) = o.feedback.get_mut(i) {
+                        f.box_front = sense[i].on_grass & 4 != 0;
+                    }
+                }
                 if sense[i].on_grass & 2 != 0 {
                     // gputick S5d (review L2): sensor division/sqrt outside its proven range.
                     eprintln!(
@@ -1410,6 +1422,20 @@ impl GpuCtx {
                         let g = cmp_words[pbase + n * 8 + i * 8 + k];
                         let h = cmp_host.3[n * 8 + i * 8 + k];
                         self.sense_compare_add_at("pose.perception", f32::from_bits(g), f32::from_bits(h), i, k);
+                    }
+                }
+            }
+            // visao step B: "the box set the front distance" flag, GPU vs host.
+            if self.cmp_tick && cmp_ok && self.obstacles.is_some() && self.obst_host_front.len() == n {
+                for i in 0..n {
+                    let mut g = sense[i].on_grass & 4 != 0;
+                    if shadow_inject_hits(self.shadow_tick, i, "obstacle") {
+                        g = !g; // positive control (test only)
+                    }
+                    let h = self.obst_host_front[i];
+                    self.sense_compare_add_at("obstacle.front_flag", g as u32 as f32, h as u32 as f32, i, 2);
+                    if g && h {
+                        self.vision_box_compared += 1;
                     }
                 }
             }
@@ -1575,6 +1601,13 @@ impl GpuCtx {
                 if s.current_gear > MARCHA_PICO.load(Ordering::Relaxed) {
                     MARCHA_PICO.store(s.current_gear, Ordering::Relaxed);
                 }
+            }
+        }
+        // visao step B: last tick's command and box contact for the obstacle metrics.
+        if let Some(o) = self.obstacles.as_mut() {
+            for i in 0..n.min(o.feedback.len()) {
+                o.feedback[i].cmd = [race[i].throttle, race[i].steer, race[i].brake];
+                o.feedback[i].box_contact = (outs[i]._pad_pos.max(0.0) as u32) & 16 != 0;
             }
         }
         // 5. prev_steer and stagnation (pre-physics velocity), as on the host path.
@@ -1962,6 +1995,43 @@ impl GpuCtx {
             || (shadow_host_check()
                 && (tick_idx % shadow_sense_every() == 0 || shadow_inject_tick() == Some(tick_idx)));
         let n_prep = if !s5 || self.cmp_tick { n } else { 0 };
+        // visao step B: obstacle boxes of this tick (pre-physics pose), uploaded to the
+        // physics (collision) and perception (grid samplers) buffers; the sense pass and the
+        // retina bind the physics one.
+        if let Some(obst) = self.obstacles.as_mut() {
+            let ins: Vec<crate::obstacles::CarIn> = states
+                .iter()
+                .take(n)
+                .map(|st| {
+                    let p = &st.phys;
+                    crate::obstacles::CarIn {
+                        pos: [p.pos[0], p.pos[2]],
+                        speed: (p.vel[0] * p.vel[0] + p.vel[2] * p.vel[2]).sqrt(),
+                        alive: st.life_left > 0.0,
+                    }
+                })
+                .collect();
+            obst.brake_decel = if motor_head_linear() { 9.0 } else { 6.4 };
+            let track = crate::obstacles::Track {
+                line: &self.racing_line,
+                grid: &self.grid_cpu,
+                size: self.grid_size_cpu as usize,
+                cell: self.cell_size_cpu,
+            };
+            obst.step(tick_idx, &ins, &track);
+            let words: Vec<i32> = obst.boxes.iter().flatten().copied().collect();
+            self.queue
+                .write_buffer(self.phys_gpu.obstacle_buffer(), 0, bytemuck::cast_slice(&words));
+            self.queue
+                .write_buffer(self.percept.obstacle_buffer(), 0, bytemuck::cast_slice(&words));
+            self.phys_gpu.obstacles_on = true;
+            self.percept.obstacles_on = !obst.cfg.blind;
+        }
+        // Box of car i as the sensors see it (None when off or `--obstacle-blind`).
+        let sensed_box = |obs: &Option<crate::obstacles::Obstacles>, i: usize| -> Option<[i32; 4]> {
+            obs.as_ref().filter(|o| !o.cfg.blind).and_then(|o| o.box_of(i))
+        };
+        self.obst_host_front.clear();
         if s5 {
             self.path_sensors += 1;
         }
@@ -2282,13 +2352,16 @@ impl GpuCtx {
                 let (px, pz) = (p.pos[0], p.pos[2]);
                 let (fx, fz) = (p.fwd[0], p.fwd[2]);
                 if continuous {
-                    dists.push(crate::wall_probes::sample(
+                    let (d, front_box) = crate::wall_probes::sample_box(
                         &self.grid_cpu,
                         gs,
                         cs,
                         [px, pz],
                         [fx, fz],
-                    ));
+                        sensed_box(&self.obstacles, i),
+                    );
+                    dists.push(d);
+                    self.obst_host_front.push(front_box);
                     continue;
                 }
                 let (perp_x, perp_z) = (-fz, fx);
@@ -2609,9 +2682,12 @@ impl GpuCtx {
                 let (px, pz) = (p.pos[0], p.pos[2]);
                 let (perp_x, perp_z) = (-fz, fx);
                 let mut fwd_dist = 30.0_f32;
+                let bx = sensed_box(&self.obstacles, i);
                 for sd in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0] {
-                    let v = voxel_at(px + fx * sd, pz + fz * sd);
-                    if v == 2 || v == 3 {
+                    let (wx, wz) = (px + fx * sd, pz + fz * sd);
+                    let v = voxel_at(wx, wz);
+                    let in_box = crate::wall_probes::in_box(bx, [(wx / cs).round() as i32, (wz / cs).round() as i32]);
+                    if v == 2 || v == 3 || in_box {
                         fwd_dist = sd;
                         break;
                     }
@@ -2901,9 +2977,12 @@ impl GpuCtx {
                     bytes,
                 ));
             }
+            // visao step B: the box hit bit (contact mask 16) needs the diagnostics outputs
+            // of kernel C; they change no physics (energy/damage use `contact_metrics`).
             let contact = self.driving_diagnostics.is_some()
                 || self.collect_contact_metrics
-                || self.brain.lifetime_enabled();
+                || self.brain.lifetime_enabled()
+                || self.obstacles.is_some();
             let mut inputs: Vec<RaceIn> = Vec::with_capacity(n);
             let mut knots: Vec<f32> = Vec::with_capacity(n * KNOTS_PER_BEING);
             fused_phys.reserve(n);
@@ -3171,7 +3250,12 @@ impl GpuCtx {
                     continuous: continuous_wall_probes() as u32,
                     zero_bits: 0,
                     g_mu_bits: (0.9f32 * 9.81f32).to_bits(),
-                    vision_flags: vision_flags(),
+                    vision_flags: vision_flags()
+                        | if self.obstacles.as_ref().is_some_and(|o| !o.cfg.blind) {
+                            universe::gpu::vision::FLAG_OBSTACLES
+                        } else {
+                            0
+                        },
                     cell_size: self.cell_size_cpu,
                     half_width: rl.half_width.max(1.0),
                     total_len: rl.total_len,
@@ -3206,7 +3290,7 @@ impl GpuCtx {
             if !s5 || self.cmp_tick {
                 let gs = self.grid_size_cpu as usize;
                 let cs = self.cell_size_cpu;
-                for st in states.iter().take(n) {
+                for (i, st) in states.iter().take(n).enumerate() {
                     let p = &st.phys;
                     let row = crate::wall_probes::vision_row(
                         &self.grid_cpu,
@@ -3216,6 +3300,7 @@ impl GpuCtx {
                         [p.fwd[0], p.fwd[2]],
                         [p.vel[0], p.vel[2]],
                         p.current_gear,
+                        sensed_box(&self.obstacles, i),
                     );
                     self.vision_host_rows.extend_from_slice(&row);
                 }
@@ -3240,6 +3325,7 @@ impl GpuCtx {
                         [p.fwd[0], p.fwd[2]],
                         [p.vel[0], p.vel[2]],
                         p.current_gear,
+                        sensed_box(&self.obstacles, i),
                     );
                     let mut line = format!(
                         "{tick_idx},{i},{},{:.3},{:.3},{:.4},{},{},{:.3}",
@@ -3289,6 +3375,7 @@ impl GpuCtx {
                 poses_retina: &self.buf_poses_retina,
                 poses_percept: self.percept.poses_buffer(),
                 vision: self.vision.as_ref().map(|v| &v.buf_vision),
+                obst: Some(self.phys_gpu.obstacle_buffer()),
             };
             self.race_sense.as_mut().unwrap().encode(&mut enc, n, &sb);
         }
@@ -3329,7 +3416,8 @@ impl GpuCtx {
             // path the kernel had before this field existed.
             beings_on: retina_beings_on() as u32,
             _pad0: universe::visao::road_view_enabled() as u32,
-            _pad1: 0,
+            // visao step B: the retina sees this car's obstacle box.
+            _pad1: self.obstacles.as_ref().is_some_and(|o| !o.cfg.blind) as u32,
             _pad2: 0,
         };
         // gputick S1: uniform + bind group rebuilt when the params bytes or any bound
@@ -3339,6 +3427,7 @@ impl GpuCtx {
             self.buf_grid.clone(),
             self.buf_poses_retina.clone(),
             self.buf_retina_out.clone(),
+            self.phys_gpu.obstacle_buffer().clone(),
         ];
         let rp_hit =
             matches!(&self.retina_bg_cache, Some((k, b, _)) if *k == rp_key && *b == rp_bufs);
@@ -3380,6 +3469,10 @@ impl GpuCtx {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: self.buf_retina_out.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.phys_gpu.obstacle_buffer().as_entire_binding(),
                 },
             ],
         });

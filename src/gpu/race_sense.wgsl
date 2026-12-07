@@ -84,6 +84,18 @@ struct SenseOut {
 // `p.vision_flags != 0`.
 @group(0) @binding(11) var<storage, read_write> vision: array<f32>;
 
+// visao step B: per-car obstacle box (cx0, cz0, cx1, cz1) grid cells, inclusive; a wall
+// for every probe/ray of this car while `vision_flags & 4`.
+@group(0) @binding(12) var<storage, read> obst_boxes: array<vec4<i32>>;
+var<private> obst_being: u32 = 0u;
+// Set by `obstacle` when the cell that stopped the ray was a box cell (not the grid).
+var<private> obst_hit: bool = false;
+fn in_box(cx: i32, cz: i32) -> bool {
+    if ((p.vision_flags & 4u) == 0u) { return false; }
+    let b = obst_boxes[obst_being];
+    return cx >= b.x && cx <= b.z && cz >= b.y && cz <= b.w;
+}
+
 const VISION_STRIDE: u32 = 24u;
 // (cos, sin) f32 bits of the 21 vision rays (vision.rs RAY_CS_BITS, checked by a test):
 // fan k = -45 + 6k degrees, rear 180/-150/+150, side -67.5/+67.5. right = (-fz, fx).
@@ -425,6 +437,8 @@ fn ray_distance(px: f32, pz: f32, dx: f32, dz: f32, horizon: f32, holes: bool) -
     return result;
 }
 fn obstacle(cx: i32, cz: i32, holes: bool) -> bool {
+    obst_hit = false;
+    if (in_box(cx, cz)) { obst_hit = true; return true; }
     let ng = i32(p.grid_size);
     if (cx < 0 || cx >= ng || cz < 0 || cz >= ng) { return true; }
     let v = grid[u32(cz) * p.grid_size + u32(cx)];
@@ -436,6 +450,7 @@ fn pos_of(i: u32) -> vec2<f32> { return vec2<f32>(ph(i, p.off_pos), ph(i, p.off_
 fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n_beings) { return; }
+    obst_being = i;
     let px = ph(i, p.off_pos);
     let py = ph(i, p.off_pos + 1u);
     let pz = ph(i, p.off_pos + 2u);
@@ -451,10 +466,13 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     var dist_l = 40.0;
     var dist_r = 40.0;
     var dist_f = 50.0;
+    var box_front = false;
     if (p.continuous != 0u) {
         dist_l = ray_distance(px, pz, fz, -fx, 40.0, false);
         dist_r = ray_distance(px, pz, -fz, fx, 40.0, false);
         dist_f = ray_distance(px, pz, fx, fz, 50.0, true);
+        // visao step B: the front distance was set by the box (its stopping cell).
+        box_front = obst_hit && dist_f < 50.0;
     } else {
         let perp_x = -fz;
         let perp_z = fx;
@@ -481,8 +499,11 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     var found = false;
     for (var k = 1u; k <= 10u; k = k + 1u) {
         let sd = f32(k);
-        let v = voxel_at(px + nf(fx * sd), pz + nf(fz * sd));
-        if (!found && (v == 2u || v == 3u)) { fwd_dist = sd; found = true; }
+        let wx = px + nf(fx * sd);
+        let wz = pz + nf(fz * sd);
+        let v = voxel_at(wx, wz);
+        let bx = in_box(i32(round_away(dv(wx, p.cell_size))), i32(round_away(dv(wz, p.cell_size))));
+        if (!found && (v == 2u || v == 3u || bx)) { fwd_dist = sd; found = true; }
     }
     let tb = i * p.temporal_stride;
     temporal[tb + 16u] = dist_l;
@@ -493,7 +514,7 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     ri.fwd_dist = fwd_dist;
     race_in[i] = ri;
     let grass = select(0u, 1u, voxel_at(px, pz) == 0u);
-    if (p.vision_flags != 0u) {
+    if ((p.vision_flags & 3u) != 0u) {
         // visao: the 21 rays use the exact DDA of the probes above (host:
         // `wall_probes::vision_row`). dir = fwd*cos + right*sin, right = (-fz, fx).
         let vb = i * VISION_STRIDE;
@@ -512,7 +533,8 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         vision[vb + 22u] = select(0.0, 1.0, phys[i * p.phys_stride_words + p.off_gear] == 0u);
         vision[vb + 23u] = 0.0;
     }
-    sense_out[i] = SenseOut(dist_l, dist_r, dist_f, grass | select(0u, 2u, numeric_edge));
+    sense_out[i] = SenseOut(dist_l, dist_r, dist_f,
+        grass | select(0u, 2u, numeric_edge) | select(0u, 4u, box_front));
 }
 
 // Pass 2: racing-line channels, curve horizons and the curvature risk (temporal 28).

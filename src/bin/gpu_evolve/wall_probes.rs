@@ -15,6 +15,27 @@ pub fn distance(
     horizon_m: f32,
     detect_holes: bool,
 ) -> f32 {
+    distance_box(grid, size, cell_size_m, position, direction, horizon_m, detect_holes, None).0
+}
+
+/// visao step B: `true` when grid cell `c` lies in the obstacle box `[cx0, cz0, cx1, cz1]`.
+pub fn in_box(bx: Option<[i32; 4]>, c: [i32; 2]) -> bool {
+    bx.is_some_and(|b| c[0] >= b[0] && c[0] <= b[2] && c[1] >= b[1] && c[1] <= b[3])
+}
+
+/// `distance` with an optional per-car obstacle box (a wall); the flag says the ray was
+/// stopped by a box cell (host mirror of `race_sense.wgsl` `obstacle`/`obst_hit`).
+#[allow(clippy::too_many_arguments)]
+pub fn distance_box(
+    grid: &[u32],
+    size: usize,
+    cell_size_m: f32,
+    position: [f32; 2],
+    direction: [f32; 2],
+    horizon_m: f32,
+    detect_holes: bool,
+    bx: Option<[i32; 4]>,
+) -> (f32, bool) {
     assert!(size > 0 && grid.len() == size * size);
     assert!(cell_size_m.is_finite() && cell_size_m > 0.0);
     assert!(horizon_m.is_finite() && horizon_m >= 0.0);
@@ -26,7 +47,7 @@ pub fn distance(
     );
     let magnitude = direction[0].hypot(direction[1]);
     if magnitude <= 1e-6 {
-        return horizon_m;
+        return (horizon_m, false);
     }
     let ray = [direction[0] / magnitude, direction[1] / magnitude];
     let mut cell = [
@@ -34,6 +55,9 @@ pub fn distance(
         (position[1] / cell_size_m).round() as i32,
     ];
     let obstacle = |c: [i32; 2]| {
+        if in_box(bx, c) {
+            return true;
+        }
         if c.iter().any(|&x| x < 0 || x >= size as i32) {
             return true;
         }
@@ -41,7 +65,7 @@ pub fn distance(
         value == 2 || (detect_holes && value == 3)
     };
     if obstacle(cell) {
-        return 0.0;
+        return (0.0, in_box(bx, cell));
     }
     let mut step = [0; 2];
     let mut next = [f32::INFINITY; 2];
@@ -59,7 +83,7 @@ pub fn distance(
     for _ in 0..2 * size + 2 {
         let crossing = next[0].min(next[1]);
         if crossing > horizon_m {
-            return horizon_m;
+            return (horizon_m, false);
         }
         // At an exact corner, enter the diagonal cell; zero-length tangencies do
         // not count as a surface segment occupied by the ray.
@@ -70,10 +94,10 @@ pub fn distance(
             }
         }
         if obstacle(cell) {
-            return crossing;
+            return (crossing, in_box(bx, cell));
         }
     }
-    horizon_m
+    (horizon_m, false)
 }
 
 pub fn sample(
@@ -83,13 +107,30 @@ pub fn sample(
     position: [f32; 2],
     forward: [f32; 2],
 ) -> [f32; 3] {
+    sample_box(grid, size, cell_size_m, position, forward, None).0
+}
+
+/// `sample` with the car's obstacle box; the flag says the box set the front distance
+/// (host mirror of `SenseOut.on_grass` bit 2).
+pub fn sample_box(
+    grid: &[u32],
+    size: usize,
+    cell_size_m: f32,
+    position: [f32; 2],
+    forward: [f32; 2],
+    bx: Option<[i32; 4]>,
+) -> ([f32; 3], bool) {
     let left = [forward[1], -forward[0]];
     let right = [-forward[1], forward[0]];
-    [
-        distance(grid, size, cell_size_m, position, left, 40.0, false),
-        distance(grid, size, cell_size_m, position, right, 40.0, false),
-        distance(grid, size, cell_size_m, position, forward, 50.0, true),
-    ]
+    let (f, front_box) = distance_box(grid, size, cell_size_m, position, forward, 50.0, true, bx);
+    (
+        [
+            distance_box(grid, size, cell_size_m, position, left, 40.0, false, bx).0,
+            distance_box(grid, size, cell_size_m, position, right, 40.0, false, bx).0,
+            f,
+        ],
+        front_box && f < 50.0,
+    )
 }
 
 /// visao: host mirror of the vision row written by `race_sense.wgsl` `sense_probes`
@@ -103,12 +144,13 @@ pub fn vision_row(
     forward: [f32; 2],
     velocity: [f32; 2],
     gear: u32,
+    bx: Option<[i32; 4]>,
 ) -> [f32; universe::gpu::vision::VISION_STRIDE] {
     use universe::gpu::vision as v;
     let mut row = [0.0f32; v::VISION_STRIDE];
     for (k, slot) in row.iter_mut().enumerate().take(v::N_RAYS) {
         let dir = v::ray_dir(forward[0], forward[1], k);
-        *slot = distance(grid, size, cell_size_m, position, dir, v::ray_horizon(k), true);
+        *slot = distance_box(grid, size, cell_size_m, position, dir, v::ray_horizon(k), true, bx).0;
     }
     row[v::VLONG_SLOT] = velocity[0] * forward[0] + velocity[1] * forward[1];
     row[v::DIR_SLOT] = if gear == 0 { 1.0 } else { 0.0 };
@@ -194,7 +236,7 @@ mod tests {
             let z = 20.0 + (i % 50) as f32 * 5.1;
             let pos = [150.0, z]; // on the mirror axis x = 50 * 3 m
             let fwd = [0.0f32, if i % 2 == 0 { 1.0 } else { -1.0 }];
-            let row = vision_row(&grid, size, 3.0, pos, fwd, [0.0, 3.0], 2);
+            let row = vision_row(&grid, size, 3.0, pos, fwd, [0.0, 3.0], 2, None);
             for k in 0..v::N_RAYS {
                 let d = distance(&grid, size, 3.0, pos, v::ray_dir(fwd[0], fwd[1], k), v::ray_horizon(k), true);
                 assert_eq!(row[k].to_bits(), d.to_bits());
@@ -209,7 +251,7 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 2000);
-        let r = vision_row(&grid, size, 3.0, [150.0, 150.0], [0.0, 1.0], [0.0, -2.5], 0);
+        let r = vision_row(&grid, size, 3.0, [150.0, 150.0], [0.0, 1.0], [0.0, -2.5], 0, None);
         assert_eq!(r[v::VLONG_SLOT], -2.5);
         assert_eq!(r[v::DIR_SLOT], 1.0);
     }

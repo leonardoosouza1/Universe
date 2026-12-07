@@ -558,6 +558,11 @@ pub struct PhysicsGpu {
     buf_output: wgpu::Buffer,
     /// Readback buffer (MAP_READ | COPY_DST)
     buf_readback: wgpu::Buffer,
+    /// visao step B: per-car obstacle box `[cx0, cz0, cx1, cz1]` (i32 grid cells), binding 7
+    /// of kernel C; it collides only while `obstacles_on`.
+    buf_obst: wgpu::Buffer,
+    /// visao step B: kernel C tests the 4 probe points against the box too.
+    pub obstacles_on: bool,
     pub capacity: usize,
     pub adapter: String,
     grid_size: u32,
@@ -748,6 +753,7 @@ impl PhysicsGpu {
                 storage_entry(4, true),  // mid  (read — MidState from A)
                 storage_entry(5, true),  // mid2 (read — MidState2 from B)
                 storage_entry(6, false), // output (write)
+                storage_entry(7, true),  // visao step B: obstacle boxes
             ],
         });
         let pipe_layout_c = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -813,6 +819,12 @@ impl PhysicsGpu {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let buf_obst = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physics-obstacle-boxes"),
+            size: (cap.max(1) * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let buf_output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physics-output"),
             size: bytes_output,
@@ -844,6 +856,8 @@ impl PhysicsGpu {
             buf_mid2,
             buf_output,
             buf_readback,
+            buf_obst,
+            obstacles_on: false,
             capacity: cap,
             adapter: name,
             grid_size: grid_size as u32,
@@ -855,6 +869,12 @@ impl PhysicsGpu {
             clima_freq: 0.0,
             cache: std::sync::Mutex::new(None),
         })
+    }
+
+    /// visao step B: obstacle boxes of kernel C (also bound by `gpu_evolve`'s sense and
+    /// retina passes).
+    pub fn obstacle_buffer(&self) -> &wgpu::Buffer {
+        &self.buf_obst
     }
 
     /// D5 (ESCADA_DIFICULDADE.md) — adjusts climate: global/per-stretch grip (μ) +
@@ -1046,7 +1066,7 @@ impl PhysicsGpu {
             grid_size: self.grid_size,
             n_beings: n as u32,
             cell_size: self.cell_size,
-            _pad: 0.0,
+            _pad: if self.obstacles_on { 1.0 } else { 0.0 },
             clima_mu: self.clima_mu,
             vento_x: self.vento_x,
             vento_z: self.vento_z,
@@ -1156,6 +1176,10 @@ impl PhysicsGpu {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: self.buf_output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.buf_obst.as_entire_binding(),
                 },
             ],
         });
@@ -1282,7 +1306,7 @@ impl PhysicsGpu {
             grid_size: self.grid_size,
             n_beings: n as u32,
             cell_size: self.cell_size,
-            _pad: 0.0,
+            _pad: if self.obstacles_on { 1.0 } else { 0.0 },
             clima_mu: self.clima_mu,
             vento_x: self.vento_x,
             vento_z: self.vento_z,
@@ -1384,6 +1408,10 @@ impl PhysicsGpu {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: self.buf_output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.buf_obst.as_entire_binding(),
                 },
             ],
         });

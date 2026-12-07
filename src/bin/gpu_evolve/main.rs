@@ -107,6 +107,7 @@ mod tl;
 mod types;
 mod visual_telemetry;
 mod wall_probes;
+mod obstacles;
 
 use context::GpuCtx;
 use genome_io::{load_genome, population_seed_for, save_genome};
@@ -1345,6 +1346,9 @@ pub(crate) fn run(argv: Vec<String>) {
     let mut mod_intent_dump = false;
     // visao: `--vision-dump N` (0 = off).
     let mut vision_dump_every: usize = 0;
+    // visao step B: `--obstacles` and its parameters (local, per scenario).
+    let mut obstacle_cfg: Option<crate::obstacles::ObstacleConfig> = None;
+    let mut obstacle_opts = crate::obstacles::ObstacleConfig::default();
     let mut liquid_bypass_rows: Option<Vec<usize>> = None;
     let mut parked_rows: Option<Vec<usize>> = None;
     // carro-vivo groups, table and exam (M4/M7/M8): `bench_run.rs`.
@@ -2395,6 +2399,49 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 "--mod-intent-dump" => {
                     mod_intent_dump = true;
+                }
+                "--obstacles" => {
+                    obstacle_cfg = Some(crate::obstacles::ObstacleConfig::default());
+                }
+                "--obstacle-blind" => {
+                    obstacle_opts.blind = true;
+                }
+                "--obstacle-seed" => {
+                    i += 1;
+                    obstacle_opts.seed = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+                        eprintln!("ERROR --obstacle-seed needs an integer");
+                        crate::batch::exit(2);
+                    });
+                }
+                "--obstacle-spacing" => {
+                    i += 1;
+                    obstacle_opts.spacing_m = args.get(i).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 20.0 && v.is_finite()).unwrap_or_else(|| {
+                        eprintln!("ERROR --obstacle-spacing needs metres >= 20");
+                        crate::batch::exit(2);
+                    });
+                }
+                "--obstacle-warn" => {
+                    i += 1;
+                    let parsed = args.get(i).and_then(|v| v.split_once('-')).and_then(|(a, b)| {
+                        Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?))
+                    });
+                    match parsed {
+                        Some((lo, hi)) if lo > 0.0 && hi >= lo && hi.is_finite() => {
+                            obstacle_opts.warn_lo_s = lo;
+                            obstacle_opts.warn_hi_s = hi;
+                        }
+                        _ => {
+                            eprintln!("ERROR --obstacle-warn needs LO-HI seconds, 0 < LO <= HI");
+                            crate::batch::exit(2);
+                        }
+                    }
+                }
+                "--obstacle-size" => {
+                    i += 1;
+                    obstacle_opts.size_cells = args.get(i).and_then(|v| v.parse().ok()).filter(|v| (1..=4).contains(v)).unwrap_or_else(|| {
+                        eprintln!("ERROR --obstacle-size needs 1..=4 cells");
+                        crate::batch::exit(2);
+                    });
                 }
                 "--vision-dump" => {
                     i += 1;
@@ -5493,6 +5540,24 @@ pub(crate) fn run(argv: Vec<String>) {
         );
         crate::batch::exit(1);
     }
+    if let Some(_) = obstacle_cfg.take() {
+        if organism_taxi || ecology_on || bench.is_some() || !continuous_wall_probes() {
+            eprintln!("[ERROR] --obstacles runs on the race path with continuous wall probes only");
+            crate::batch::exit(2);
+        }
+        std::fs::create_dir_all(&out_dir).expect("create output directory");
+        let path = format!("{out_dir}/obstacles.jsonl");
+        println!(
+            "  [obstacles] on: seed {} spacing {} m warn {}-{} s size {} cells{} -> {path}",
+            obstacle_opts.seed,
+            obstacle_opts.spacing_m,
+            obstacle_opts.warn_lo_s,
+            obstacle_opts.warn_hi_s,
+            obstacle_opts.size_cells,
+            if obstacle_opts.blind { " BLIND (test control: collides, no sensor sees it)" } else { "" }
+        );
+        ctx.obstacles = Some(crate::obstacles::Obstacles::new(obstacle_opts.clone(), Some(&path)));
+    }
     if vision_dump_every > 0 {
         use std::io::Write;
         std::fs::create_dir_all(&out_dir).expect("create output directory");
@@ -5819,6 +5884,9 @@ pub(crate) fn run(argv: Vec<String>) {
     for generation_idx in 0..n_gens {
         // gen_abs = número absoluto da geração (para relatório e arquivo de save).
         let gen_abs = gen_offset + generation_idx;
+        if let Some(o) = ctx.obstacles.as_mut() {
+            o.generation = gen_abs as u64;
+        }
         if !research_distance_stages.is_empty() {
             if let Some(rate) = school_last_p_hat.take() {
                 research_distance_streak = if rate >= school_advance_p {
@@ -8338,6 +8406,10 @@ pub(crate) fn run(argv: Vec<String>) {
         batch::set_tick_loop(false);
         let n_ticks = executed_ticks;
         println!("  [gputick] gen {gen_abs} {}", ctx.path_line());
+        if let Some(o) = ctx.obstacles.as_mut() {
+            o.flush();
+            println!("  [obstacles] gen {gen_abs} (cumulative) {}", o.summary());
+        }
         if sense_compare() {
             ctx.sense_compare_report(&format!("gen {gen_abs}"));
         }
