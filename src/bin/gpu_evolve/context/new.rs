@@ -4,84 +4,91 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Start of `GpuCtx::new`: the Radeon ICD default, the shared (`--batch`) or own device + queue,
+/// and whether SHADER_F64/SHADER_INT64 were granted (moved verbatim from `new`, modsplit step 11).
+fn open_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String, bool)> {
+    let icd_radeon = "/usr/share/vulkan/icd.d/radeon_icd.json";
+    if std::path::Path::new(icd_radeon).exists() && std::env::var("VK_ICD_FILENAMES").is_err() {
+        unsafe {
+            std::env::set_var("VK_ICD_FILENAMES", icd_radeon);
+        }
+    }
+
+    // gputick S6: in a `--batch` run every scenario shares ONE device and queue.
+    let (device, queue, name) = crate::batch::device_or(|| {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))?;
+    let info = adapter.get_info();
+    let name = info.name.clone();
+    if info.device_type == wgpu::DeviceType::Cpu
+        || name.to_lowercase().contains("llvmpipe")
+        || name.to_lowercase().contains("lavapipe")
+    {
+        eprintln!("A real GPU is required; software adapter rejected: {name}");
+        return None;
+    }
+    let mut limits = wgpu::Limits::downlevel_defaults();
+    // The brain uses 16 storage buffers (bindings 1..=16), including lifetime state.
+    //
+    // O teto é de configuração, não de silício — `downlevel_defaults()` pede 4 para
+    // caber em GL antigo, e a RX 6750 XT anuncia bem mais. Pedir 12 dá folga para os
+    // próximos dois buffers sem voltar aqui a cada binding novo; se algum adaptador
+    // não suportar, `request_device` falha na abertura em vez de corromper dado.
+    // M4 (buf_gates, binding 13) estourou os 12 — subido para 16 (RX 6750 XT
+    // anuncia bem mais; medido: 12 era teto de config, não de silício).
+    limits.max_storage_buffers_per_shader_stage = 16;
+    let (raw_device, raw_queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("iara-evolve"),
+            // TIMESTAMP_QUERY and TIMESTAMP_QUERY_INSIDE_ENCODERS are requested only when
+            // the adapter offers them: asking for a feature the adapter lacks makes
+            // request_device return None, and losing the whole device to gain a profiler
+            // is a bad trade. `src/gpu/timing.rs`'s `GpuTimer::new` gates on the first bit
+            // and returns None (silently, no timings) when it was not granted; the second
+            // bit is checked separately inside `GpuTimer` (`can_mark_in_encoder`) because
+            // `scope` does not need it but `mark_begin`/`mark_end` do — those call
+            // `CommandEncoder::write_timestamp` directly, which is a different wgpu
+            // feature from the pass-level `ComputePassTimestampWrites` `scope` uses.
+            // Confirmed present on this adapter (RADV/RX 6750 XT) 2026-08-26: both bits
+            // set in `adapter.features()`. This is the device `gpu_evolve` actually runs
+            // the tick on; `src/gpu/mod.rs`'s `RetinaGpu` is a separate device used by the
+            // Bevy/`gpu_validate` path only.
+            // gputick S4: SHADER_F64 + SHADER_INT64 (life/fuel f64 and the f64 FMA barrier)
+            // when the adapter offers them; without them the fused tick is not used.
+            required_features: adapter.features()
+                & (wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                    | wgpu::Features::SHADER_F64
+                    | wgpu::Features::SHADER_INT64),
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::Performance,
+        },
+        None,
+    ))
+    .ok()?;
+    let device = Arc::new(raw_device);
+    let queue = Arc::new(raw_queue);
+    Some((device, queue, name))
+    })?;
+    let f64_ok = device
+        .features()
+        .contains(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64);
+    if !f64_ok {
+        eprintln!("[gputick] SHADER_F64/SHADER_INT64 not granted: every tick uses the two-submission path");
+    }
+    Some((device, queue, name, f64_ok))
+}
+
 impl GpuCtx {
     pub fn new(world: &VoxelWorld, capacity: usize) -> Option<Self> {
-        let icd_radeon = "/usr/share/vulkan/icd.d/radeon_icd.json";
-        if std::path::Path::new(icd_radeon).exists() && std::env::var("VK_ICD_FILENAMES").is_err() {
-            unsafe {
-                std::env::set_var("VK_ICD_FILENAMES", icd_radeon);
-            }
-        }
-
-        // gputick S6: in a `--batch` run every scenario shares ONE device and queue.
-        let (device, queue, name) = crate::batch::device_or(|| {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))?;
-        let info = adapter.get_info();
-        let name = info.name.clone();
-        if info.device_type == wgpu::DeviceType::Cpu
-            || name.to_lowercase().contains("llvmpipe")
-            || name.to_lowercase().contains("lavapipe")
-        {
-            eprintln!("A real GPU is required; software adapter rejected: {name}");
-            return None;
-        }
-        let mut limits = wgpu::Limits::downlevel_defaults();
-        // The brain uses 16 storage buffers (bindings 1..=16), including lifetime state.
-        //
-        // O teto é de configuração, não de silício — `downlevel_defaults()` pede 4 para
-        // caber em GL antigo, e a RX 6750 XT anuncia bem mais. Pedir 12 dá folga para os
-        // próximos dois buffers sem voltar aqui a cada binding novo; se algum adaptador
-        // não suportar, `request_device` falha na abertura em vez de corromper dado.
-        // M4 (buf_gates, binding 13) estourou os 12 — subido para 16 (RX 6750 XT
-        // anuncia bem mais; medido: 12 era teto de config, não de silício).
-        limits.max_storage_buffers_per_shader_stage = 16;
-        let (raw_device, raw_queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("iara-evolve"),
-                // TIMESTAMP_QUERY and TIMESTAMP_QUERY_INSIDE_ENCODERS are requested only when
-                // the adapter offers them: asking for a feature the adapter lacks makes
-                // request_device return None, and losing the whole device to gain a profiler
-                // is a bad trade. `src/gpu/timing.rs`'s `GpuTimer::new` gates on the first bit
-                // and returns None (silently, no timings) when it was not granted; the second
-                // bit is checked separately inside `GpuTimer` (`can_mark_in_encoder`) because
-                // `scope` does not need it but `mark_begin`/`mark_end` do — those call
-                // `CommandEncoder::write_timestamp` directly, which is a different wgpu
-                // feature from the pass-level `ComputePassTimestampWrites` `scope` uses.
-                // Confirmed present on this adapter (RADV/RX 6750 XT) 2026-08-26: both bits
-                // set in `adapter.features()`. This is the device `gpu_evolve` actually runs
-                // the tick on; `src/gpu/mod.rs`'s `RetinaGpu` is a separate device used by the
-                // Bevy/`gpu_validate` path only.
-                // gputick S4: SHADER_F64 + SHADER_INT64 (life/fuel f64 and the f64 FMA barrier)
-                // when the adapter offers them; without them the fused tick is not used.
-                required_features: adapter.features()
-                    & (wgpu::Features::TIMESTAMP_QUERY
-                        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-                        | wgpu::Features::SHADER_F64
-                        | wgpu::Features::SHADER_INT64),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .ok()?;
-        let device = Arc::new(raw_device);
-        let queue = Arc::new(raw_queue);
-        Some((device, queue, name))
-        })?;
-        let f64_ok = device
-            .features()
-            .contains(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64);
-        if !f64_ok {
-            eprintln!("[gputick] SHADER_F64/SHADER_INT64 not granted: every tick uses the two-submission path");
-        }
+        let (device, queue, name, f64_ok) = open_device()?;
         // 16 label slots: `tick()` uses at most 7 this session (retina, perception,
         // retina_digest, fly, brain, slow.gather, slow) plus headroom for the next kernel
         // someone adds without having to revisit this constant.

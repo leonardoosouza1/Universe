@@ -48,6 +48,15 @@ mod new;
 mod organism_tick;
 mod sense;
 mod tick;
+mod tick_encode;
+mod tick_motor;
+mod tick_prep;
+#[allow(unused_imports)]
+pub(crate) use tick_encode::*;
+#[allow(unused_imports)]
+pub(crate) use tick_motor::*;
+#[allow(unused_imports)]
+pub(crate) use tick_prep::*;
 #[allow(unused_imports)]
 pub(crate) use sense::*;
 
@@ -838,8 +847,8 @@ mod testes_ordem {
     /// trechos do mesmo tick sem montar uma GPU no teste.
     #[test]
     fn piloto_entra_antes_da_fisica() {
-        // modsplit: tick_body (both markers) moved to context/tick.rs.
-        let fonte = include_str!("tick.rs");
+        // modsplit: both markers now live in context/tick_motor.rs (pilot method first).
+        let fonte = include_str!("tick_motor.rs");
         // The markers are assembled at RUNTIME: written literally here, the
         // test's own `include_str!` would match itself (the test started
         // counting 3 occurrences of itself on the first attempt).

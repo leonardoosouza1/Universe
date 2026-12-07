@@ -4,6 +4,12 @@
 
 #[allow(unused_imports)]
 use super::*;
+#[allow(unused_imports)]
+use universe::gpu::physics::PhysicsOutputGpu;
+#[allow(unused_imports)]
+use universe::gpu::race_action::{RACE_OUT_ALIVE, RaceBindings, RaceOut};
+#[allow(unused_imports)]
+use universe::gpu::retina_digest::EXTRA_OUT_STRIDE;
 
 impl GpuCtx {
     /// gputick S3: records the action stage and the physics into the tick encoder,
@@ -23,371 +29,15 @@ impl GpuCtx {
         t_rec_gpu: Option<std::time::Instant>,
         mut cpu_phases: Vec<(&'static str, f32)>,
         s5: bool,
-        cmp_host: (Vec<u32>, Vec<f32>, Vec<u32>, Vec<u32>),
+        mut cmp_host: (Vec<u32>, Vec<f32>, Vec<u32>, Vec<u32>),
     ) -> bool {
-        use universe::gpu::physics::PhysicsOutputGpu;
-        use universe::gpu::race_action::{RACE_OUT_ALIVE, RaceBindings, RaceOut};
-        use universe::gpu::retina_digest::EXTRA_OUT_STRIDE;
-        let legacy_slow = self.modular.is_none();
-
-        // ── gputick S4: life loop (f64) on the GPU, before the action stage ──
-        let t_life = if prints_this_tick {
-            self.timer
-                .as_mut()
-                .and_then(|t| t.mark_begin(&mut enc, "race.life"))
-        } else {
-            None
-        };
-        {
-            let bb = universe::gpu::race_action::BodyBindings {
-                digest: self.retina_digest.extra_out_buffer(),
-                phys_in: self.phys_gpu.input_buffer(),
-                phys_out: self.phys_gpu.output_buffer(),
-                grid: &self.buf_grid,
-            };
-            self.race_body.as_mut().unwrap().encode_life(
-                &mut enc,
-                n,
-                self.race.as_ref().unwrap(),
-                &bb,
-            );
-        }
-        if let Some(t) = self.timer.as_mut() {
-            t.mark_end(&mut enc, t_life);
-        }
-        // ── action stage (after brain/slow/digest, before physics kernel A) ──
-        let t_act = if prints_this_tick {
-            self.timer
-                .as_mut()
-                .and_then(|t| t.mark_begin(&mut enc, "race.action"))
-        } else {
-            None
-        };
-        {
-            let bindings = RaceBindings {
-                intents: if let Some(m) = self.modular.as_ref() {
-                    m.out_buffer()
-                } else {
-                    self.brain.buf_intent()
-                },
-                slow_out: self.slow.output_buffer(),
-                digest: self.retina_digest.extra_out_buffer(),
-                phys_in: self.phys_gpu.input_buffer(),
-                mem0: self.percept.mem0_buffer(),
-                temporal: self.percept.temporal_buffer(),
-            };
-            self.race
-                .as_mut()
-                .unwrap()
-                .encode_action(&mut enc, n, &bindings);
-        }
-        if let Some(t) = self.timer.as_mut() {
-            t.mark_end(&mut enc, t_act);
-        }
-        // ── physics A/B/C in the same encoder ──
-        let t_phys = if prints_this_tick {
-            self.timer
-                .as_mut()
-                .and_then(|t| t.mark_begin(&mut enc, "physics"))
-        } else {
-            None
-        };
-        if self
-            .phys_gpu
-            .encode_step(&mut enc, self.phys_gpu.input_buffer(), n)
-            .is_err()
-        {
-            return false;
-        }
-        if let Some(t) = self.timer.as_mut() {
-            t.mark_end(&mut enc, t_phys);
-        }
-        // ── gputick S4: impact damage + post-tick chain, after physics kernel C ──
-        let t_post = if prints_this_tick {
-            self.timer
-                .as_mut()
-                .and_then(|t| t.mark_begin(&mut enc, "race.post"))
-        } else {
-            None
-        };
-        {
-            let bb = universe::gpu::race_action::BodyBindings {
-                digest: self.retina_digest.extra_out_buffer(),
-                phys_in: self.phys_gpu.input_buffer(),
-                phys_out: self.phys_gpu.output_buffer(),
-                grid: &self.buf_grid,
-            };
-            self.race_body.as_mut().unwrap().encode_post(
-                &mut enc,
-                n,
-                self.race.as_ref().unwrap(),
-                &bb,
-            );
-        }
-        if let Some(t) = self.timer.as_mut() {
-            t.mark_end(&mut enc, t_post);
-        }
-        if prints_this_tick {
-            if let Some(t) = self.timer.as_mut() {
-                t.resolve(&mut enc);
-            }
-        }
-        // ── ONE readback: physics output | digest | action results | slow output ──
-        let sz_phys = (n * std::mem::size_of::<PhysicsOutputGpu>()) as u64;
-        let sz_dig = (n * EXTRA_OUT_STRIDE * 4) as u64;
-        let sz_out = (n * std::mem::size_of::<RaceOut>()) as u64;
-        let sz_slow = if legacy_slow { (n * 3 * 4) as u64 } else { 0 };
-        let (o_dig, o_out, o_slow) = (sz_phys, sz_phys + sz_dig, sz_phys + sz_dig + sz_out);
-        // gputick S4: reverse/life state, body results and the f64 block (8-aligned).
-        let o_state = o_slow + sz_slow;
-        let sz_state = (n * 32) as u64;
-        let o_body = o_state + sz_state;
-        let sz_body = (n * std::mem::size_of::<universe::gpu::race_action::BodyOut>()) as u64;
-        // gputick S5: probe distances and grass flag (16 B per being).
-        let o_sense = o_body + sz_body;
-        let sz_sense = if s5 { (n * 16) as u64 } else { 0 };
-        let o_f64 = (o_sense + sz_sense).div_ceil(8) * 8;
-        let sz_f64 = self.race_body.as_ref().unwrap().f64_bytes(n);
-        let total = o_f64 + sz_f64;
-        {
-            let race = self.race.as_ref().unwrap();
-            let rb = &race.buf_readback;
-            enc.copy_buffer_to_buffer(self.phys_gpu.output_buffer(), 0, rb, 0, sz_phys);
-            enc.copy_buffer_to_buffer(self.retina_digest.extra_out_buffer(), 0, rb, o_dig, sz_dig);
-            enc.copy_buffer_to_buffer(race.out_buffer(), 0, rb, o_out, sz_out);
-            if sz_slow > 0 {
-                enc.copy_buffer_to_buffer(self.slow.output_buffer(), 0, rb, o_slow, sz_slow);
-            }
-            let body = self.race_body.as_ref().unwrap();
-            enc.copy_buffer_to_buffer(race.state_buffer(), 0, rb, o_state, sz_state);
-            enc.copy_buffer_to_buffer(&body.buf_out, 0, rb, o_body, sz_body);
-            enc.copy_buffer_to_buffer(&body.buf_f64, 0, rb, o_f64, sz_f64);
-            if s5 {
-                let sense = self.race_sense.as_ref().unwrap();
-                enc.copy_buffer_to_buffer(&sense.buf_out, 0, rb, o_sense, sz_sense);
-            }
-        }
-        if let Some(t) = t_rec_gpu {
-            cpu_phases.push(("rec.gpu_record", t.elapsed().as_secs_f32() * 1000.0));
-        }
-        // gputick S5 `--sense-compare`: snapshot of the temporal state and race inputs.
-        let cmp_t = (n * universe::gpu::perception::TEMPORAL_STRIDE * 4) as u64;
-        let cmp_r = (n * std::mem::size_of::<universe::gpu::race_action::RaceIn>()) as u64;
-        // gputick S5c (review M3): both pose buffers too (32 B per being each).
-        let cmp_p = (n * 64) as u64;
-        let cmp_ticket = if s5 && self.cmp_tick {
-            if self.cmp_staging.is_none() {
-                let cap = self.capacity;
-                self.cmp_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("sense-compare-staging"),
-                    size: (cap
-                        * (universe::gpu::perception::TEMPORAL_STRIDE * 4
-                            + std::mem::size_of::<universe::gpu::race_action::RaceIn>()
-                            + 64))
-                        as u64,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-            }
-            let st = self.cmp_staging.as_ref().unwrap();
-            enc.copy_buffer_to_buffer(self.percept.temporal_buffer(), 0, st, 0, cmp_t);
-            enc.copy_buffer_to_buffer(self.race.as_ref().unwrap().in_buffer(), 0, st, cmp_t, cmp_r);
-            enc.copy_buffer_to_buffer(&self.buf_poses_retina, 0, st, cmp_t + cmp_r, cmp_p / 2);
-            enc.copy_buffer_to_buffer(self.percept.poses_buffer(), 0, st, cmp_t + cmp_r + cmp_p / 2, cmp_p / 2);
-            true
-        } else {
-            false
-        };
-        if let (Some(t0), true) = (tick_t0, prints_this_tick) {
-            cpu_phases.push(("cpu.record", t0.elapsed().as_secs_f32() * 1000.0));
-        }
-        // gputick S6: inside a `--batch` tick loop the command buffer joins this tick's ONE
-        // submission of all scenarios (`batch::Batcher::arrive`).
-        if let Some((id, b)) = crate::batch::active() {
-            b.arrive(id, Some(enc.finish()));
-            self.batch_arrived = true;
-        } else {
-            self.queue.submit(Some(enc.finish()));
-        }
-        let mut cmp_words: Vec<u32> = Vec::new();
-        let words: Vec<u32> = {
-            let rb = &self.race.as_ref().unwrap().buf_readback;
-            let ticket = universe::gpu::readback::ReadbackTicket::request(rb, total);
-            let cticket = cmp_ticket.then(|| {
-                universe::gpu::readback::ReadbackTicket::request(
-                    self.cmp_staging.as_ref().unwrap(),
-                    cmp_t + cmp_r + cmp_p,
-                )
-            });
-            let t_poll = prints_this_tick.then(std::time::Instant::now);
-            self.device.poll(wgpu::Maintain::Wait);
-            if let Some(t) = t_poll {
-                cpu_phases.push(("cpu.poll", t.elapsed().as_secs_f32() * 1000.0));
-            }
-            if !ticket.is_ready() {
-                eprintln!("[race-fused] readback mapping failed; invalidating the run");
-                return false;
-            }
-            let slice = rb.slice(0..total);
-            let data = slice.get_mapped_range();
-            let v: Vec<u32> = bytemuck::pod_collect_to_vec(&data[..]);
-            drop(data);
-            rb.unmap();
-            if let Some(ct) = cticket {
-                if ct.is_ready() {
-                    let st = self.cmp_staging.as_ref().unwrap();
-                    let d = st.slice(0..cmp_t + cmp_r + cmp_p).get_mapped_range();
-                    cmp_words = bytemuck::pod_collect_to_vec(&d[..]);
-                    drop(d);
-                    st.unmap();
-                }
-            }
-            v
-        };
-        let mut total_gpu_ms: f32 = 0.0;
-        if prints_this_tick && self.timer.is_none() {
-            println!("  [perfil] no GpuTimer on this device (TIMESTAMP_QUERY not granted)");
-        }
-        if let Some(t) = self.timer.as_ref() {
-            if prints_this_tick {
-                let period = self.queue.get_timestamp_period();
-                let rows = t.read_ms(&self.device, period);
-                if rows.is_empty() {
-                    println!("  [perfil] no GPU-timed labels this tick (see stderr for why)");
-                } else {
-                    let soma: f32 = rows.iter().map(|(_, ms)| ms).sum();
-                    for (label, ms) in &rows {
-                        println!("  [perfil] {label:<22} {ms:8.4} ms");
-                    }
-                    println!(
-                        "  [perfil] {:<22} {soma:8.4} ms (sum of GPU kernels)",
-                        "TOTAL"
-                    );
-                    total_gpu_ms = soma;
-                }
-            }
-        }
-        let t_host = prints_this_tick.then(std::time::Instant::now);
-        let w = |b: u64| (b / 4) as usize;
-        let outs: &[PhysicsOutputGpu] = bytemuck::cast_slice(&words[..w(o_dig)]);
-        let digest: &[f32] = bytemuck::cast_slice(&words[w(o_dig)..w(o_out)]);
-        let race: &[RaceOut] = bytemuck::cast_slice(&words[w(o_out)..w(o_slow)]);
-        let slow_raw: &[f32] = bytemuck::cast_slice(&words[w(o_slow)..w(o_state)]);
-        let life_bits: Vec<u32> = (0..n).map(|i| words[w(o_state) + i * 8 + 5]).collect();
-        let body_out: Vec<universe::gpu::race_action::BodyOut> =
-            bytemuck::pod_collect_to_vec(bytemuck::cast_slice::<u32, u8>(&words[w(o_body)..w(o_body + sz_body)]));
-        let f64s: Vec<f64> =
-            bytemuck::pod_collect_to_vec(bytemuck::cast_slice::<u32, u8>(&words[w(o_f64)..w(total)]));
-        // gputick S5: probe distances and grass flag from the GPU; compare mode statistics.
-        if s5 {
-            let sense: Vec<universe::gpu::race_action::SenseOut> = bytemuck::pod_collect_to_vec(
-                bytemuck::cast_slice::<u32, u8>(&words[w(o_sense)..w(o_sense + sz_sense)]),
-            );
-            for i in 0..n {
-                states[i].dist_wall_l = sense[i].dist_l;
-                states[i].dist_wall_r = sense[i].dist_r;
-                states[i].dist_wall_f = sense[i].dist_f;
-                self.lap_grass[i] = sense[i].on_grass & 1 != 0;
-                if sense[i].on_grass & 2 != 0 {
-                    // gputick S5d (review L2): sensor division/sqrt outside its proven range.
-                    eprintln!(
-                        "[gputick] numeric edge in the GPU sensors car {i} tick {}; aborting",
-                        self.shadow_tick
-                    );
-                    crate::batch::exit(1);
-                }
-            }
-            let cmp_ok = !cmp_words.is_empty()
-                && cmp_host.0.len() == n * universe::gpu::perception::HOST_SLOT_COUNT
-                && cmp_host.2.len() == n * 20
-                && cmp_host.3.len() == n * 16;
-            if self.cmp_tick && !cmp_ok {
-                // gputick S5c (review M3): a skipped compare tick fails the run at the report.
-                self.sense_skipped += 1;
-                if shadow_host_check() {
-                    eprintln!("[shadow] sensor comparison skipped at tick {} (readback missing or shape mismatch)", self.shadow_tick);
-                    crate::batch::exit(1);
-                }
-            }
-            if self.cmp_tick && cmp_ok {
-                self.path_sense_cmp += 1;
-                let stride = universe::gpu::perception::TEMPORAL_STRIDE;
-                let hs = universe::gpu::perception::HOST_SLOT_COUNT;
-                for i in 0..n {
-                    for k in 0..hs {
-                        let slot = 10 + k + usize::from(k >= 9);
-                        if slot == 32 {
-                            continue; // reverse timer: GPU reverse step, not a sensor
-                        }
-                        let mut g = f32::from_bits(cmp_words[i * stride + slot]);
-                        if k == 0 && shadow_inject_hits(self.shadow_tick, i, "sensor") {
-                            g = f32::from_bits(g.to_bits() ^ 1); // positive control (test only)
-                        }
-                        let h = f32::from_bits(cmp_host.0[i * hs + k]);
-                        self.sense_compare_add_at(slot_family(slot), g, h, i, slot);
-                    }
-                    let rbase = n * stride + i * 20;
-                    if let Some(&h) = cmp_host.1.get(i) {
-                        self.sense_compare_add_at("reverse_probe", f32::from_bits(cmp_words[rbase + 16]), h, i, 16);
-                    }
-                    // Race-input fields written by the sense pass (RaceIn word index).
-                    for (fam, k) in [
-                        ("race_in.speed", 2usize),
-                        ("race_in.rpm_excess", 3),
-                        ("race_in.rpm_high", 4),
-                        ("race_in.wall_close", 5),
-                        ("race_in.rpm", 10),
-                        ("race_in.max_rpm1", 11),
-                    ] {
-                        let (g, h) = (cmp_words[rbase + k], cmp_host.2[i * 20 + k]);
-                        self.sense_compare_add_at(fam, f32::from_bits(g), f32::from_bits(h), i, k);
-                    }
-                    // Pose buffers (retina 8 words, perception 8 words per being).
-                    let pbase = n * stride + n * 20;
-                    for k in 0..8 {
-                        let g = cmp_words[pbase + i * 8 + k];
-                        let h = cmp_host.3[i * 8 + k];
-                        self.sense_compare_add_at("pose.retina", f32::from_bits(g), f32::from_bits(h), i, k);
-                        let g = cmp_words[pbase + n * 8 + i * 8 + k];
-                        let h = cmp_host.3[n * 8 + i * 8 + k];
-                        self.sense_compare_add_at("pose.perception", f32::from_bits(g), f32::from_bits(h), i, k);
-                    }
-                }
-            }
-        }
-
-        // 1. Reverse state machine results (ran before the life loop on the host path).
-        for i in 0..n {
-            let r = &race[i];
-            states[i].reverse_timer = r.rev_remaining;
-            states[i].post_reverse_lockout = r.rev_lockout;
-            states[i].re_falhas = r.rev_failures.min(u8::MAX as u32) as u8;
-            states[i].re_desde_saida = r.rev_since;
-            if r.rev_reset != 0 {
-                states[i].stagnation_ticks = 0;
-            }
-        }
-        // 2. Slow samples and raw motor for the replay (same sources as before).
-        if legacy_slow && self.slow_samples.len() < 20_000 {
-            for i in 0..n.min(8) {
-                self.slow_samples
-                    .push(vec![slow_raw[i * 3], slow_raw[i * 3 + 1], slow_raw[i * 3 + 2]]);
-            }
-        }
-        if self.replay_capture {
-            self.replay_raw_motor = race[..n].iter().map(|r| [r.raw0, r.raw1, r.raw2]).collect();
-        }
-        // gputick S4b (review L1): a corrected division/sqrt left its proven range.
-        for (i, b) in body_out.iter().enumerate().take(n) {
-            if b.flags & universe::gpu::race_action::BODY_EDGE != 0 {
-                eprintln!(
-                    "[gputick] numeric edge in the GPU chain (division/sqrt outside the proven range or |yaw step| >= 120 rad) car {i} tick {}; aborting",
-                    self.shadow_tick
-                );
-                crate::batch::exit(1);
-            }
-        }
-        // gputick S4b (review M1): host life loop on copies, compared bit for bit.
+        let mut cx_fused_record = match self.fused_record(&mut enc, n, prints_this_tick) { Ok(v) => v, Err(r) => return r };
+        let cx_fused_read = match self.fused_submit_and_read(&mut cx_fused_record, enc, n, prints_this_tick, tick_t0, t_rec_gpu, &mut cpu_phases, s5) { Ok(v) => v, Err(r) => return r };
+        let cx_fused_apply = self.fused_apply_outputs(&mut cx_fused_record, &cx_fused_read, states, n, prints_this_tick, s5, &mut cmp_host);
+        // ── modsplit: the not-yet-extracted rest of finish_fused_tick reads plain locals ──
+        let FusedRecord { .. } = cx_fused_record;
+        let FusedRead { .. } = cx_fused_read;
+        let FusedApply { body_out, digest, f64s, life_bits, outs, race, t_host, total_gpu_ms, .. } = cx_fused_apply;
         let shadow = shadow_host_check();
         let mut shadow_life: Vec<LifeView> = Vec::new();
         if shadow {
@@ -770,3 +420,427 @@ impl GpuCtx {
     }
 
 }
+/// What `GpuCtx::fused_record` hands to the rest of the tick.
+pub(crate) struct FusedRecord {
+    pub(crate) legacy_slow: bool,
+}
+
+impl GpuCtx {
+    /// Records the fused path into the tick's encoder: life loop (f64), action stage, physics A/B/C,
+    /// impact damage + post-tick chain, timers. `Err(false)` ends the tick (physics dispatch failed).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fused_record(&mut self, enc: &mut wgpu::CommandEncoder, n: usize, prints_this_tick: bool) -> Result<FusedRecord, bool> {
+        let legacy_slow = self.modular.is_none();
+
+        // ── gputick S4: life loop (f64) on the GPU, before the action stage ──
+        let t_life = if prints_this_tick {
+            self.timer
+                .as_mut()
+                .and_then(|t| t.mark_begin(&mut *enc, "race.life"))
+        } else {
+            None
+        };
+        {
+            let bb = universe::gpu::race_action::BodyBindings {
+                digest: self.retina_digest.extra_out_buffer(),
+                phys_in: self.phys_gpu.input_buffer(),
+                phys_out: self.phys_gpu.output_buffer(),
+                grid: &self.buf_grid,
+            };
+            self.race_body.as_mut().unwrap().encode_life(
+                &mut *enc,
+                n,
+                self.race.as_ref().unwrap(),
+                &bb,
+            );
+        }
+        if let Some(t) = self.timer.as_mut() {
+            t.mark_end(&mut *enc, t_life);
+        }
+        // ── action stage (after brain/slow/digest, before physics kernel A) ──
+        let t_act = if prints_this_tick {
+            self.timer
+                .as_mut()
+                .and_then(|t| t.mark_begin(&mut *enc, "race.action"))
+        } else {
+            None
+        };
+        {
+            let bindings = RaceBindings {
+                intents: if let Some(m) = self.modular.as_ref() {
+                    m.out_buffer()
+                } else {
+                    self.brain.buf_intent()
+                },
+                slow_out: self.slow.output_buffer(),
+                digest: self.retina_digest.extra_out_buffer(),
+                phys_in: self.phys_gpu.input_buffer(),
+                mem0: self.percept.mem0_buffer(),
+                temporal: self.percept.temporal_buffer(),
+            };
+            self.race
+                .as_mut()
+                .unwrap()
+                .encode_action(&mut *enc, n, &bindings);
+        }
+        if let Some(t) = self.timer.as_mut() {
+            t.mark_end(&mut *enc, t_act);
+        }
+        // ── physics A/B/C in the same encoder ──
+        let t_phys = if prints_this_tick {
+            self.timer
+                .as_mut()
+                .and_then(|t| t.mark_begin(&mut *enc, "physics"))
+        } else {
+            None
+        };
+        if self
+            .phys_gpu
+            .encode_step(&mut *enc, self.phys_gpu.input_buffer(), n)
+            .is_err()
+        {
+            return Err(false);
+        }
+        if let Some(t) = self.timer.as_mut() {
+            t.mark_end(&mut *enc, t_phys);
+        }
+        // ── gputick S4: impact damage + post-tick chain, after physics kernel C ──
+        let t_post = if prints_this_tick {
+            self.timer
+                .as_mut()
+                .and_then(|t| t.mark_begin(&mut *enc, "race.post"))
+        } else {
+            None
+        };
+        {
+            let bb = universe::gpu::race_action::BodyBindings {
+                digest: self.retina_digest.extra_out_buffer(),
+                phys_in: self.phys_gpu.input_buffer(),
+                phys_out: self.phys_gpu.output_buffer(),
+                grid: &self.buf_grid,
+            };
+            self.race_body.as_mut().unwrap().encode_post(
+                &mut *enc,
+                n,
+                self.race.as_ref().unwrap(),
+                &bb,
+            );
+        }
+        if let Some(t) = self.timer.as_mut() {
+            t.mark_end(&mut *enc, t_post);
+        }
+        if prints_this_tick {
+            if let Some(t) = self.timer.as_mut() {
+                t.resolve(&mut *enc);
+            }
+        }
+        Ok(FusedRecord { legacy_slow })
+    }
+}
+
+/// What `GpuCtx::fused_submit_and_read` hands to the rest of the tick.
+pub(crate) struct FusedRead {
+    pub(crate) cmp_words: Vec<u32>,
+    pub(crate) o_body: u64,
+    pub(crate) o_dig: u64,
+    pub(crate) o_f64: u64,
+    pub(crate) o_out: u64,
+    pub(crate) o_sense: u64,
+    pub(crate) o_slow: u64,
+    pub(crate) o_state: u64,
+    pub(crate) sz_body: u64,
+    pub(crate) sz_sense: u64,
+    pub(crate) total: u64,
+    pub(crate) words: Vec<u32>,
+}
+
+impl GpuCtx {
+    /// Readback layout and copies (physics | digest | action | slow | state | body | f64 | sense), the
+    /// S5 compare staging, the tick's submission (or its batch hand-off) and the single readback.
+    /// `Err(false)` ends the tick (readback failed).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fused_submit_and_read(&mut self, cx_fused_record: &mut FusedRecord, mut enc: wgpu::CommandEncoder, n: usize, prints_this_tick: bool, tick_t0: Option<std::time::Instant>, t_rec_gpu: Option<std::time::Instant>, cpu_phases: &mut Vec<(&'static str, f32)>, s5: bool) -> Result<FusedRead, bool> {
+        let FusedRecord { legacy_slow, .. } = *cx_fused_record;
+        // ── ONE readback: physics output | digest | action results | slow output ──
+        let sz_phys = (n * std::mem::size_of::<PhysicsOutputGpu>()) as u64;
+        let sz_dig = (n * EXTRA_OUT_STRIDE * 4) as u64;
+        let sz_out = (n * std::mem::size_of::<RaceOut>()) as u64;
+        let sz_slow = if legacy_slow { (n * 3 * 4) as u64 } else { 0 };
+        let (o_dig, o_out, o_slow) = (sz_phys, sz_phys + sz_dig, sz_phys + sz_dig + sz_out);
+        // gputick S4: reverse/life state, body results and the f64 block (8-aligned).
+        let o_state = o_slow + sz_slow;
+        let sz_state = (n * 32) as u64;
+        let o_body = o_state + sz_state;
+        let sz_body = (n * std::mem::size_of::<universe::gpu::race_action::BodyOut>()) as u64;
+        // gputick S5: probe distances and grass flag (16 B per being).
+        let o_sense = o_body + sz_body;
+        let sz_sense = if s5 { (n * 16) as u64 } else { 0 };
+        let o_f64 = (o_sense + sz_sense).div_ceil(8) * 8;
+        let sz_f64 = self.race_body.as_ref().unwrap().f64_bytes(n);
+        let total = o_f64 + sz_f64;
+        {
+            let race = self.race.as_ref().unwrap();
+            let rb = &race.buf_readback;
+            enc.copy_buffer_to_buffer(self.phys_gpu.output_buffer(), 0, rb, 0, sz_phys);
+            enc.copy_buffer_to_buffer(self.retina_digest.extra_out_buffer(), 0, rb, o_dig, sz_dig);
+            enc.copy_buffer_to_buffer(race.out_buffer(), 0, rb, o_out, sz_out);
+            if sz_slow > 0 {
+                enc.copy_buffer_to_buffer(self.slow.output_buffer(), 0, rb, o_slow, sz_slow);
+            }
+            let body = self.race_body.as_ref().unwrap();
+            enc.copy_buffer_to_buffer(race.state_buffer(), 0, rb, o_state, sz_state);
+            enc.copy_buffer_to_buffer(&body.buf_out, 0, rb, o_body, sz_body);
+            enc.copy_buffer_to_buffer(&body.buf_f64, 0, rb, o_f64, sz_f64);
+            if s5 {
+                let sense = self.race_sense.as_ref().unwrap();
+                enc.copy_buffer_to_buffer(&sense.buf_out, 0, rb, o_sense, sz_sense);
+            }
+        }
+        if let Some(t) = t_rec_gpu {
+            cpu_phases.push(("rec.gpu_record", t.elapsed().as_secs_f32() * 1000.0));
+        }
+        // gputick S5 `--sense-compare`: snapshot of the temporal state and race inputs.
+        let cmp_t = (n * universe::gpu::perception::TEMPORAL_STRIDE * 4) as u64;
+        let cmp_r = (n * std::mem::size_of::<universe::gpu::race_action::RaceIn>()) as u64;
+        // gputick S5c (review M3): both pose buffers too (32 B per being each).
+        let cmp_p = (n * 64) as u64;
+        let cmp_ticket = if s5 && self.cmp_tick {
+            if self.cmp_staging.is_none() {
+                let cap = self.capacity;
+                self.cmp_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sense-compare-staging"),
+                    size: (cap
+                        * (universe::gpu::perception::TEMPORAL_STRIDE * 4
+                            + std::mem::size_of::<universe::gpu::race_action::RaceIn>()
+                            + 64))
+                        as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            let st = self.cmp_staging.as_ref().unwrap();
+            enc.copy_buffer_to_buffer(self.percept.temporal_buffer(), 0, st, 0, cmp_t);
+            enc.copy_buffer_to_buffer(self.race.as_ref().unwrap().in_buffer(), 0, st, cmp_t, cmp_r);
+            enc.copy_buffer_to_buffer(&self.buf_poses_retina, 0, st, cmp_t + cmp_r, cmp_p / 2);
+            enc.copy_buffer_to_buffer(self.percept.poses_buffer(), 0, st, cmp_t + cmp_r + cmp_p / 2, cmp_p / 2);
+            true
+        } else {
+            false
+        };
+        if let (Some(t0), true) = (tick_t0, prints_this_tick) {
+            cpu_phases.push(("cpu.record", t0.elapsed().as_secs_f32() * 1000.0));
+        }
+        // gputick S6: inside a `--batch` tick loop the command buffer joins this tick's ONE
+        // submission of all scenarios (`batch::Batcher::arrive`).
+        if let Some((id, b)) = crate::batch::active() {
+            b.arrive(id, Some(enc.finish()));
+            self.batch_arrived = true;
+        } else {
+            self.queue.submit(Some(enc.finish()));
+        }
+        let mut cmp_words: Vec<u32> = Vec::new();
+        let words: Vec<u32> = {
+            let rb = &self.race.as_ref().unwrap().buf_readback;
+            let ticket = universe::gpu::readback::ReadbackTicket::request(rb, total);
+            let cticket = cmp_ticket.then(|| {
+                universe::gpu::readback::ReadbackTicket::request(
+                    self.cmp_staging.as_ref().unwrap(),
+                    cmp_t + cmp_r + cmp_p,
+                )
+            });
+            let t_poll = prints_this_tick.then(std::time::Instant::now);
+            self.device.poll(wgpu::Maintain::Wait);
+            if let Some(t) = t_poll {
+                cpu_phases.push(("cpu.poll", t.elapsed().as_secs_f32() * 1000.0));
+            }
+            if !ticket.is_ready() {
+                eprintln!("[race-fused] readback mapping failed; invalidating the run");
+                return Err(false);
+            }
+            let slice = rb.slice(0..total);
+            let data = slice.get_mapped_range();
+            let v: Vec<u32> = bytemuck::pod_collect_to_vec(&data[..]);
+            drop(data);
+            rb.unmap();
+            if let Some(ct) = cticket {
+                if ct.is_ready() {
+                    let st = self.cmp_staging.as_ref().unwrap();
+                    let d = st.slice(0..cmp_t + cmp_r + cmp_p).get_mapped_range();
+                    cmp_words = bytemuck::pod_collect_to_vec(&d[..]);
+                    drop(d);
+                    st.unmap();
+                }
+            }
+            v
+        };
+        Ok(FusedRead { cmp_words, o_body, o_dig, o_f64, o_out, o_sense, o_slow, o_state, sz_body, sz_sense, total, words })
+    }
+}
+
+/// What `GpuCtx::fused_apply_outputs` hands to the rest of the tick.
+pub(crate) struct FusedApply<'a> {
+    pub(crate) body_out: Vec<universe::gpu::race_action::BodyOut>,
+    pub(crate) digest: &'a [f32],
+    pub(crate) f64s: Vec<f64>,
+    pub(crate) life_bits: Vec<u32>,
+    pub(crate) outs: &'a [universe::gpu::physics::PhysicsOutputGpu],
+    pub(crate) race: &'a [RaceOut],
+    pub(crate) t_host: Option<std::time::Instant>,
+    pub(crate) total_gpu_ms: f32,
+}
+
+impl GpuCtx {
+    /// Host side of the single readback: GPU timers, the S5 sensor compare, physics outputs into the
+    /// beings, slow samples, replay motor capture and body outputs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fused_apply_outputs<'a>(&mut self, cx_fused_record: &mut FusedRecord, cx_fused_read: &'a FusedRead, states: &mut Vec<BeingState>, n: usize, prints_this_tick: bool, s5: bool, cmp_host: &mut (Vec<u32>, Vec<f32>, Vec<u32>, Vec<u32>)) -> FusedApply<'a> {
+        let FusedRecord { legacy_slow, .. } = *cx_fused_record;
+        let FusedRead { ref cmp_words, o_body, o_dig, o_f64, o_out, o_sense, o_slow, o_state, sz_body, sz_sense, total, ref words, .. } = *cx_fused_read;
+        let mut total_gpu_ms: f32 = 0.0;
+        if prints_this_tick && self.timer.is_none() {
+            println!("  [perfil] no GpuTimer on this device (TIMESTAMP_QUERY not granted)");
+        }
+        if let Some(t) = self.timer.as_ref() {
+            if prints_this_tick {
+                let period = self.queue.get_timestamp_period();
+                let rows = t.read_ms(&self.device, period);
+                if rows.is_empty() {
+                    println!("  [perfil] no GPU-timed labels this tick (see stderr for why)");
+                } else {
+                    let soma: f32 = rows.iter().map(|(_, ms)| ms).sum();
+                    for (label, ms) in &rows {
+                        println!("  [perfil] {label:<22} {ms:8.4} ms");
+                    }
+                    println!(
+                        "  [perfil] {:<22} {soma:8.4} ms (sum of GPU kernels)",
+                        "TOTAL"
+                    );
+                    total_gpu_ms = soma;
+                }
+            }
+        }
+        let t_host = prints_this_tick.then(std::time::Instant::now);
+        let w = |b: u64| (b / 4) as usize;
+        let outs: &[PhysicsOutputGpu] = bytemuck::cast_slice(&words[..w(o_dig)]);
+        let digest: &[f32] = bytemuck::cast_slice(&words[w(o_dig)..w(o_out)]);
+        let race: &[RaceOut] = bytemuck::cast_slice(&words[w(o_out)..w(o_slow)]);
+        let slow_raw: &[f32] = bytemuck::cast_slice(&words[w(o_slow)..w(o_state)]);
+        let life_bits: Vec<u32> = (0..n).map(|i| words[w(o_state) + i * 8 + 5]).collect();
+        let body_out: Vec<universe::gpu::race_action::BodyOut> =
+            bytemuck::pod_collect_to_vec(bytemuck::cast_slice::<u32, u8>(&words[w(o_body)..w(o_body + sz_body)]));
+        let f64s: Vec<f64> =
+            bytemuck::pod_collect_to_vec(bytemuck::cast_slice::<u32, u8>(&words[w(o_f64)..w(total)]));
+        // gputick S5: probe distances and grass flag from the GPU; compare mode statistics.
+        if s5 {
+            let sense: Vec<universe::gpu::race_action::SenseOut> = bytemuck::pod_collect_to_vec(
+                bytemuck::cast_slice::<u32, u8>(&words[w(o_sense)..w(o_sense + sz_sense)]),
+            );
+            for i in 0..n {
+                states[i].dist_wall_l = sense[i].dist_l;
+                states[i].dist_wall_r = sense[i].dist_r;
+                states[i].dist_wall_f = sense[i].dist_f;
+                self.lap_grass[i] = sense[i].on_grass & 1 != 0;
+                if sense[i].on_grass & 2 != 0 {
+                    // gputick S5d (review L2): sensor division/sqrt outside its proven range.
+                    eprintln!(
+                        "[gputick] numeric edge in the GPU sensors car {i} tick {}; aborting",
+                        self.shadow_tick
+                    );
+                    crate::batch::exit(1);
+                }
+            }
+            let cmp_ok = !cmp_words.is_empty()
+                && cmp_host.0.len() == n * universe::gpu::perception::HOST_SLOT_COUNT
+                && cmp_host.2.len() == n * 20
+                && cmp_host.3.len() == n * 16;
+            if self.cmp_tick && !cmp_ok {
+                // gputick S5c (review M3): a skipped compare tick fails the run at the report.
+                self.sense_skipped += 1;
+                if shadow_host_check() {
+                    eprintln!("[shadow] sensor comparison skipped at tick {} (readback missing or shape mismatch)", self.shadow_tick);
+                    crate::batch::exit(1);
+                }
+            }
+            if self.cmp_tick && cmp_ok {
+                self.path_sense_cmp += 1;
+                let stride = universe::gpu::perception::TEMPORAL_STRIDE;
+                let hs = universe::gpu::perception::HOST_SLOT_COUNT;
+                for i in 0..n {
+                    for k in 0..hs {
+                        let slot = 10 + k + usize::from(k >= 9);
+                        if slot == 32 {
+                            continue; // reverse timer: GPU reverse step, not a sensor
+                        }
+                        let mut g = f32::from_bits(cmp_words[i * stride + slot]);
+                        if k == 0 && shadow_inject_hits(self.shadow_tick, i, "sensor") {
+                            g = f32::from_bits(g.to_bits() ^ 1); // positive control (test only)
+                        }
+                        let h = f32::from_bits(cmp_host.0[i * hs + k]);
+                        self.sense_compare_add_at(slot_family(slot), g, h, i, slot);
+                    }
+                    let rbase = n * stride + i * 20;
+                    if let Some(&h) = cmp_host.1.get(i) {
+                        self.sense_compare_add_at("reverse_probe", f32::from_bits(cmp_words[rbase + 16]), h, i, 16);
+                    }
+                    // Race-input fields written by the sense pass (RaceIn word index).
+                    for (fam, k) in [
+                        ("race_in.speed", 2usize),
+                        ("race_in.rpm_excess", 3),
+                        ("race_in.rpm_high", 4),
+                        ("race_in.wall_close", 5),
+                        ("race_in.rpm", 10),
+                        ("race_in.max_rpm1", 11),
+                    ] {
+                        let (g, h) = (cmp_words[rbase + k], cmp_host.2[i * 20 + k]);
+                        self.sense_compare_add_at(fam, f32::from_bits(g), f32::from_bits(h), i, k);
+                    }
+                    // Pose buffers (retina 8 words, perception 8 words per being).
+                    let pbase = n * stride + n * 20;
+                    for k in 0..8 {
+                        let g = cmp_words[pbase + i * 8 + k];
+                        let h = cmp_host.3[i * 8 + k];
+                        self.sense_compare_add_at("pose.retina", f32::from_bits(g), f32::from_bits(h), i, k);
+                        let g = cmp_words[pbase + n * 8 + i * 8 + k];
+                        let h = cmp_host.3[n * 8 + i * 8 + k];
+                        self.sense_compare_add_at("pose.perception", f32::from_bits(g), f32::from_bits(h), i, k);
+                    }
+                }
+            }
+        }
+
+        // 1. Reverse state machine results (ran before the life loop on the host path).
+        for i in 0..n {
+            let r = &race[i];
+            states[i].reverse_timer = r.rev_remaining;
+            states[i].post_reverse_lockout = r.rev_lockout;
+            states[i].re_falhas = r.rev_failures.min(u8::MAX as u32) as u8;
+            states[i].re_desde_saida = r.rev_since;
+            if r.rev_reset != 0 {
+                states[i].stagnation_ticks = 0;
+            }
+        }
+        // 2. Slow samples and raw motor for the replay (same sources as before).
+        if legacy_slow && self.slow_samples.len() < 20_000 {
+            for i in 0..n.min(8) {
+                self.slow_samples
+                    .push(vec![slow_raw[i * 3], slow_raw[i * 3 + 1], slow_raw[i * 3 + 2]]);
+            }
+        }
+        if self.replay_capture {
+            self.replay_raw_motor = race[..n].iter().map(|r| [r.raw0, r.raw1, r.raw2]).collect();
+        }
+        // gputick S4b (review L1): a corrected division/sqrt left its proven range.
+        for (i, b) in body_out.iter().enumerate().take(n) {
+            if b.flags & universe::gpu::race_action::BODY_EDGE != 0 {
+                eprintln!(
+                    "[gputick] numeric edge in the GPU chain (division/sqrt outside the proven range or |yaw step| >= 120 rad) car {i} tick {}; aborting",
+                    self.shadow_tick
+                );
+                crate::batch::exit(1);
+            }
+        }
+        // gputick S4b (review M1): host life loop on copies, compared bit for bit.
+        FusedApply { body_out, digest, f64s, life_bits, outs, race, t_host, total_gpu_ms }
+    }
+}
+
