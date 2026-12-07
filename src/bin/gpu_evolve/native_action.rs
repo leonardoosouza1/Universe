@@ -155,6 +155,18 @@ pub struct MotorTrace {
     pub brake_suppression: BrakeSuppression,
     pub override_cause: OverrideCause,
     pub final_command: [f32; 3],
+    /// carro: actuator stage of this tick (absent when the stage is off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actuator: Option<ActuatorTrace>,
+}
+
+/// carro: previous applied position, target (after the single pedal) and applied output,
+/// (throttle, steer, brake).
+#[derive(Clone, Copy, Serialize)]
+pub struct ActuatorTrace {
+    pub previous: [f32; 3],
+    pub target: [f32; 3],
+    pub applied: [f32; 3],
 }
 
 impl MotorTrace {
@@ -174,6 +186,7 @@ impl MotorTrace {
             brake_suppression: mapped.brake_suppression,
             override_cause: OverrideCause::None,
             final_command: mapped.command.as_array(),
+            actuator: None,
         }
     }
 

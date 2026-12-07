@@ -715,13 +715,15 @@ pub fn shadow_sense_every() -> usize {
     SHADOW_SENSE_EVERY.load(Ordering::Relaxed).max(1) as usize
 }
 /// Quantities `--shadow-inject` accepts (the first five map onto their shadow names).
-pub const SHADOW_INJECT_NAMES: [&str; 16] = [
+pub const SHADOW_INJECT_NAMES: [&str; 20] = [
     "life", "fuel", "laps", "impact", "checkpoint", "odometer_step", "odometer_total",
     "center_prog", "wp_near", "joy_tick", "joy_streak", "yaw", "sensor",
     // visao: first fan distance of the car (vision rows) / manual reverse gear decision
     "fan", "manual_gear",
     // visao A2: ch89 byte of the published wave
     "wave",
+    // carro: command before the actuators, actuator output, life capacity lost
+    "command", "actuator", "cap_loss", "pedal_sense",
 ];
 /// gputick S6c (test only, batch only): `--test-panic-tick T` panics at the start of tick T
 /// (proves a failing scenario does not hang the others). -1 = off.

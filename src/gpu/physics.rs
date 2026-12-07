@@ -100,6 +100,9 @@ pub const POWER_CONSISTENT_STEERING_FLAG: u32 = 1 << 10;
 pub const IMPLICIT_WHEEL_FLAG: u32 = 1 << 11;
 /// Opt-in immediate TCS cut with a 100 ms torque recovery timescale.
 pub const BOUNDED_TCS_FLAG: u32 = 1 << 12;
+/// carro `--hole-physics`: over a hole cell grip x0.4, drag, yaw kick and wheel pull
+/// (physics_b.wgsl). Off for every existing path.
+pub const HOLE_PHYSICS_FLAG: u32 = 1 << 14;
 /// Versioned resident stall, paid starter and gearbox contract. Input83 is starter authorization.
 pub const POWERTRAIN_V2_FLAG: u32 = 1 << 13;
 pub const STABLE_WHEEL_FLAGS: u32 = IMPLICIT_WHEEL_FLAG | BOUNDED_TCS_FLAG;

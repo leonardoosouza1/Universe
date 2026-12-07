@@ -54,7 +54,19 @@ pub struct RaceParams {
     /// visao `--manual-reverse`: 0 = automatic reverse (historical); `k + 1` = no
     /// automatic reverse, the reverse gear is a brain decision read at `intents[ib + k]`.
     pub manual_rev: u32,
+    /// carro (honest car): bit0 no control damage, bit1 single pedal, bit2 actuator
+    /// stage; 0 = historical path.
+    pub honest: u32,
+    /// Max actuator travel per tick (4.0 = no limit), `honest_car::steps`.
+    pub step_thr: f32,
+    pub step_steer: f32,
+    pub step_brake: f32,
 }
+
+/// `RaceParams::honest` bits.
+pub const HONEST_NO_DAMAGE: u32 = 1;
+pub const HONEST_SINGLE_PEDAL: u32 = 2;
+pub const HONEST_ACTUATORS: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -107,6 +119,11 @@ pub struct RaceOut {
     pub mem0: f32,
     /// visao: f32 bits of the raw reverse command under `--manual-reverse` (else 0).
     pub raw_rev_bits: u32,
+    /// carro: the command before the single pedal and the actuators (0 when off).
+    pub cmd_thr: f32,
+    pub cmd_steer: f32,
+    pub cmd_brake: f32,
+    pub _p3: u32,
 }
 
 pub const RACE_OUT_ALIVE: u32 = 1;
@@ -355,6 +372,10 @@ pub mod f64slot {
     pub const DIST_ACUM: usize = 9;
     pub const PASSO: usize = 10;
     pub const CENTER_PROG: usize = 11;
+    /// carro: life capacity lost for good (final, after the chain).
+    pub const CAP_LOSS: usize = 14;
+    /// carro: the same right after the impact pass (shadow check, like LIFE_AFTER_TICK).
+    pub const CAP_LOSS_AFTER_IMPACT: usize = 15;
     /// Life and fuel right after `race_life` (S4b shadow check).
     pub const LIFE_AFTER_LOOP: usize = 12;
     pub const FUEL_AFTER_LOOP: usize = 13;
@@ -365,7 +386,12 @@ pub mod f64head {
     pub const LIFE_CAP: usize = 2;
     pub const HOLE_DRAIN: usize = 3;
     pub const GANHO: usize = 4;
+    /// carro `--impact-life-cost`: life ticks lost per joule of impact energy (0 = off).
+    pub const IMPACT_LIFE: usize = 5;
 }
+/// `BodyParams::honest_life` bits.
+pub const HONEST_CAP_LOSS: u32 = 1;
+pub const HONEST_DAMAGE_KILLS: u32 = 2;
 
 pub const LIFE_ALIVE: u32 = 1;
 pub const LIFE_POS: u32 = 2;
@@ -421,7 +447,9 @@ pub struct BodyParams {
     pub off_out_av_y: u32,
     pub dt: f32,
     pub half_track: f32,
-    pub _pad0: u32,
+    /// carro: bit0 hits lower the life capacity (`--no-life-regen`), bit1 damage >= 1
+    /// kills (`--damage-kills`); 0 = historical.
+    pub honest_life: u32,
     pub _pad1: u32,
 }
 

@@ -50,6 +50,12 @@ struct RaceParams {
     rev_stag_ticks: u32,
     digest_stride: u32,
     manual_rev: u32,         // visao: 0 = automatic reverse; k+1 = manual, command at intents[ib+k]
+    // carro (honest car): bit0 no control damage (no D4), bit1 single pedal axis,
+    // bit2 actuator stage (rate limits / single pedal); 0 = historical path.
+    honest: u32,
+    step_thr: f32,           // max throttle travel per tick (4.0 = no limit)
+    step_steer: f32,
+    step_brake: f32,
 }
 
 // Host → GPU, one per being (20 words).
@@ -110,6 +116,21 @@ struct RaceOut {
     raw2: f32,
     mem0: f32,
     raw_rev_bits: u32,     // visao: raw reverse command bits under --manual-reverse
+    // carro: the command before the single pedal and the actuators (0 when honest == 0).
+    cmd_thr: f32,
+    cmd_steer: f32,
+    cmd_brake: f32,
+    _p3: u32,
+}
+
+const HONEST_NO_DAMAGE: u32 = 1u;
+const HONEST_SINGLE_PEDAL: u32 = 2u;
+const HONEST_ACTUATORS: u32 = 4u;
+
+// carro: actuator travel toward the target, at most `step` (host `honest_car::toward`).
+fn toward(cur: f32, tgt: f32, step: f32) -> f32 {
+    if (tgt > cur) { return rmin(cur + step, tgt); }
+    return rmax(cur - step, tgt);
 }
 
 @group(0) @binding(0) var<uniform> p: RaceParams;
@@ -294,6 +315,10 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
     o.raw1 = raw1;
     o.raw2 = raw2;
     o.raw_rev_bits = 0u;
+    o.cmd_thr = 0.0;
+    o.cmd_steer = 0.0;
+    o.cmd_brake = 0.0;
+    o._p3 = 0u;
     var raw_rev = 0.0;
     if (p.manual_rev != 0u) {
         raw_rev = intents[ib + p.manual_rev - 1u];
@@ -347,7 +372,7 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
         var m_brake = bb;
         if (bb <= 0.0) {
             m_brake = 0.0;
-        } else if (r.speed < 2.0) {
+        } else if (r.speed < 2.0 && (p.honest & HONEST_SINGLE_PEDAL) == 0u) {
             m_brake = 0.0;
         }
         let is_reversing = rs.remaining > 0.0;
@@ -407,7 +432,7 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (gear > 2u && r.speed < 3.0) { gear = gear - 1u; }
         }
         // ── D4 hidden damage ──
-        if (p.damage_scale > 0.0 && life_pos) {
+        if (p.damage_scale > 0.0 && life_pos && (p.honest & HONEST_NO_DAMAGE) == 0u) {
             var inc = 0.0;
             if (r.rpm_high != 0u) {
                 inc = inc + nf(0.00015 * r.rpm_excess);
@@ -451,6 +476,38 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             o.shift_cooldown = cd;
         }
     }
+    // ── carro: one pedal axis and physical actuators (the brain sets the target) ──
+    if ((p.honest & HONEST_ACTUATORS) != 0u) {
+        o.cmd_thr = thr;
+        o.cmd_steer = steer;
+        o.cmd_brake = brake;
+        var t_thr = thr;
+        var t_brk = brake;
+        let single = (p.honest & HONEST_SINGLE_PEDAL) != 0u;
+        if (single) {
+            let pedal = thr - brake;
+            t_thr = rmax(pedal, 0.0);
+            // `0 - pedal` with a uniform zero: a literal `0.0 - x` is folded into `-x`,
+            // which turns +0 into -0 (measured, shadow check).
+            t_brk = rmax(p.hip_zero - pedal, 0.0);
+        }
+        let prev_thr = bitcast<f32>(phys_in[pb + p.off_throttle]);
+        let prev_steer = bitcast<f32>(phys_in[pb + p.off_steer]);
+        let prev_brk = bitcast<f32>(phys_in[pb + p.off_brake]);
+        steer = toward(prev_steer, steer, p.step_steer);
+        if (single) {
+            if (prev_brk > 0.0 || (prev_thr <= 0.0 && t_brk > 0.0)) {
+                thr = 0.0;
+                brake = toward(prev_brk, t_brk, p.step_brake);
+            } else {
+                thr = toward(prev_thr, t_thr, p.step_thr);
+                brake = 0.0;
+            }
+        } else {
+            thr = toward(prev_thr, t_thr, p.step_thr);
+            brake = toward(prev_brk, t_brk, p.step_brake);
+        }
+    }
     o.throttle = thr;
     o.steer = steer;
     o.brake = brake;
@@ -460,7 +517,9 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
     phys_in[pb + p.off_steer] = bitcast<u32>(steer);
     phys_in[pb + p.off_gear] = gear;
     // memory0 → slot-7 mirror (copied into temporal slot 7 by the next tick's scatter).
-    let m0 = rclamp(raw0, 0.0, 1.0);
+    // carro (actuator stage on): ch120 = applied throttle (ch121/122: applied steer/brake).
+    var m0 = rclamp(raw0, 0.0, 1.0);
+    if ((p.honest & HONEST_ACTUATORS) != 0u) { m0 = rclamp(thr, 0.0, 1.0); }
     mem0[i] = m0;
     o.mem0 = m0;
     race_out[i] = o;

@@ -8,6 +8,10 @@
 
 use universe::gpu::physics::PhysicsStateGpu;
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// Estado por ser mantido na CPU entre ticks. Espelha (mas não compartilha) o
 /// `BeingState` de `gpu_loop.rs`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -28,6 +32,9 @@ pub struct BeingState {
     /// life capacity; the cooldown prevents one physical contact becoming 64 hits/s.
     pub hole_hits: u32,
     pub hole_cooldown_ticks: u32,
+    /// carro `--no-life-regen`: life capacity lost for good to hits and holes (ticks).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub life_cap_loss: f64,
     /// Dopamina: avanço ponderado por superfície neste tick (motor.rs:1673).
     /// joy_tick = progress_speed * surface_factor; range [-1, 1].
     pub joy_tick: f32,

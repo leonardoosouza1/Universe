@@ -569,6 +569,7 @@ impl GpuCtx {
                         crate::native_action::OverrideCause::None
                     },
                     final_command: [state.throttle, state.steer, state.brake_cmd],
+                    actuator: None,
                 });
                 if self.taxi_witness.is_some() {
                     self.replay_raw_motor[selected] = trace[..3].try_into().unwrap();

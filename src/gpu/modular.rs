@@ -156,6 +156,9 @@ pub const INPUT_PRESETS: &[(&str, &[u16])] = &[
     ("fan", &[144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 125, 92, 93, 61, 62, 63]),
     // visao --manual-reverse: reverse engaged (89), signed longitudinal speed (91), rear rays
     ("reverse", &[89, 91, 61, 62, 63]),
+    // carro (actuator stage on): applied throttle (120), steer (121), brake (122) — where
+    // the pedals and the wheel actually are
+    ("pedals", &[120, 121, 122]),
 ];
 
 /// Parses `--mod-inputs`: presets above, family names from `CHANNEL_FAMILIES`,

@@ -55,7 +55,7 @@ struct BodyParams {
     off_out_av_y: u32,
     dt: f32,
     half_track: f32,          // max(track_width·0.5, 1)
-    _pad0: u32,
+    honest_life: u32,         // carro: bit0 hits lower the life capacity, bit1 damage >= 1 kills
     _pad1: u32,
 }
 
@@ -107,6 +107,7 @@ struct RaceOut {
     shift_up_prev: f32, shift_down_prev: f32, lap_damage: f32, flags: u32,
     rev_remaining: f32, rev_lockout: f32, rev_failures: u32, rev_since: f32, rev_reset: u32,
     raw0: f32, raw1: f32, raw2: f32, mem0: f32, _p0: u32,
+    cmd_thr: f32, cmd_steer: f32, cmd_brake: f32, _p3: u32,   // carro
 }
 
 const LIFE_ALIVE: u32 = 1u;      // !(life <= 0) after the life loop
@@ -318,6 +319,8 @@ fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
     var life = f64s[fb];
     var fuel = f64s[fb + 1u];
     var bits = 0u;
+    // carro --damage-kills: a body with damage >= 1 is dead.
+    if ((p.honest_life & 2u) != 0u && r.dano >= 1.0) { life = 0.0lf; }
     let near = digest[i * p.digest_stride] < p.wall_near_m;
     let stag = select(r.stagnation, 0u, rs.reset != 0u);
     if (near && life > 0.0lf) {
@@ -382,6 +385,9 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     var life = f64s[fb];
     var fuel = f64s[fb + 1u];
     var flags = 0u;
+    // carro: life capacity lost for good (hits and holes, `--no-life-regen`).
+    let cap_mode = (p.honest_life & 1u) != 0u;
+    var cap_loss = f64s[fb + 14u];
     let ob = i * p.out_stride_words;
     // gputick S5: yaw rotation (was `apply_physics_results` on the host): every being.
     if (p.s5_yaw != 0u) {
@@ -416,7 +422,15 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
             o.lap_damage = o.lap_damage + (o.dano - before);
             if (o.dano >= 1.0) { life = 0.0lf; }
         }
+        // carro --impact-life-cost: life (ticks) per joule dissipated, permanent with cap_mode.
+        let kj = f64s[5];
+        if (kj > 0.0lf && e > 0.0 && life > 0.0lf) {
+            let cost = nf64(f64(e) * kj);
+            life = rmax64(life - cost, 0.0lf);
+            if (cap_mode) { cap_loss = cap_loss + cost; }
+        }
     }
+    f64s[fb + 15u] = cap_loss;
     f64s[fb + 6u] = life;
     f64s[fb + 7u] = fuel;
     var bo: BodyOut;
@@ -483,6 +497,7 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (cd > 0u) { cd = cd - 1u; }
         if (vox_here == 3u && cd == 0u && life > 0.0lf) {
             life = rmax64(life - f64s[3], 0.0lf);
+            if (cap_mode) { cap_loss = cap_loss + f64s[3]; }
             cd = p.hole_cooldown_ticks;
             flags = flags | BODY_HOLE;
             bo.joy_streak = select(bo.joy_streak, 0.0, p.s5_chain != 0u);
@@ -553,7 +568,9 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             f64s[fb + 4u] = best;
-            life = rmin64(life + nf64(earned), f64s[2]);
+            var cap_eff = f64s[2];
+            if (cap_mode) { cap_eff = rmax64(cap_eff - cap_loss, 0.0lf); }
+            life = rmin64(life + nf64(earned), cap_eff);
         }
     }
     if (numeric_edge) { flags = flags | BODY_EDGE; }
@@ -562,6 +579,7 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     race_out[i] = o;
     f64s[fb] = life;
     f64s[fb + 1u] = fuel;
+    f64s[fb + 14u] = cap_loss;
 }
 
 // gputick S5c: glibc 2.39 `sinf`/`cosf` (optimized-routines sincosf, FMA ifunc variant
