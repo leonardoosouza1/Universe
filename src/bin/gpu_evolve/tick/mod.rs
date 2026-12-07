@@ -19,6 +19,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 pub(crate) mod being;
+pub(crate) mod chain;
 pub(crate) mod ecology_step;
 pub(crate) mod gpu_step;
 pub(crate) mod replay_frame;
