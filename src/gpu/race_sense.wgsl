@@ -145,40 +145,100 @@ fn rclamp(x: f32, lo: f32, hi: f32) -> f32 {
 }
 // glam dot: (a.x*b.x) + (a.y*b.y)
 fn dot2(a: vec2<f32>, b: vec2<f32>) -> f32 { return nf(a.x * b.x) + nf(a.y * b.y); }
-// f64 atan for t >= 0 (two half-angle reductions + 13-term series, |error| < 1e-16).
-fn atan64(t0: f64) -> f64 {
-    var t = t0;
-    var mult = 1.0lf;
-    for (var k = 0u; k < 2u; k = k + 1u) {
-        t = t / (1.0lf + sqrt(1.0lf + t * t));
-        mult = mult * 2.0lf;
-    }
-    let t2 = t * t;
-    var term = t;
-    var sum = 0.0lf;
-    for (var k = 0u; k < 13u; k = k + 1u) {
-        let s = select(1.0lf, 0.0lf - 1.0lf, (k & 1u) == 1u);
-        sum = sum + s * term / f64(2u * k + 1u);
-        term = term * t2;
-    }
-    return sum * mult;
+// gputick S5c (review M2): every sum and difference behind the barrier too, so the optimiser
+// cannot reassociate `pos - (a + ab*t)` into `(pos - a) - ab*t`.
+fn sub2(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> { return vec2<f32>(nf(a.x - b.x), nf(a.y - b.y)); }
+fn madd2(a: vec2<f32>, d: vec2<f32>, t: f32) -> vec2<f32> {
+    return vec2<f32>(nf(a.x + nf(d.x * t)), nf(a.y + nf(d.y * t)));
 }
-// libm-accurate atan2(y, x) evaluated in f64, rounded to f32.
-fn atan2_acc(y: f32, x: f32) -> f32 {
-    let yneg = (bitcast<u32>(y) >> 31u) == 1u;
-    let xneg = (bitcast<u32>(x) >> 31u) == 1u;
-    if (y == 0.0 && x == 0.0) {
-        let r = select(0.0, 3.14159274, xneg);
-        return select(r, -r, yneg);
+// gputick S5c: glibc 2.39 x86_64 `atanf`/`atan2f` (fdlibm 11-term float code, plain SSE,
+// no fused multiply-add; constants read out of this machine's libm.so.6), so the curve
+// horizons and the curvature risk equal the host `f32::atan2` bit for bit. Every product
+// and sum sits behind `nf` and divisions use the correctly rounded `dv`. Checked on the
+// host against the real libm on 4e7 argument pairs (0 mismatches).
+fn fb(b: u32) -> f32 { return bitcast<f32>(b); }
+fn glibc_atanf(x0: f32) -> f32 {
+    let hx = bitcast<u32>(x0);
+    let ix = hx & 0x7fffffffu;
+    let neg = (hx >> 31u) == 1u;
+    if (ix > 0x4bffffffu) {
+        if (ix > 0x7f800000u) { return x0; }
+        return select(nf(fb(0x33a22168u) + fb(0x3fc90fdau)), nf(fb(0xbfc90fdau) - fb(0x33a22168u)), neg);
     }
-    let pi = 3.141592653589793lf;
-    let ay = abs(f64(y));
-    let ax = abs(f64(x));
-    var a: f64;
-    if (ay <= ax) { a = atan64(ay / ax); } else { a = pi * 0.5lf - atan64(ax / ay); }
-    if (xneg) { a = pi - a; }
-    if (yneg) { a = 0.0lf - a; }
-    return f32(a);
+    var x = x0;
+    var id = -1;
+    var hi = 0.0;
+    var lo = 0.0;
+    if (ix <= 0x3edfffffu) {
+        if (ix <= 0x30ffffffu) { return x0; }
+    } else {
+        x = abs(x0);
+        if (ix <= 0x3f97ffffu) {
+            if (ix <= 0x3f2fffffu) {
+                id = 0; x = dv(nf(nf(x + x) - 1.0), nf(x + 2.0)); hi = fb(0x3eed6338u); lo = fb(0x31ac3769u);
+            } else {
+                id = 1; x = dv(nf(x - 1.0), nf(x + 1.0)); hi = fb(0x3f490fdau); lo = fb(0x33222168u);
+            }
+        } else if (ix <= 0x401bffffu) {
+            id = 2; x = dv(nf(x - 1.5), nf(nf(x * 1.5) + 1.0)); hi = fb(0x3f7b985eu); lo = fb(0x33140fb4u);
+        } else {
+            id = 3; x = dv(-1.0, x); hi = fb(0x3fc90fdau); lo = fb(0x33a22168u);
+        }
+    }
+    let z = nf(x * x);
+    let w = nf(z * z);
+    var s1 = fb(0x3c8569d7u);
+    s1 = nf(nf(s1 * w) + fb(0x3d4bda59u));
+    s1 = nf(nf(s1 * w) + fb(0x3d886b35u));
+    s1 = nf(nf(s1 * w) + fb(0x3dba2e6eu));
+    s1 = nf(nf(s1 * w) + fb(0x3e124925u));
+    s1 = nf(nf(s1 * w) + fb(0x3eaaaaabu));
+    s1 = nf(s1 * z);
+    var s2 = fb(0xbd15a221u);
+    s2 = nf(nf(s2 * w) - fb(0x3d6ef16bu));
+    s2 = nf(nf(s2 * w) - fb(0x3d9d8795u));
+    s2 = nf(nf(s2 * w) - fb(0x3de38e38u));
+    s2 = nf(nf(s2 * w) - fb(0x3e4ccccdu));
+    s2 = nf(s2 * w);
+    let t = nf(nf(s1 + s2) * x);
+    if (id < 0) { return nf(x - t); }
+    let r = nf(hi - nf(nf(t - lo) - x));
+    return select(r, -r, neg);
+}
+// Rust `f32::atan2(y, x)` (glibc `atan2f`) for finite y, x.
+fn atan2_glibc(y: f32, x: f32) -> f32 {
+    let hx = bitcast<u32>(x);
+    let hy = bitcast<u32>(y);
+    let ix = hx & 0x7fffffffu;
+    let iy = hy & 0x7fffffffu;
+    if (ix > 0x7f800000u || iy > 0x7f800000u) { return nf(x + y); }
+    if (hx == 0x3f800000u) { return glibc_atanf(y); }
+    let m = (hy >> 31u) | ((hx >> 30u) & 2u);
+    let pi = fb(0x40490fdbu);
+    let tiny = fb(0x0da24260u);
+    let pio2 = fb(0x3fc90fdbu);
+    let pilo = fb(0x33bbbd2eu);
+    if (iy == 0u) {
+        if (m <= 1u) { return y; }
+        if (m == 2u) { return nf(tiny + pi); }
+        return nf(fb(0xc0490fdbu) - tiny);
+    }
+    if (ix == 0u || iy == 0x7f800000u) {
+        return select(nf(tiny + pio2), nf(fb(0xbfc90fdbu) - tiny), (hy >> 31u) == 1u);
+    }
+    let d = i32(iy) - i32(ix);
+    var z: f32;
+    if (d > 0x1e7fffff) {
+        z = nf(pio2 - fb(0x333bbd2eu));
+    } else if ((hx >> 31u) == 1u && (d >> 23u) < -60) {
+        z = 0.0;
+    } else {
+        z = glibc_atanf(abs(dv(y, x)));
+    }
+    if (m == 0u) { return z; }
+    if (m == 1u) { return bitcast<f32>(bitcast<u32>(z) ^ 0x80000000u); }
+    if (m == 2u) { return nf(pi - nf(z + pilo)); }
+    return nf(nf(z + pilo) - pi);
 }
 fn ph(i: u32, off: u32) -> f32 { return bitcast<f32>(phys[i * p.phys_stride_words + off]); }
 fn round_away(x: f32) -> f32 {
@@ -227,11 +287,11 @@ fn project_at(pos: vec2<f32>) -> Proj {
     var has = false;
     for (var i = 0u; i + 1u < p.n_points; i = i + 1u) {
         let a = pt(i);
-        let ab = pt(i + 1u) - a;
+        let ab = sub2(pt(i + 1u), a);
         let len2 = rmax(dot2(ab, ab), 1e-6);
-        let t = rclamp(dv(dot2(pos - a, ab), len2), 0.0, 1.0);
-        let q = vec2<f32>(a.x + nf(ab.x * t), a.y + nf(ab.y * t));
-        let dq = pos - q;
+        let t = rclamp(dv(dot2(sub2(pos, a), ab), len2), 0.0, 1.0);
+        let q = madd2(a, ab, t);
+        let dq = sub2(pos, q);
         let d = dot2(dq, dq);
         if (!has || d < best_d) {
             has = true;
@@ -243,42 +303,42 @@ fn project_at(pos: vec2<f32>) -> Proj {
 }
 fn lateral_offset(pr: Proj, pos: vec2<f32>) -> f32 {
     let nl = vec2<f32>(-pr.tangent.y, pr.tangent.x);
-    return rclamp(dot2(pos - pr.point, nl), -p.line_half_width, p.line_half_width);
+    return rclamp(dot2(sub2(pos, pr.point), nl), -p.line_half_width, p.line_half_width);
 }
 fn lookahead_offset(pr: Proj, pos: vec2<f32>, s: f32) -> f32 {
     let i = pr.seg;
-    let seg_len = rmax(arc(i + 1u) - arc(i), 1e-4);
-    let s0 = arc(i) + nf(pr.t * seg_len);
-    let tgt = rem_euclid(s0 + s, rmax(p.total_len, 1e-4));
+    let seg_len = rmax(nf(arc(i + 1u) - arc(i)), 1e-4);
+    let s0 = nf(arc(i) + nf(pr.t * seg_len));
+    let tgt = rem_euclid(nf(s0 + s), rmax(p.total_len, 1e-4));
     var j = 0u;
     for (var k = 0u; k + 1u < p.n_points; k = k + 1u) {
         if (arc(k) <= tgt && tgt <= arc(k + 1u)) { j = k; break; }
     }
-    let seg_l = rmax(arc(j + 1u) - arc(j), 1e-4);
-    let u = rclamp(dv(tgt - arc(j), seg_l), 0.0, 1.0);
-    let d = pt(j + 1u) - pt(j);
-    let look = vec2<f32>(pt(j).x + nf(d.x * u), pt(j).y + nf(d.y * u));
+    let seg_l = rmax(nf(arc(j + 1u) - arc(j)), 1e-4);
+    let u = rclamp(dv(nf(tgt - arc(j)), seg_l), 0.0, 1.0);
+    let d = sub2(pt(j + 1u), pt(j));
+    let look = madd2(pt(j), d, u);
     let tan = tg(j);
     let nl = vec2<f32>(-tan.y, tan.x);
-    return rclamp(dot2(pos - look, nl), -p.line_half_width, p.line_half_width);
+    return rclamp(dot2(sub2(pos, look), nl), -p.line_half_width, p.line_half_width);
 }
 fn lookahead_heading(pr: Proj, forward_in: vec2<f32>, distance: f32) -> f32 {
     if (p.n_points < 2u || p.total_len <= 1e-4) { return 0.0; }
     let i = pr.seg;
-    let seg_len = rmax(arc(i + 1u) - arc(i), 1e-4);
-    let current = arc(i) + nf(pr.t * seg_len);
-    let tgt = rem_euclid(current + rmax(distance, 0.0), p.total_len);
+    let seg_len = rmax(nf(arc(i + 1u) - arc(i)), 1e-4);
+    let current = nf(arc(i) + nf(pr.t * seg_len));
+    let tgt = rem_euclid(nf(current + rmax(distance, 0.0)), p.total_len);
     var cnt = 0u;
     for (var k = 0u; k < p.n_points; k = k + 1u) {
         if (arc(k) <= tgt) { cnt = cnt + 1u; }
     }
     let seg = min(select(0u, cnt - 1u, cnt > 0u), p.n_points - 2u);
-    let tt = normalize_or_zero(pt(seg + 1u) - pt(seg));
+    let tt = normalize_or_zero(sub2(pt(seg + 1u), pt(seg)));
     let fw = normalize_or_zero(forward_in);
     if (dot2(tt, tt) < 1e-6 || dot2(fw, fw) < 1e-6) { return 0.0; }
     let cross = nf(fw.x * tt.y) - nf(fw.y * tt.x);
     let d = rclamp(dot2(fw, tt), -1.0, 1.0);
-    return rclamp(dv(atan2_acc(cross, d), FRAC_PI_2), -1.0, 1.0);
+    return rclamp(dv(atan2_glibc(cross, d), FRAC_PI_2), -1.0, 1.0);
 }
 // `wall_probes::distance` (DDA). hypot evaluated in f64.
 fn ray_distance(px: f32, pz: f32, dx: f32, dz: f32, horizon: f32, holes: bool) -> f32 {

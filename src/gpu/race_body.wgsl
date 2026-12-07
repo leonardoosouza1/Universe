@@ -386,8 +386,8 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     // gputick S5: yaw rotation (was `apply_physics_results` on the host): every being.
     if (p.s5_yaw != 0u) {
         let theta = bitcast<f32>(phys_out[ob + p.off_out_av_y]) * p.dt;
-        let s = f32(sin64(f64(theta)));
-        let c = f32(cos64(f64(theta)));
+        let s = glibc_sinf(theta);
+        let c = glibc_cosf(theta);
         let fx = bitcast<f32>(phys_out[ob + p.off_out_fwd]);
         let fz = bitcast<f32>(phys_out[ob + p.off_out_fwd + 2u]);
         let lx = bitcast<f32>(phys_out[ob + p.off_out_lat]);
@@ -564,24 +564,66 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     f64s[fb + 1u] = fuel;
 }
 
-// gputick S5b: f64 Taylor sin/cos (|x| <= 2 to ~1e-16), rounded to f32 by the caller.
-fn sin64(x: f64) -> f64 {
-    let x2 = x * x;
-    var term = x;
-    var sum = 0.0lf;
-    for (var k = 0u; k < 12u; k = k + 1u) {
-        sum = sum + term;
-        term = (0.0lf - term) * x2 / f64((2u * k + 2u) * (2u * k + 3u));
+// gputick S5c: glibc 2.39 `sinf`/`cosf` (optimized-routines sincosf, FMA ifunc variant
+// that this CPU selects: double polynomial with fused multiply-adds, table `__sincosf_table`
+// read out of this machine's libm.so.6), so the GPU yaw equals the
+// host `f32::sin_cos` bit for bit. Checked on the host against the real libm on 4e7 inputs in |x| <= 3
+// and 2e7 in |x| < 119 (0 mismatches with fused multiply-adds). Valid for |x| < 120; outside it the car is flagged
+// (`numeric_edge`) and the host aborts.
+fn sc_sign(k: u32) -> f64 { return select(1.0lf, 0.0lf - 1.0lf, k == 1u || k == 2u); }
+// p = 0: table 0 (c0 = 1); p = 1: table 1 (c0, c1, c2, c3, c4 negated).
+fn sc_poly(x: f64, x2: f64, tab: u32, n: i32) -> f32 {
+    let neg = select(1.0lf, 0.0lf - 1.0lf, tab == 1u);
+    let c0 = bitcast<f64>(0x3ff0000000000000lu) * neg;
+    let c1 = bitcast<f64>(0xbfdffffffd0c621clu) * neg;
+    let s1 = bitcast<f64>(0xbfc555545995a603lu);
+    let c2 = bitcast<f64>(0x3fa55553e1068f19lu) * neg;
+    let s2 = bitcast<f64>(0x3f81107605230bc4lu);
+    let c3 = bitcast<f64>(0xbf56c087e89a359dlu) * neg;
+    let s3 = bitcast<f64>(0xbf2994eb3774cf24lu);
+    let c4 = bitcast<f64>(0x3ef99343027bf8c3lu) * neg;
+    if ((n & 1) == 0) {
+        let x3 = x * x2;
+        let sp1 = fma(x2, s3, s2);
+        let x7 = x3 * x2;
+        let s = fma(x3, s1, x);
+        return f32(fma(x7, sp1, s));
     }
-    return sum;
+    let x4 = x2 * x2;
+    let cp2 = fma(x2, c4, c3);
+    let cp1 = fma(x2, c1, c0);
+    let x6 = x4 * x2;
+    let c = fma(x4, c2, cp1);
+    return f32(fma(x6, cp2, c));
 }
-fn cos64(x: f64) -> f64 {
-    let x2 = x * x;
-    var term = 1.0lf;
-    var sum = 0.0lf;
-    for (var k = 0u; k < 12u; k = k + 1u) {
-        sum = sum + term;
-        term = (0.0lf - term) * x2 / f64((2u * k + 1u) * (2u * k + 2u));
+fn top12(y: f32) -> u32 { return (bitcast<u32>(y) >> 20u) & 0x7ffu; }
+// `reduce_fast`: n = ((int)(x*hpi_inv) + 0x800000) >> 24; x - n*hpi.
+fn sc_reduce(x: f64) -> vec2<f64> {
+    let r = x * bitcast<f64>(0x41645f306dc9c883lu);
+    let n = (i32(r) + 0x800000) >> 24u;
+    return vec2<f64>(fma(0.0lf - f64(n), bitcast<f64>(0x3ff921fb54442d18lu), x), f64(n));
+}
+fn glibc_sinf(y: f32) -> f32 {
+    let x = f64(y);
+    if (top12(y) < top12(0.785398185)) {
+        if (top12(y) < top12(bitcast<f32>(0x39800000u))) { return y; }
+        return sc_poly(x, x * x, 0u, 0);
     }
-    return sum;
+    if (!(abs(y) < 120.0)) { numeric_edge = true; return 0.0; }
+    let rr = sc_reduce(x);
+    let n = i32(rr.y);
+    let xs = rr.x * sc_sign(u32(n & 3));
+    return sc_poly(xs, rr.x * rr.x, select(0u, 1u, (n & 2) != 0), n);
+}
+fn glibc_cosf(y: f32) -> f32 {
+    let x = f64(y);
+    if (top12(y) < top12(0.785398185)) {
+        if (top12(y) < top12(bitcast<f32>(0x39800000u))) { return 1.0; }
+        return sc_poly(x, x * x, 0u, 1);
+    }
+    if (!(abs(y) < 120.0)) { numeric_edge = true; return 1.0; }
+    let rr = sc_reduce(x);
+    let n = i32(rr.y);
+    let xs = rr.x * sc_sign(u32(n & 3));
+    return sc_poly(xs, rr.x * rr.x, select(0u, 1u, (n & 2) != 0), n ^ 1);
 }

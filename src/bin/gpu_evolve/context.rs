@@ -95,6 +95,9 @@ pub struct GpuCtx {
     cmp_staging: Option<wgpu::Buffer>,
     /// gputick S5 `--sense-compare` statistics per sensor family.
     pub sense_cmp: std::collections::BTreeMap<&'static str, SenseStat>,
+    sense_first_seen: std::collections::BTreeSet<&'static str>,
+    /// gputick S5c: compare ticks skipped (readback missing or shape mismatch).
+    pub sense_skipped: u64,
     pub f64_ok: bool,
     /// Set by `main` right before a training tick to run its post-tick chain on the GPU.
     pub chain_request: Option<ChainRequest>,
@@ -801,6 +804,8 @@ impl GpuCtx {
             race_sense: None,
             cmp_staging: None,
             sense_cmp: Default::default(),
+            sense_first_seen: Default::default(),
+            sense_skipped: 0,
             f64_ok,
             chain_request: None,
             chain_active: None,
@@ -1007,7 +1012,7 @@ impl GpuCtx {
         t_rec_gpu: Option<std::time::Instant>,
         mut cpu_phases: Vec<(&'static str, f32)>,
         s5: bool,
-        cmp_host: (Vec<u32>, Vec<f32>),
+        cmp_host: (Vec<u32>, Vec<f32>, Vec<u32>, Vec<u32>),
     ) -> bool {
         use universe::gpu::physics::PhysicsOutputGpu;
         use universe::gpu::race_action::{RACE_OUT_ALIVE, RaceBindings, RaceOut};
@@ -1157,6 +1162,8 @@ impl GpuCtx {
         // gputick S5 `--sense-compare`: snapshot of the temporal state and race inputs.
         let cmp_t = (n * universe::gpu::perception::TEMPORAL_STRIDE * 4) as u64;
         let cmp_r = (n * std::mem::size_of::<universe::gpu::race_action::RaceIn>()) as u64;
+        // gputick S5c (review M3): both pose buffers too (32 B per being each).
+        let cmp_p = (n * 64) as u64;
         let cmp_ticket = if s5 && sense_compare() {
             if self.cmp_staging.is_none() {
                 let cap = self.capacity;
@@ -1164,7 +1171,8 @@ impl GpuCtx {
                     label: Some("sense-compare-staging"),
                     size: (cap
                         * (universe::gpu::perception::TEMPORAL_STRIDE * 4
-                            + std::mem::size_of::<universe::gpu::race_action::RaceIn>()))
+                            + std::mem::size_of::<universe::gpu::race_action::RaceIn>()
+                            + 64))
                         as u64,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
@@ -1173,6 +1181,8 @@ impl GpuCtx {
             let st = self.cmp_staging.as_ref().unwrap();
             enc.copy_buffer_to_buffer(self.percept.temporal_buffer(), 0, st, 0, cmp_t);
             enc.copy_buffer_to_buffer(self.race.as_ref().unwrap().in_buffer(), 0, st, cmp_t, cmp_r);
+            enc.copy_buffer_to_buffer(&self.buf_poses_retina, 0, st, cmp_t + cmp_r, cmp_p / 2);
+            enc.copy_buffer_to_buffer(self.percept.poses_buffer(), 0, st, cmp_t + cmp_r + cmp_p / 2, cmp_p / 2);
             true
         } else {
             false
@@ -1188,7 +1198,7 @@ impl GpuCtx {
             let cticket = cmp_ticket.then(|| {
                 universe::gpu::readback::ReadbackTicket::request(
                     self.cmp_staging.as_ref().unwrap(),
-                    cmp_t + cmp_r,
+                    cmp_t + cmp_r + cmp_p,
                 )
             });
             let t_poll = prints_this_tick.then(std::time::Instant::now);
@@ -1208,7 +1218,7 @@ impl GpuCtx {
             if let Some(ct) = cticket {
                 if ct.is_ready() {
                     let st = self.cmp_staging.as_ref().unwrap();
-                    let d = st.slice(0..cmp_t + cmp_r).get_mapped_range();
+                    let d = st.slice(0..cmp_t + cmp_r + cmp_p).get_mapped_range();
                     cmp_words = bytemuck::pod_collect_to_vec(&d[..]);
                     drop(d);
                     st.unmap();
@@ -1261,7 +1271,15 @@ impl GpuCtx {
                 states[i].dist_wall_f = sense[i].dist_f;
                 self.lap_grass[i] = sense[i].on_grass != 0;
             }
-            if !cmp_words.is_empty() && cmp_host.0.len() == n * universe::gpu::perception::HOST_SLOT_COUNT {
+            let cmp_ok = !cmp_words.is_empty()
+                && cmp_host.0.len() == n * universe::gpu::perception::HOST_SLOT_COUNT
+                && cmp_host.2.len() == n * 20
+                && cmp_host.3.len() == n * 16;
+            if sense_compare() && !cmp_ok {
+                // gputick S5c (review M3): a skipped compare tick fails the run at the report.
+                self.sense_skipped += 1;
+            }
+            if sense_compare() && cmp_ok {
                 let stride = universe::gpu::perception::TEMPORAL_STRIDE;
                 let hs = universe::gpu::perception::HOST_SLOT_COUNT;
                 for i in 0..n {
@@ -1272,11 +1290,33 @@ impl GpuCtx {
                         }
                         let g = f32::from_bits(cmp_words[i * stride + slot]);
                         let h = f32::from_bits(cmp_host.0[i * hs + k]);
-                        self.sense_compare_add(slot_family(slot), g, h);
+                        self.sense_compare_add_at(slot_family(slot), g, h, i, slot);
                     }
                     let rbase = n * stride + i * 20;
                     if let Some(&h) = cmp_host.1.get(i) {
-                        self.sense_compare_add("reverse_probe", f32::from_bits(cmp_words[rbase + 16]), h);
+                        self.sense_compare_add_at("reverse_probe", f32::from_bits(cmp_words[rbase + 16]), h, i, 16);
+                    }
+                    // Race-input fields written by the sense pass (RaceIn word index).
+                    for (fam, k) in [
+                        ("race_in.speed", 2usize),
+                        ("race_in.rpm_excess", 3),
+                        ("race_in.rpm_high", 4),
+                        ("race_in.wall_close", 5),
+                        ("race_in.rpm", 10),
+                        ("race_in.max_rpm1", 11),
+                    ] {
+                        let (g, h) = (cmp_words[rbase + k], cmp_host.2[i * 20 + k]);
+                        self.sense_compare_add_at(fam, f32::from_bits(g), f32::from_bits(h), i, k);
+                    }
+                    // Pose buffers (retina 8 words, perception 8 words per being).
+                    let pbase = n * stride + n * 20;
+                    for k in 0..8 {
+                        let g = cmp_words[pbase + i * 8 + k];
+                        let h = cmp_host.3[i * 8 + k];
+                        self.sense_compare_add_at("pose.retina", f32::from_bits(g), f32::from_bits(h), i, k);
+                        let g = cmp_words[pbase + n * 8 + i * 8 + k];
+                        let h = cmp_host.3[n * 8 + i * 8 + k];
+                        self.sense_compare_add_at("pose.perception", f32::from_bits(g), f32::from_bits(h), i, k);
                     }
                 }
             }
@@ -1307,7 +1347,7 @@ impl GpuCtx {
         for (i, b) in body_out.iter().enumerate().take(n) {
             if b.flags & universe::gpu::race_action::BODY_EDGE != 0 {
                 eprintln!(
-                    "[gputick] numeric edge in the GPU chain (division/sqrt outside the proven range) car {i} tick {}; aborting",
+                    "[gputick] numeric edge in the GPU chain (division/sqrt outside the proven range or |yaw step| >= 120 rad) car {i} tick {}; aborting",
                     self.shadow_tick
                 );
                 std::process::exit(1);
@@ -1410,7 +1450,7 @@ impl GpuCtx {
             eprintln!("[physics] rejected output slot {slot}: {error}");
             return false;
         }
-        if s5 && sense_compare() {
+        if s5 && (sense_compare() || shadow_host_check()) {
             // Host yaw on the same pre-yaw heading vs the GPU yaw already in `outs`.
             for i in 0..n {
                 let theta = outs[i].av_y * dt;
@@ -1430,7 +1470,11 @@ impl GpuCtx {
                 h[3] /= lnn;
                 let g = [outs[i].fwd[0], outs[i].fwd[2], outs[i].lat[0], outs[i].lat[2]];
                 for k in 0..4 {
-                    self.sense_compare_add("yaw", g[k], h[k]);
+                    self.sense_compare_add_at("yaw", g[k], h[k], i, k);
+                    if shadow_host_check() {
+                        // gputick S5c (review M3): yaw output bits in the shadow check.
+                        shadow_eq(self.shadow_tick, i, "yaw", u64::from(g[k].to_bits()), u64::from(h[k].to_bits()));
+                    }
                 }
             }
         }
@@ -1649,8 +1693,8 @@ impl GpuCtx {
     }
 
     /// gputick S5: the GPU sensor port covers the default race-v1 sensors; the hostile
-    /// world (thermal, stations, predator), continuous probes and social sensors stay on
-    /// the host path.
+    /// world (thermal, stations, predator) and social sensors stay on the host path. Both
+    /// wall-probe modes (continuous DDA and legacy samples) run on the GPU.
     fn s5_sensors_eligible(&self) -> bool {
         self.thermal.is_empty()
             && self.stations.is_empty()
@@ -2661,6 +2705,15 @@ impl GpuCtx {
         } else {
             Vec::new()
         };
+        // gputick S5c compare mode: host poses (retina then perception, 8 words each).
+        let host_pose_words: Vec<u32> = if s5 && sense_compare() {
+            let mut w: Vec<u32> = bytemuck::cast_slice(&pose_raw[..]).to_vec();
+            w.extend_from_slice(bytemuck::cast_slice(&poses_percept[..n_prep]));
+            w
+        } else {
+            Vec::new()
+        };
+        let mut host_race_in_words: Vec<u32> = Vec::new();
         drop(host_slots);
         // ── gputick S3: host inputs of the GPU action stage + physics records ─────
         let mut fused_phys: Vec<PhysicsStateGpu> = Vec::new();
@@ -2782,6 +2835,9 @@ impl GpuCtx {
                 .as_mut()
                 .unwrap()
                 .upload(&params, &inputs, &knots);
+            if s5 && sense_compare() {
+                host_race_in_words = bytemuck::cast_slice(&inputs[..]).to_vec();
+            }
             if !self.phys_gpu.write_input(&fused_phys) {
                 return false;
             }
@@ -3392,7 +3448,7 @@ impl GpuCtx {
                 t_rec_gpu,
                 cpu_phases,
                 s5,
-                (host_slot_words, race_fwd_dist),
+                (host_slot_words, race_fwd_dist, host_race_in_words, host_pose_words),
             );
         }
 
@@ -5032,36 +5088,50 @@ pub struct SenseStat {
     pub max_abs: f64,
     /// max |g−h| / max(|h|, |g|, 1e-6)
     pub max_rel: f64,
-    /// values with relative difference above 1e-4
-    pub over_1e4: u64,
-    /// max |g−h| / max(|h|, 1e-3): relative error with a floor, so values within 1e-3 of zero
-    /// are measured against 1e-3 (channels are quantised to i8 of a range ≥ 1 downstream)
-    pub max_rel_floor: f64,
-    pub over_1e4_floor: u64,
+    /// values whose bits differ
+    pub mismatches: u64,
+    /// largest distance in units in the last place (f32 values; f64 values count 0/1)
+    pub max_ulp: u64,
+}
+
+/// f32 bits mapped to a monotonic integer (for ulp distances).
+fn ordered32(b: u32) -> i64 {
+    if b >> 31 == 1 { -((b & 0x7fff_ffff) as i64) } else { b as i64 }
 }
 
 impl SenseStat {
-    fn add(&mut self, gpu: f32, host: f32) {
+    fn add(&mut self, gpu: f32, host: f32) -> bool {
         let (g, h) = (gpu as f64, host as f64);
         let d = (g - h).abs();
         let rel = d / h.abs().max(g.abs()).max(1e-6);
         self.count += 1;
-        if d > self.max_abs {
-            self.max_abs = d;
-        }
-        if rel > self.max_rel {
-            self.max_rel = rel;
-        }
-        if rel > 1e-4 {
-            self.over_1e4 += 1;
-        }
-        let relf = d / h.abs().max(1e-3);
-        if relf > self.max_rel_floor {
-            self.max_rel_floor = relf;
-        }
-        if relf > 1e-4 {
-            self.over_1e4_floor += 1;
-        }
+        self.max_abs = self.max_abs.max(d);
+        self.max_rel = self.max_rel.max(rel);
+        let ulp = (ordered32(gpu.to_bits()) - ordered32(host.to_bits())).unsigned_abs();
+        self.max_ulp = self.max_ulp.max(ulp);
+        let differs = gpu.to_bits() != host.to_bits();
+        self.mismatches += differs as u64;
+        differs
+    }
+    fn add64(&mut self, gpu: f64, host: f64) -> bool {
+        self.count += 1;
+        let d = (gpu - host).abs();
+        self.max_abs = self.max_abs.max(d);
+        self.max_rel = self.max_rel.max(d / host.abs().max(gpu.abs()).max(1e-12));
+        let differs = gpu.to_bits() != host.to_bits();
+        self.mismatches += differs as u64;
+        self.max_ulp = self.max_ulp.max(differs as u64);
+        differs
+    }
+}
+
+/// gputick S5c (review M3): the failure rule of `--sense-compare`, per family.
+/// Returns the largest allowed ulp distance (0 = bit-identical).
+fn sense_rule(family: &str) -> u64 {
+    if family.starts_with("curves") || family == "prop.curve_risk" {
+        2
+    } else {
+        0
     }
 }
 
@@ -5074,17 +5144,59 @@ impl GpuCtx {
         )
     }
 
-    pub fn sense_compare_add(&mut self, family: &'static str, gpu: f32, host: f32) {
-        self.sense_cmp.entry(family).or_default().add(gpu, host);
+    fn sense_first(&mut self, family: &'static str, what: String) {
+        if self.sense_first_seen.insert(family) {
+            println!("  [sense-compare] first difference {family}: {what}");
+        }
     }
 
-    /// Prints the cumulative `--sense-compare` table (one line per family).
-    pub fn sense_compare_report(&self, label: &str) {
-        for (family, s) in &self.sense_cmp {
-            println!(
-                "  [sense-compare] {label} {family:<22} n={:<9} max_abs={:.3e} max_rel={:.3e} rel>1e-4: {:<7} max_rel(floor 1e-3)={:.3e} over: {}",
-                s.count, s.max_abs, s.max_rel, s.over_1e4, s.max_rel_floor, s.over_1e4_floor
+    /// `slot`/`car`/`tick` only label the first-offender line.
+    pub fn sense_compare_add_at(&mut self, family: &'static str, gpu: f32, host: f32, car: usize, slot: usize) {
+        if self.sense_cmp.entry(family).or_default().add(gpu, host) {
+            let t = self.shadow_tick;
+            self.sense_first(
+                family,
+                format!("tick {t} car {car} slot {slot} gpu {:#010x} host {:#010x}", gpu.to_bits(), host.to_bits()),
             );
+        }
+    }
+
+    pub fn sense_compare_add(&mut self, family: &'static str, gpu: f32, host: f32) {
+        self.sense_compare_add_at(family, gpu, host, usize::MAX, usize::MAX);
+    }
+
+    pub fn sense_compare_add64(&mut self, family: &'static str, gpu: f64, host: f64, car: usize) {
+        if self.sense_cmp.entry(family).or_default().add64(gpu, host) {
+            let t = self.shadow_tick;
+            self.sense_first(
+                family,
+                format!("tick {t} car {car} gpu {:#018x} host {:#018x}", gpu.to_bits(), host.to_bits()),
+            );
+        }
+    }
+
+    /// Prints the cumulative `--sense-compare` table and applies the failure rule: exit 1 on a
+    /// family above its allowed ulp distance or on any skipped tick.
+    pub fn sense_compare_report(&self, label: &str) {
+        let mut failed = Vec::new();
+        for (family, s) in &self.sense_cmp {
+            let rule = sense_rule(family);
+            let ok = s.max_ulp <= rule;
+            println!(
+                "  [sense-compare] {label} {family:<22} n={:<9} mismatches={:<7} max_ulp={:<4} max_abs={:.3e} max_rel={:.3e} rule<= {rule} ulp: {}",
+                s.count, s.mismatches, s.max_ulp, s.max_abs, s.max_rel, if ok { "PASS" } else { "FAIL" }
+            );
+            if !ok {
+                failed.push(*family);
+            }
+        }
+        println!("  [sense-compare] {label} skipped ticks: {}", self.sense_skipped);
+        if self.sense_skipped > 0 || !failed.is_empty() {
+            eprintln!(
+                "[sense-compare] FAIL: families {failed:?}, skipped ticks {}",
+                self.sense_skipped
+            );
+            std::process::exit(1);
         }
     }
 }

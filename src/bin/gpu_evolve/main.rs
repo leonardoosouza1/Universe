@@ -7639,9 +7639,15 @@ fn main() {
                     // gputick S5: the odometer ran on the GPU (`race_post`, f64).
                     let s5c = chain.as_ref().filter(|c| c.s5);
                     let passo = if let Some(c) = s5c {
-                        if sense_compare() {
+                        if sense_compare() || shadow_host_check() {
                             let hp = (dx * dx + dz * dz).sqrt();
-                            ctx.sense_compare_add("odometer", c.passo[i] as f32, hp as f32);
+                            if shadow_host_check() {
+                                // gputick S5c (review M3): odometer bits in the shadow check.
+                                context::shadow_eq(tick_i, i, "odometer_step", c.passo[i].to_bits(), hp.to_bits());
+                                context::shadow_eq(tick_i, i, "odometer_total", c.dist_acum[i].to_bits(), (dist_acum[i] + hp).to_bits());
+                            }
+                            ctx.sense_compare_add64("odometer", c.passo[i], hp, i);
+                            ctx.sense_compare_add64("odometer.dist_acum", c.dist_acum[i], dist_acum[i] + hp, i);
                         }
                         dist_acum[i] = c.dist_acum[i];
                         c.passo[i]
@@ -7737,7 +7743,7 @@ fn main() {
                         // gputick S5: joy ran on the GPU (after the GPU yaw).
                         let (vox, spd) = if let Some(c) = s5c {
                             let b = c.body[i];
-                            if sense_compare() {
+                            if sense_compare() || shadow_host_check() {
                                 let mut probe = states[i].clone();
                                 joy_update(&ctx, &mut probe);
                                 ctx.sense_compare_add("joy_tick", b.joy_tick, probe.joy_tick);
@@ -7748,6 +7754,10 @@ fn main() {
                                     probe.joy_streak
                                 };
                                 ctx.sense_compare_add("joy_streak", b.joy_streak, host_streak);
+                                if shadow_host_check() {
+                                    context::shadow_eq(tick_i, i, "joy_tick", u64::from(b.joy_tick.to_bits()), u64::from(probe.joy_tick.to_bits()));
+                                    context::shadow_eq(tick_i, i, "joy_streak", u64::from(b.joy_streak.to_bits()), u64::from(host_streak.to_bits()));
+                                }
                             }
                             states[i].joy_tick = b.joy_tick;
                             states[i].joy_streak = b.joy_streak;
@@ -7792,7 +7802,9 @@ fn main() {
                         // across the sector, so the slot says "this corner hurt" instead
                         // of "I am an old car". With `--damage 0` (the default) the component is
                         // a constant 0, which is the truth for that run, not an invention.
-                        if let Some(m) = ctx.hip_mem.get_mut(i) {
+                        // gputick S5c (review L1): the fused path has no host speed/voxel here;
+                        // it only runs with the hippocampus off, so nothing is accumulated.
+                        if let Some(m) = ctx.hip_mem.get_mut(i).filter(|_| s5c.is_none()) {
                             m.accumulate(spd, vox == 0, states[i].dano);
                         }
                     }
@@ -7803,7 +7815,7 @@ fn main() {
                     // gputick S5: centering ran on the GPU; host formula only to compare.
                     let center_before = states[i].center_prog;
                     let wp_before = states[i].wp_near;
-                    if s5c.is_none() || sense_compare() {
+                    if s5c.is_none() || sense_compare() || shadow_host_check() {
                     let wps = &world.waypoints_world;
                     let nwp = wps.len();
                     let mut melhor = states[i].wp_near;
@@ -7843,8 +7855,12 @@ fn main() {
                     }
                     if let Some(c) = s5c {
                         let b = c.body[i];
+                        if shadow_host_check() {
+                            context::shadow_eq(tick_i, i, "center_prog", c.center_prog[i].to_bits(), states[i].center_prog.to_bits());
+                            context::shadow_eq(tick_i, i, "wp_near", u64::from(b.wp_near), states[i].wp_near as u64);
+                        }
                         if sense_compare() {
-                            ctx.sense_compare_add("centering", c.center_prog[i] as f32, states[i].center_prog as f32);
+                            ctx.sense_compare_add64("centering", c.center_prog[i], states[i].center_prog, i);
                             ctx.sense_compare_add("centering_wp", b.wp_near as f32, states[i].wp_near as f32);
                         }
                         let _ = (center_before, wp_before);
