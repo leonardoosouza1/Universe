@@ -69,6 +69,8 @@ mod genome_io;
 mod laps;
 #[cfg(test)]
 mod laps_tests;
+mod multitrack;
+mod piece_stats;
 mod native_action;
 mod objective_cost;
 mod organism_checkpoint;
@@ -265,7 +267,197 @@ fn avaliar_held_out(
     impact_cost: f32,
     held_out_seed: u64,
     kan_knots: &[[f32; universe::kan::KAN_OUT_KNOTS]; 3],
+    rules: EvalRules,
 ) -> f64 {
+    let mut world_ho = VoxelWorld::new(held_out_seed, track_width);
+    let ev = evaluate_on_world(
+        ctx,
+        genomes,
+        evolving_body,
+        n_seres,
+        n_ticks,
+        track_width,
+        same_start,
+        modo_fitness,
+        wall_cost,
+        impact_cost,
+        &mut world_ho,
+        kan_knots,
+        rules,
+    );
+    let mediana = |mut v: Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    let vivos: Vec<f64> = (0..n_seres)
+        .filter(|&i| ev.alive[i])
+        .map(|i| ev.fitness[i])
+        .collect();
+    if vivos.is_empty() {
+        eprintln!(
+            "[held-out] ninguém sobreviveu na pista reservada — mediana calculada \
+                    sobre TODOS os seres (não só vivos), número menos confiável."
+        );
+        mediana(ev.fitness)
+    } else {
+        mediana(vivos)
+    }
+}
+
+/// How `evaluate_on_world` treats fuel, life and the activation samples.
+///
+/// `HELD_OUT_LEGACY` (all off) is the held-out contract as it always was: full life,
+/// the TRAINING track's tank (`FUEL_TANK` as left by the last `--fuel-auto` resize) and
+/// no refuel, samples cleared at the end. The other switches exist for
+/// `--tracks-per-gen` and `--held-out-own-tank`, which are opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EvalRules {
+    /// Tank sized for THIS track (`automatic_fuel_tank` of its lap, when `--fuel-auto`
+    /// is on) and refilled exactly as in training: every ordered sector when
+    /// `SETOR_PAGA`, and every `REFUEL_LAPS` closed laps.
+    own_tank_and_refuel: bool,
+    /// Training life budget: start at `LIFE_START` and earn life by new ordered progress
+    /// (`--life-earn`), capped at `life_cap()`. Off = full life (`n_ticks`).
+    earned_life: bool,
+    /// Called mid-generation: save and restore the activation sample buffers instead
+    /// of clearing them (the training generation has not reported them yet).
+    preserve_samples: bool,
+    /// Clear the cached last decision and the brain tick counter, as the training loop
+    /// does at every generation start. Legacy held-out does not (it inherits the
+    /// training pass's last decisions, the P1.9 class of leak).
+    reset_decision_cache: bool,
+    /// #292 review H3: run the SAME per-tick host update as the training pass
+    /// (`training_tick_host`: dopamine channels 126/127 and the hole contact that resets
+    /// the streak), and clear the lifetime-plasticity state like the per-generation
+    /// upload does. Off = legacy held-out (channels 126/127 stay 0, bit-identical to
+    /// before).
+    training_tick: bool,
+    /// `--centro-simetrico` of the training pass (only read with `training_tick`).
+    centro_simetrico: bool,
+}
+
+impl EvalRules {
+    const HELD_OUT_LEGACY: EvalRules = EvalRules {
+        own_tank_and_refuel: false,
+        earned_life: false,
+        preserve_samples: false,
+        reset_decision_cache: false,
+        training_tick: false,
+        centro_simetrico: false,
+    };
+}
+
+/// Per-being result of one evaluation on one track.
+struct TrackEval {
+    /// Score in the run's `--fitness` unit (metres for every race mode), after the
+    /// wall/impact discount when those costs are on.
+    fitness: Vec<f64>,
+    alive: Vec<bool>,
+    laps_closed: Vec<u32>,
+    lap_m: f64,
+    tank: f32,
+}
+
+/// `--piece-stats` (#292): the piece table of a challenge / drill world in progress
+/// coordinates, with a JSON description; `None` off the challenge band.
+fn piece_table_for(
+    seed: u64,
+    world: &VoxelWorld,
+) -> Option<(Vec<universe::challenge_track::pieces::Interval>, serde_json::Value)> {
+    if !universe::challenge_track::in_band(seed) {
+        return None;
+    }
+    let t = universe::world::challenge_track_for_seed(seed).ok()?;
+    if t.wps_cells.len() != world.waypoints_world.len() {
+        return None;
+    }
+    let ivs = universe::challenge_track::pieces::intervals(&t, &world.waypoint_arcs, world.start_progress);
+    let (drilled_m, share) = universe::challenge_track::drill::drilled_share(&t);
+    let json = serde_json::json!({
+        "schema_version": 2,
+        "seed": seed,
+        "drill": t.drill.map(|d| serde_json::json!({"type": d.kind.label(), "count": universe::challenge_track::drill::copies(&t), "generator": "drill-v2 (separation >= 2 x width after every copy)",
+            "width_m": d.width_m, "lap_target_m": d.lap_m, "variant": d.variant})),
+        "width_m": t.seed.width_m,
+        "attempt": t.attempt,
+        "lap_m": world.lap_distance,
+        "start_progress_m": world.start_progress,
+        "drilled_m": drilled_m,
+        "drilled_share_of_lap": share,
+        "coordinates": "VoxelWorld::get_track_progress (metres from the start line)",
+        "intervals": ivs,
+    });
+    Some((ivs, json))
+}
+
+/// DOPAMINE — channels 126 (`joy_tick`) and 127 (`joy_streak`), the per-tick host update
+/// of one alive being. Shared by the training pass and `evaluate_on_world` (#292 review
+/// H3: the evaluator used to leave both at 0, so cars were selected on inputs they never
+/// drive with). Body moved verbatim from the training loop (same arithmetic, same
+/// order): replicating motor.rs:1666-1677, `joy_tick = progress_speed * surface_factor`,
+/// `joy_streak` accumulates over 5 s of flow and decays twice as fast; progress_speed =
+/// aligned speed / 30 m/s; surface_factor from the voxel under the being (road 1, grass
+/// 0.2, wall -0.5, hole -1). Returns `(voxel, speed)` for the hole contact and the
+/// hippocampus that follow it in the training loop.
+fn joy_update(ctx: &GpuCtx, state: &mut BeingState) -> (u32, f32) {
+    let p = &state.phys;
+    let spd = (p.vel[0].powi(2) + p.vel[2].powi(2)).sqrt();
+    let vel_dot = p.vel[0] * p.fwd[0] + p.vel[2] * p.fwd[2];
+    let align = if spd > 0.1 {
+        (vel_dot / spd).clamp(-1.0, 1.0)
+    } else {
+        1.0
+    };
+    let progress_speed = (spd * align.max(0.0) / 30.0).clamp(0.0, 1.0);
+    // Voxel under the being from the CPU grid (the same grid proprioception uses).
+    let gs = ctx.grid_size_cpu as usize;
+    let cs = ctx.cell_size_cpu;
+    let xi = (p.pos[0] / cs).round() as i32;
+    let zi = (p.pos[2] / cs).round() as i32;
+    let vox = if xi >= 0 && xi < gs as i32 && zi >= 0 && zi < gs as i32 {
+        ctx.grid_cpu[(zi as usize) * gs + xi as usize]
+    } else {
+        2u32
+    };
+    // 0=grass, 1=road, 2=wall, 3=hole (VoxelType order in world.rs)
+    let surface_factor: f32 = match vox {
+        1 => 1.0,  // Road
+        0 => 0.2,  // Grass
+        2 => -0.5, // Wall
+        _ => -1.0, // Hole (3) and anything else
+    };
+    let joy_tick = progress_speed * surface_factor;
+    // Streak: grows while flowing, decays twice as fast otherwise.
+    let dt = 1.0_f32 / 64.0;
+    if joy_tick > 0.5 {
+        state.joy_streak = (state.joy_streak + dt).min(5.0);
+    } else {
+        state.joy_streak = (state.joy_streak - dt * 2.0).max(0.0);
+    }
+    state.joy_tick = joy_tick;
+    (vox, spd)
+}
+
+/// Runs every being on `world_ho` from the canonical start (or spread on the
+/// waypoints without `--same-start`), recurrent state reset, hostile world, ghost and
+/// hippocampus suspended. Body of the former `avaliar_held_out`, unchanged under
+/// `EvalRules::HELD_OUT_LEGACY`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_on_world(
+    ctx: &mut GpuCtx,
+    genomes: &[Genome],
+    evolving_body: bool,
+    n_seres: usize,
+    n_ticks: usize,
+    track_width: f32,
+    same_start: bool,
+    modo_fitness: &str,
+    wall_cost: f32,
+    impact_cost: f32,
+    world_ho: &mut VoxelWorld,
+    kan_knots: &[[f32; universe::kan::KAN_OUT_KNOTS]; 3],
+    rules: EvalRules,
+) -> TrackEval {
     // Held-out ticks must never enter the training replay observation stream.
     let saved_diagnostics = ctx.driving_diagnostics.take();
     let organism_taxi = ctx.organism.is_some();
@@ -277,8 +469,18 @@ fn avaliar_held_out(
         ctx.traffic.take(),
         std::mem::take(&mut ctx.traffic_samples),
     );
-    let mut world_ho = VoxelWorld::new(held_out_seed, track_width);
-    let held_city = organism_taxi.then(|| universe::organism_city::build_city(&mut world_ho));
+    let samples_saved = rules.preserve_samples.then(|| {
+        (
+            std::mem::take(&mut ctx.l1_samples),
+            std::mem::take(&mut ctx.l2_samples),
+            std::mem::take(&mut ctx.slow_samples),
+            std::mem::take(&mut ctx.policy_samples),
+            std::mem::take(&mut ctx.nan_seres),
+            std::mem::take(&mut ctx.regiao_l1),
+            std::mem::take(&mut ctx.regiao_l2),
+        )
+    });
+    let held_city = organism_taxi.then(|| universe::organism_city::build_city(world_ho));
     let held_stations = if organism_taxi {
         let stations = held_city.as_ref().unwrap().stations.clone();
         universe::organism_scenario::validate_city(&world_ho, &stations)
@@ -293,10 +495,18 @@ fn avaliar_held_out(
     // desta geração — mesmo contrato de "reset entre gerações" que já existe no
     // laço principal (main(), bloco "Reseta CfC entre gerações").
     ctx.reload_world(&world_ho);
+    if rules.reset_decision_cache {
+        ctx.last_intents.clear();
+        ctx.brain_tick = 0;
+    }
     ctx.reset_cfc(n_seres);
     for i in 0..n_seres {
         ctx.brain.reset_cfc(i);
-        if organism_taxi {
+        // #292 review H3: the training pass starts every generation with the lifetime
+        // state cleared (`upload_lifetime` rewrites the whole buffer); without this the
+        // evaluator would start from what the training pass left in it (feedback,
+        // plasticity, eligibility, counters); the config genes are kept.
+        if organism_taxi || rules.training_tick {
             ctx.brain.reset_lifetime(i);
         }
     }
@@ -353,6 +563,18 @@ fn avaliar_held_out(
 
     let lap_dist = world_ho.lap_distance as f64;
     let n_wp = world_ho.waypoints_world.len();
+    // Tank: legacy held-out reuses the TRAINING track's `FUEL_TANK` (and never refuels);
+    // `own_tank_and_refuel` sizes it for this track like the training loop does on a
+    // track change (`automatic_fuel_tank`), when `--fuel-auto` is on.
+    let eval_tank = {
+        let k = FUEL_AUTO_K.load(Ordering::Relaxed);
+        if rules.own_tank_and_refuel && k > 0.0 {
+            automatic_fuel_tank(lap_dist, k, SETOR_PAGA.load(Ordering::Relaxed))
+        } else {
+            FUEL_TANK.load(Ordering::Relaxed)
+        }
+    };
+    let earned_life = rules.earned_life && LIFE_EARN.load(Ordering::Relaxed) > 0.0;
     let held_out_start = if same_start && !organism_taxi {
         Some(canonical_start(&world_ho).unwrap_or_else(|error| {
             panic!("invalid held-out canonical start: {error}");
@@ -397,19 +619,16 @@ fn avaliar_held_out(
                 sensor_thr: 0.0,
                 sensor_brk: 0.0,
                 wp_near: 0,
-                fuel: body_evolution::tank_capacity(
-                    &genomes[i],
-                    evolving_body,
-                    FUEL_TANK.load(Ordering::Relaxed),
-                ),
-                fuel_capacity: body_evolution::tank_capacity(
-                    &genomes[i],
-                    evolving_body,
-                    FUEL_TANK.load(Ordering::Relaxed),
-                ),
+                fuel: body_evolution::tank_capacity(&genomes[i], evolving_body, eval_tank),
+                fuel_capacity: body_evolution::tank_capacity(&genomes[i], evolving_body, eval_tank),
                 ticks_alive: 0,
-                // Vida CHEIA (ver doc da função: held-out mede rota, não orçamento de fôlego).
-                life_left: n_ticks as f64,
+                // Vida CHEIA (ver doc da função: held-out mede rota, não orçamento de fôlego),
+                // unless the training life budget was asked for (`EvalRules::earned_life`).
+                life_left: if earned_life {
+                    LIFE_START as f64
+                } else {
+                    n_ticks as f64
+                },
                 reverse_timer: 0.0,
                 post_reverse_lockout: 0.0,
                 shift_cooldown: 0.0,
@@ -436,6 +655,8 @@ fn avaliar_held_out(
     let mut dist_acum: Vec<f64> = vec![0.0; n_seres];
     let mut prog_acum: Vec<f64> = vec![0.0; n_seres];
     let mut checkpoint: Vec<u32> = vec![0; n_seres];
+    let mut laps_closed: Vec<u32> = vec![0; n_seres];
+    let mut life_progress_max: Vec<f64> = vec![0.0; n_seres];
     let mut prog_prev: Vec<f32> = (0..n_seres)
         .map(|i| world_ho.get_track_progress(states[i].phys.pos[0], states[i].phys.pos[2]))
         .collect();
@@ -484,16 +705,30 @@ fn avaliar_held_out(
                 let dx = (p1[0] - pos_prev[i][0]) as f64;
                 let dz = (p1[2] - pos_prev[i][2]) as f64;
                 dist_acum[i] += (dx * dx + dz * dz).sqrt();
-                let on_hole =
-                    world_ho.get_voxel_at(p1[0], p1[2]) == universe::world::VoxelType::Hole;
+                // #292 review H3: with `training_tick` the dopamine channels move exactly
+                // as in the training pass (same function), and the hole contact reads the
+                // same voxel and resets the streak like the training loop does. Without it
+                // (legacy held-out) the channels stay 0, as before.
+                let on_hole = if rules.training_tick {
+                    joy_update(ctx, &mut states[i]).0 == 3
+                } else {
+                    world_ho.get_voxel_at(p1[0], p1[2]) == universe::world::VoxelType::Hole
+                };
                 let state = &mut states[i];
                 if survival::apply_hole_contact(
                     &mut state.life_left,
                     &mut state.hole_cooldown_ticks,
                     on_hole,
-                    n_ticks.max(1) as f64,
+                    if earned_life {
+                        life_cap().max(1) as f64
+                    } else {
+                        n_ticks.max(1) as f64
+                    },
                 ) {
                     state.hole_hits = state.hole_hits.saturating_add(1);
+                    if rules.training_tick {
+                        state.joy_streak = 0.0;
+                    }
                 }
 
                 let cur = world_ho.get_track_progress(p1[0], p1[2]);
@@ -529,7 +764,10 @@ fn avaliar_held_out(
                 let dist_eixo = best_d.sqrt();
                 let half = (track_width * 0.5).max(1.0);
                 let prox = (1.0 - dist_eixo / half).clamp(0.0, 1.0) as f64;
-                if avanco > 0.0 {
+                if rules.training_tick && rules.centro_simetrico {
+                    // same as the training pass with `--centro-simetrico`
+                    states[i].center_prog += avanco * prox;
+                } else if avanco > 0.0 {
                     states[i].center_prog += avanco * prox;
                 }
 
@@ -540,6 +778,29 @@ fn avaliar_held_out(
                 let esperado = checkpoint[i] % N_CHECKPOINTS.max(1);
                 if setor == esperado {
                     checkpoint[i] += 1;
+                    // Same refuel points as the training loop (sector, then lap).
+                    if rules.own_tank_and_refuel
+                        && FUEL_ON.load(Ordering::Relaxed)
+                        && SETOR_PAGA.load(Ordering::Relaxed)
+                    {
+                        states[i].fuel = states[i].fuel_capacity;
+                    }
+                    if checkpoint[i] % N_CHECKPOINTS.max(1) == 0 {
+                        laps_closed[i] += 1;
+                        if rules.own_tank_and_refuel
+                            && laps_closed[i] % REFUEL_LAPS.load(Ordering::Relaxed) == 0
+                        {
+                            states[i].fuel = states[i].fuel_capacity;
+                        }
+                    }
+                }
+                if earned_life {
+                    let earned = survival::life_gain_from_new_progress(
+                        prog_acum[i],
+                        &mut life_progress_max[i],
+                        LIFE_EARN.load(Ordering::Relaxed) as f64,
+                    );
+                    states[i].life_left = (states[i].life_left + earned).min(life_cap() as f64);
                 }
             }
             pos_prev[i] = p1;
@@ -642,22 +903,23 @@ fn avaliar_held_out(
     ctx.hip_genes = hip_saved.1;
     ctx.hip_writer = hip_saved.2;
 
-    let mediana = |mut v: Vec<f64>| -> f64 {
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        v[v.len() / 2]
-    };
-    let vivos: Vec<f64> = (0..n_seres)
-        .filter(|&i| states[i].life_left > 0.0)
-        .map(|i| fitness_ho[i])
-        .collect();
-    if vivos.is_empty() {
-        eprintln!(
-            "[held-out] ninguém sobreviveu na pista reservada — mediana calculada \
-                    sobre TODOS os seres (não só vivos), número menos confiável."
-        );
-        mediana(fitness_ho)
-    } else {
-        mediana(vivos)
+    if let Some(s) = samples_saved {
+        // mid-generation call: the training generation's own samples go back untouched
+        ctx.l1_samples = s.0;
+        ctx.l2_samples = s.1;
+        ctx.slow_samples = s.2;
+        ctx.policy_samples = s.3;
+        ctx.nan_seres = s.4;
+        ctx.regiao_l1 = s.5;
+        ctx.regiao_l2 = s.6;
+    }
+
+    TrackEval {
+        alive: states.iter().map(|s| s.life_left > 0.0).collect(),
+        fitness: fitness_ho,
+        laps_closed,
+        lap_m: lap_dist,
+        tank: eval_tank,
     }
 }
 
@@ -1047,6 +1309,12 @@ fn main() {
     let mut ghost_home: Option<[f32; 2]> = None;
     let mut ghost_station_rotation: usize = 0;
     let mut frozen_life = false;
+    let mut mod_inputs: Option<String> = None;
+    let mut mod_layers: Option<String> = None;
+    let mut mod_only_new = false;
+    let mut mod_p: f32 = 0.1;
+    let mut mod_sigma: f32 = 0.1;
+    let mut mod_intent_dump = false;
     let mut liquid_bypass_rows: Option<Vec<usize>> = None;
     let mut parked_rows: Option<Vec<usize>> = None;
     // carro-vivo groups, table and exam (M4/M7/M8): `bench_run.rs`.
@@ -1249,6 +1517,12 @@ fn main() {
     /// `--held-out-cada <K>`: mede held-out a cada K gerações (padrão 5). Só lido
     /// quando `pista_held_out` está setada.
     let mut held_out_cada: usize = 5;
+    // `--tracks-per-gen K|all` (multitrack.rs): None = one track per generation, unchanged.
+    let mut tracks_per_gen: Option<multitrack::TracksPerGen> = None;
+    // `--held-out-own-tank`: held-out with its own tank and the training refuel.
+    let mut held_out_own_tank = false;
+    // `--piece-stats` (#292, piece_stats.rs): per piece type of a challenge/drill track.
+    let mut piece_stats_on = false;
     {
         let mut i = 1;
         while i < args.len() {
@@ -2001,6 +2275,50 @@ fn main() {
                 }
                 "--frozen-life" => {
                     frozen_life = true;
+                }
+                "--mod-inputs" => {
+                    i += 1;
+                    mod_inputs = args.get(i).cloned();
+                }
+                "--mod-layers" => {
+                    i += 1;
+                    mod_layers = args.get(i).cloned();
+                }
+                "--mod-mutate" => {
+                    i += 1;
+                    mod_only_new = match args.get(i).map(String::as_str) {
+                        Some("all") => false,
+                        Some("new") => true,
+                        _ => {
+                            eprintln!("--mod-mutate requires all or new");
+                            std::process::exit(2);
+                        }
+                    };
+                }
+                "--mod-p" => {
+                    i += 1;
+                    mod_p = args
+                        .get(i)
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|v| (0.0..=1.0).contains(v))
+                        .unwrap_or_else(|| {
+                            eprintln!("--mod-p requires a probability in [0,1]");
+                            std::process::exit(2);
+                        });
+                }
+                "--mod-sigma" => {
+                    i += 1;
+                    mod_sigma = args
+                        .get(i)
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or_else(|| {
+                            eprintln!("--mod-sigma requires a nonnegative number");
+                            std::process::exit(2);
+                        });
+                }
+                "--mod-intent-dump" => {
+                    mod_intent_dump = true;
                 }
                 "--liquid-bypass-rows" => {
                     i += 1;
@@ -2776,6 +3094,26 @@ fn main() {
                     if i < args.len() {
                         held_out_cada = args[i].parse().unwrap_or(5).max(1);
                     }
+                }
+                "--tracks-per-gen" => {
+                    i += 1;
+                    match args.get(i).map(|s| multitrack::TracksPerGen::parse(s)) {
+                        Some(Ok(k)) => tracks_per_gen = Some(k),
+                        Some(Err(e)) => {
+                            eprintln!("ERROR --tracks-per-gen: {e}");
+                            std::process::exit(2);
+                        }
+                        None => {
+                            eprintln!("ERROR --tracks-per-gen needs a value (K >= 1 or all)");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                "--held-out-own-tank" => {
+                    held_out_own_tank = true;
+                }
+                "--piece-stats" => {
+                    piece_stats_on = true;
                 }
                 "--replay-every" => {
                     i += 1;
@@ -3712,6 +4050,24 @@ fn main() {
         }
         let mut alguma_falhou = false;
         for &s in &seeds_a_checar {
+            // A challenge-band seed that does not decode, or that the generator rejects,
+            // stops here with its reason, before any world is built (review item A3).
+            if let Err(e) = universe::world::check_track_seed(s) {
+                eprintln!("[challenge] seed {s} rejected: {e}");
+                std::process::exit(1);
+            }
+            // Challenge seeds carry the width their clearance was validated for.
+            if let Some(width_m) = universe::challenge_track::band_width_m(s) {
+                if (track_width - width_m as f32).abs() > 1e-3 {
+                    alguma_falhou = true;
+                    eprintln!(
+                        "[pista_check] seed {s}: challenge track validated for width {} m, \
+                         run it with --width {} (holes and clearance depend on it)",
+                        width_m, width_m
+                    );
+                    continue;
+                }
+            }
             let w = {
                 let _q = universe::world::silence_map_diag();
                 VoxelWorld::new(s, track_width)
@@ -4855,6 +5211,151 @@ fn main() {
         }
     }
 
+    // ── Modular brain (#290) ───────────────────────────────────────────────────
+    // `--mod-inputs`/`--mod-layers` give every genome a fresh modular brain; a genome
+    // loaded with one (`--resume` of a v6 file) keeps its own. Either way, when the
+    // population carries it, it replaces the fast and slow brains on the race path.
+    universe::gpu::modular::set_mutation(mod_p, mod_sigma, mod_only_new);
+    if mod_inputs.is_some() || mod_layers.is_some() {
+        let inputs = universe::gpu::modular::parse_inputs(
+            mod_inputs.as_deref().unwrap_or("walls,speed"),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("--mod-inputs: {e}");
+            std::process::exit(2);
+        });
+        let specs = universe::gpu::modular::LayerSpec::parse_list(
+            mod_layers.as_deref().unwrap_or(""),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("--mod-layers: {e}");
+            std::process::exit(2);
+        });
+        for (i, g) in genomes.iter_mut().enumerate() {
+            if g.modular.is_some() {
+                eprintln!(
+                    "[ERROR] genome {i} already carries a modular brain; drop --mod-inputs/--mod-layers \
+                     (grow it with mod_plug instead)"
+                );
+                std::process::exit(2);
+            }
+            let seed = population_seed_for(pop_seed, i);
+            g.modular = Some(
+                universe::gpu::modular::ModularBrain::random(&inputs, &specs, seed)
+                    .unwrap_or_else(|e| {
+                        eprintln!("modular brain: {e}");
+                        std::process::exit(2);
+                    }),
+            );
+        }
+    }
+    if genomes.iter().any(|g| g.modular.is_some()) {
+        let template = genomes[0].modular.clone().unwrap_or_else(|| {
+            eprintln!("[ERROR] modular brain present in some genomes but not in genome 0");
+            std::process::exit(2);
+        });
+        if genomes
+            .iter()
+            .any(|g| !g.modular.as_ref().is_some_and(|m| m.same_shape(&template)))
+        {
+            eprintln!("[ERROR] every genome must carry a modular brain of the same shape");
+            std::process::exit(2);
+        }
+        let conflict = if organism_taxi || ecology_on {
+            Some("organism/ecology paths")
+        } else if bench.is_some() {
+            Some("--bench-*")
+        } else if research_mutation.scope() != universe::gpu::evolution::MutationScope::Legacy {
+            Some("--mutation-profile other than legacy")
+        } else if ctx.brain_control_direct || universe::fly_map::layout().is_some() {
+            Some("fly map brains")
+        } else {
+            None
+        };
+        if let Some(c) = conflict {
+            eprintln!("[ERROR] the modular brain runs only on the race path; it conflicts with {c}");
+            std::process::exit(2);
+        }
+        // #292 review M2/M3: `--mod-mutate new` promises that only the plugged block
+        // changes. Refuse every opt-in mechanism that would move something else the car
+        // uses, and refuse it when there is no plugged block (it used to mean "all").
+        if mod_only_new {
+            let leaks: Vec<&str> = [
+                (evolving_body, "--evolving-body (body genes mutate and change the physics)"),
+                (
+                    universe::gpu::evolution::SENSORS_EVOLVE_ON.load(Ordering::Relaxed),
+                    "--evolving-sensors (curvature horizons change the frozen stack's inputs)",
+                ),
+                (
+                    hippocampus_on()
+                        || universe::gpu::evolution::HIPPOCAMPUS_MUTATE_ON.load(Ordering::Relaxed),
+                    "--hippocampus-sector (hip genes and hip_bias add to the modular command)",
+                ),
+                (
+                    evolve_learning || lifetime_flags & 6 != 0,
+                    "--evolve-learning / --development / --evolving-topology (lifetime genes mutate)",
+                ),
+                (
+                    retomar && retomar_mix < 1.0,
+                    "--resume-mix below 1 (scales the resumed children's l1/l2)",
+                ),
+            ]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, what)| *what)
+            .collect();
+            if !leaks.is_empty() {
+                eprintln!(
+                    "[ERROR] --mod-mutate new freezes the whole genome except the plugged block; \
+                     it cannot run with {}",
+                    leaks.join(", ")
+                );
+                std::process::exit(1);
+            }
+            if (template.plugged_at as usize) >= template.layers.len() {
+                eprintln!(
+                    "[ERROR] --mod-mutate new: the genome has no plugged block (plugged_at {} of \
+                     {} layers): nothing would be new. Plug one with mod_plug, or use \
+                     --mod-mutate all",
+                    template.plugged_at,
+                    template.layers.len()
+                );
+                std::process::exit(1);
+            }
+            universe::gpu::evolution::FREEZE_LEGACY_BLOCKS.store(true, Ordering::Relaxed);
+            println!(
+                "  [modular] --mod-mutate new: legacy blocks (l1, l2, gates_w, slow, tau, \
+                 P1.7 neuron banks) frozen; only layers >= {} and their motor columns mutate",
+                template.plugged_at
+            );
+        }
+        println!(
+            "  [modular] {} | mutate p={mod_p} sigma={mod_sigma} scope={}",
+            template.describe(),
+            if mod_only_new { "new" } else { "all" }
+        );
+        ctx.modular = Some(universe::gpu::modular::ModularGpu::new(
+            ctx.device.clone(),
+            ctx.queue.clone(),
+            n_seres.max(genomes.len()),
+            &template,
+        ));
+    }
+    if mod_only_new && ctx.modular.is_none() {
+        eprintln!(
+            "[ERROR] --mod-mutate new needs a population with a modular brain and a plugged \
+             block (--resume of a mod_plug seed)"
+        );
+        std::process::exit(1);
+    }
+    if mod_intent_dump {
+        std::fs::create_dir_all(&out_dir).expect("create output directory");
+        let path = format!("{out_dir}/mod_intents.bin");
+        ctx.mod_intent_dump = Some(std::io::BufWriter::new(
+            std::fs::File::create(&path).expect("create mod_intents.bin"),
+        ));
+    }
+
     // Banco de τ heterogêneo: aplicado DEPOIS de montar a população, em qualquer um dos
     // caminhos acima (aleatória, de checkpoint, mista). Um sorteio por ser — τ é parte do
     // genoma desde o nascimento e daí em diante só muda por mutação e seleção.
@@ -5082,6 +5583,79 @@ fn main() {
     let mut school_coverage = school_batch::CoverageWindow::default();
     let mut skill_archive = (research_retention > 0)
         .then(|| competence_archive::Archive::new(research_retention).expect("archive capacity"));
+    // `--tracks-per-gen` (multitrack.rs): refused where a generation is not "one race
+    // per car on a seed track" — its evaluator only knows that race.
+    if tracks_per_gen.is_some()
+        && (pistas.is_empty()
+            || !mundos.is_empty()
+            || organism_taxi
+            || adaptive.is_some()
+            || trocar_ao_completar != 0
+            || ecology_on
+            || school_lesson.is_some()
+            || !school_lessons.is_empty()
+            || bench.is_some())
+    {
+        eprintln!(
+            "ERROR --tracks-per-gen needs --tracks (seeds) and cannot combine with --world, \
+             organism/taxi, ecology, school, bench, the adaptive or the legacy curriculum"
+        );
+        std::process::exit(2);
+    }
+    // `--piece-stats` reads one track per generation: a mid-generation track switch or the
+    // taxi city would mix two piece tables.
+    if piece_stats_on && (organism_taxi || trocar_ao_completar != 0 || !mundos.is_empty()) {
+        eprintln!(
+            "ERROR --piece-stats needs one --tracks seed per generation; it cannot combine with \
+             --world, organism/taxi or the switch-on-completion curriculum"
+        );
+        std::process::exit(2);
+    }
+    // Held-out fuel: legacy = training track's tank, no refuel. `--held-out-own-tank`
+    // (implied by `--tracks-per-gen`) sizes it for the held-out track and refuels.
+    let held_out_rules = if held_out_own_tank || tracks_per_gen.is_some() {
+        EvalRules {
+            own_tank_and_refuel: true,
+            earned_life: false,
+            preserve_samples: false,
+            reset_decision_cache: true,
+            training_tick: true,
+            centro_simetrico,
+        }
+    } else {
+        EvalRules::HELD_OUT_LEGACY
+    };
+    if let Some(k) = tracks_per_gen {
+        println!(
+            "  [multitrack] {k:?} of {:?} per generation; selection score = min over those \
+             tracks of fitness/lap (laps); each from the canonical start, state reset, own \
+             tank and the training refuel and life rules",
+            pistas
+        );
+        // #292 review H3: what the evaluator still does NOT replicate from the training
+        // pass. Said once, so a run with any of these knows its selection inputs differ.
+        let not_replicated: Vec<&str> = [
+            (fantasma_on, "--fantasma (ghost life bonus)"),
+            (PORTAL_CURVA.load(Ordering::Relaxed), "--portal-curva (sectors on curves)"),
+            (ecology_on, "ecology births"),
+            (hippocampus_on(), "the hippocampus organ (suspended in the evaluator)"),
+            (STATIONS_N.load(Ordering::Relaxed) > 0, "stations/predator/thermal (suspended)"),
+            (plasticity_freeze_after.is_some(), "--plasticity-freeze-after (flags as left by the training pass)"),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| *name)
+        .collect();
+        if !not_replicated.is_empty() {
+            eprintln!(
+                "WARNING --tracks-per-gen: the per-track evaluator does not replicate {}; its \
+                 scores are not the training pass's numbers for those mechanisms",
+                not_replicated.join(", ")
+            );
+        }
+    }
+    let mut multitrack_worlds: std::collections::HashMap<u64, VoxelWorld> =
+        std::collections::HashMap::new();
     for generation_idx in 0..n_gens {
         // gen_abs = número absoluto da geração (para relatório e arquivo de save).
         let gen_abs = gen_offset + generation_idx;
@@ -5522,6 +6096,13 @@ fn main() {
             metadata["refuel_each_sector"] = serde_json::json!(SETOR_PAGA.load(Ordering::Relaxed));
             metadata["refuel_laps"] = serde_json::json!(REFUEL_LAPS.load(Ordering::Relaxed));
             metadata["hole_damage_fraction"] = serde_json::json!(survival::HOLE_DAMAGE_FRACTION);
+            // `--piece-stats` (#292): which lap interval is which piece (absent without it,
+            // so the metadata of every other run keeps its bytes).
+            if piece_stats_on {
+                if let Some((_, table)) = piece_table_for(seed_gen, &world) {
+                    metadata["piece_table"] = table;
+                }
+            }
             let data = serde_json::to_vec_pretty(&metadata).unwrap_or_else(|error| {
                 eprintln!(
                     "ERROR --replay metadata {}: {error}",
@@ -5780,6 +6361,16 @@ fn main() {
         // ativação): mesmo motivo do τ/sensores, uma vez por geração.
         ctx.brain
             .upload_neuron_meta(&Genome::pack_neuron_meta(&genomes), n_seres);
+        if let Some(m) = ctx.modular.as_ref() {
+            let brains: Vec<&universe::gpu::modular::ModularBrain> = genomes
+                .iter()
+                .map(|g| g.modular.as_ref().expect("modular genome"))
+                .collect();
+            if let Err(e) = m.upload(&brains) {
+                eprintln!("[ERROR] modular upload: {e}");
+                std::process::exit(1);
+            }
+        }
 
         // ── P1.7, mecanismo 2 — quantos neurônios de L1 disparam por tick ──────
         //
@@ -6399,6 +6990,35 @@ fn main() {
             .map(|i| world.get_track_progress(states[i].phys.pos[0], states[i].phys.pos[2]))
             .collect();
         let mut pos_prev: Vec<[f32; 3]> = states.iter().map(|s| pos_of(&s.phys)).collect();
+        // `--piece-stats` (#292): per piece type of this generation's training track.
+        let mut piece_stats: Option<piece_stats::PieceStats> = if piece_stats_on {
+            match piece_table_for(seed_gen, &world) {
+                Some((ivs, table)) => {
+                    let path = format!("{out_dir}/pieces_{seed_gen}.json");
+                    if !std::path::Path::new(&path).exists() {
+                        std::fs::write(&path, serde_json::to_vec_pretty(&table).expect("piece table"))
+                            .unwrap_or_else(|e| eprintln!("WARNING could not write {path}: {e}"));
+                    }
+                    Some(piece_stats::PieceStats::new(
+                        seed_gen,
+                        world.lap_distance as f64,
+                        ivs,
+                        world.waypoints_world.iter().map(|p| [p.x, p.y]).collect(),
+                        &states.iter().map(|s| [s.phys.pos[0], s.phys.pos[2]]).collect::<Vec<_>>(),
+                    ))
+                }
+                None => {
+                    if generation_idx == 0 {
+                        eprintln!(
+                            "[pieces] seed {seed_gen} is not a challenge/drill track: no piece table"
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         // Warm-up tick (JIT compilation). Its side effects (CfC state, the
         // P1.7 period counters, `--observe`'s and
@@ -6978,6 +7598,9 @@ fn main() {
                     prog_acum[i] += avanco;
                     states[i].learning_reward = (avanco * 64.0 / 30.0).clamp(-1.0, 1.0) as f32;
                     prog_prev[i] = cur;
+                    if let Some(ps) = piece_stats.as_mut() {
+                        ps.on_tick(i, [p1[0], p1[2]], passo, tick_i as u32);
+                    }
 
                     // DOPAMINA — canais 126 (joy_tick) e 127 (joy_streak).
                     //
@@ -6987,42 +7610,9 @@ fn main() {
                     // voxel (estrada=1, grama=0.2, parede=-0.5). O ser deve SENTIR quando
                     // está indo bem para que o cérebro lento (System 2) possa modular.
                     {
-                        let p = &states[i].phys;
-                        let spd = (p.vel[0].powi(2) + p.vel[2].powi(2)).sqrt();
-                        let vel_dot = p.vel[0] * p.fwd[0] + p.vel[2] * p.fwd[2];
-                        let align = if spd > 0.1 {
-                            (vel_dot / spd).clamp(-1.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        let progress_speed = (spd * align.max(0.0) / 30.0).clamp(0.0, 1.0);
-                        // Voxel sob o ser usando a grade CPU (mesma grade usada para
-                        // propriocepção acima — não há custo adicional).
-                        let gs = ctx.grid_size_cpu as usize;
-                        let cs = ctx.cell_size_cpu;
-                        let xi = (p.pos[0] / cs).round() as i32;
-                        let zi = (p.pos[2] / cs).round() as i32;
-                        let vox = if xi >= 0 && xi < gs as i32 && zi >= 0 && zi < gs as i32 {
-                            ctx.grid_cpu[(zi as usize) * gs + xi as usize]
-                        } else {
-                            2u32
-                        };
-                        // 0=grama, 1=estrada, 2=parede, 3=buraco (VoxelType ordem em world.rs)
-                        let surface_factor: f32 = match vox {
-                            1 => 1.0,  // Road
-                            0 => 0.2,  // Grass
-                            2 => -0.5, // Wall
-                            _ => -1.0, // Hole (3) e demais
-                        };
-                        let joy_tick = progress_speed * surface_factor;
-                        // Acumula streak: sobe quando fluindo, decai 2× mais rápido quando não.
-                        let dt = 1.0_f32 / 64.0;
-                        if joy_tick > 0.5 {
-                            states[i].joy_streak = (states[i].joy_streak + dt).min(5.0);
-                        } else {
-                            states[i].joy_streak = (states[i].joy_streak - dt * 2.0).max(0.0);
-                        }
-                        states[i].joy_tick = joy_tick;
+                        // #292 review H3: one function for the training pass and the
+                        // `--tracks-per-gen` / own-tank held-out evaluator.
+                        let (vox, spd) = joy_update(&ctx, &mut states[i]);
                         let life_capacity = if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
                             life_cap().max(1) as f64
                         } else {
@@ -7195,6 +7785,10 @@ fn main() {
                         }
                         if checkpoint[i] % total.max(1) == 0 {
                             voltas_reais[i] += 1;
+                            if let Some(ps) = piece_stats.as_mut() {
+                                // K1 (#292): the game's own lap count, per car
+                                ps.on_lap(i, tick_i as u32, voltas_reais[i]);
+                            }
                             // C0: a lap closes where `voltas_reais` says it closes —
                             // one definition of a lap in this binary, not two.
                             lap_tracker.on_lap(i, tick_i as u32, dist_acum[i] as f32);
@@ -7219,6 +7813,9 @@ fn main() {
                         // The cap prevents one fast straight from buying unlimited future.
                         states[i].life_left = (states[i].life_left + earned).min(life_cap() as f64);
                     }
+                } else if let Some(ps) = piece_stats.as_mut() {
+                    // life ran out (this tick or earlier): counted once, where it was
+                    ps.mark_dead(i);
                 }
                 pos_prev[i] = p1;
             }
@@ -7318,6 +7915,9 @@ fn main() {
                         .get_track_progress(states[slot].phys.pos[0], states[slot].phys.pos[2]);
                     pos_prev[slot] = states[slot].phys.pos;
                     lap_tracker.reset_slot(slot, tick_i as u32 + 1);
+                    if let Some(ps) = piece_stats.as_mut() {
+                        ps.reset_car(slot, [states[slot].phys.pos[0], states[slot].phys.pos[2]]);
+                    }
                     if let Some(diagnostics) = ctx.driving_diagnostics.as_mut() {
                         diagnostics
                             .on_birth(
@@ -7873,6 +8473,87 @@ fn main() {
                 );
             }
         }
+        // ── --tracks-per-gen: the selection score over several tracks (multitrack.rs) ──
+        // Every car again on each of the generation's K tracks, canonical start, state
+        // reset, own tank, training refuel and life rules. Score = min over tracks of
+        // fitness/lap. The training pass above keeps its own logs untouched.
+        let multitrack_eval: Option<(Vec<u64>, Vec<Vec<f64>>, Vec<f64>, Vec<f64>)> =
+            if let Some(k) = tracks_per_gen {
+                let seeds = multitrack::tracks_for_generation(&pistas, rotation_idx, k);
+                AUDITAR.store(false, Ordering::Relaxed);
+                let (vel_pico, marcha_pico) = (
+                    VEL_PICO.load(Ordering::Relaxed),
+                    MARCHA_PICO.load(Ordering::Relaxed),
+                );
+                let rules = EvalRules {
+                    own_tank_and_refuel: true,
+                    earned_life: true,
+                    preserve_samples: true,
+                    reset_decision_cache: true,
+                    training_tick: true,
+                    centro_simetrico,
+                };
+                let (cost_w, cost_i) = if costs_apply {
+                    (wall_cost, impact_cost)
+                } else {
+                    (0.0, 0.0)
+                };
+                let mut per_track: Vec<Vec<f64>> = Vec::new();
+                let mut laps_m: Vec<f64> = Vec::new();
+                for &s in &seeds {
+                    let w = multitrack_worlds.entry(s).or_insert_with(|| {
+                        let _q = universe::world::silence_map_diag();
+                        VoxelWorld::new(s, track_width)
+                    });
+                    let ev = evaluate_on_world(
+                        &mut ctx,
+                        &genomes,
+                        evolving_body,
+                        n_seres,
+                        n_ticks,
+                        track_width,
+                        same_start,
+                        &modo_fitness,
+                        cost_w,
+                        cost_i,
+                        w,
+                        &kan_knots_global,
+                        rules,
+                    );
+                    let laps: Vec<f64> = ev.fitness.iter().map(|f| f / ev.lap_m).collect();
+                    println!(
+                        "  [multitrack] gen {gen_abs:4} seed {s} (lap {:.0} m, tank {:.4}): \
+                         median {:.0} m ({:.3} laps) max {:.0} m ({:.3} laps) · alive {}/{} \
+                         · closed >=1 lap {}",
+                        ev.lap_m,
+                        ev.tank,
+                        multitrack::median(&ev.fitness),
+                        multitrack::median(&laps),
+                        multitrack::max(&ev.fitness),
+                        multitrack::max(&laps),
+                        ev.alive.iter().filter(|a| **a).count(),
+                        n_seres,
+                        ev.laps_closed.iter().filter(|l| **l >= 1).count()
+                    );
+                    per_track.push(ev.fitness);
+                    laps_m.push(ev.lap_m);
+                }
+                AUDITAR.store(auditar_visao, Ordering::Relaxed);
+                VEL_PICO.store(vel_pico, Ordering::Relaxed);
+                MARCHA_PICO.store(marcha_pico, Ordering::Relaxed);
+                ctx.reload_world(&world);
+                let score = multitrack::min_laps_score(&per_track, &laps_m);
+                println!(
+                    "  [multitrack] gen {gen_abs:4} score = min over {} tracks of laps: \
+                     median {:.3} max {:.3}",
+                    seeds.len(),
+                    multitrack::median(&score),
+                    multitrack::max(&score)
+                );
+                Some((seeds, per_track, laps_m, score))
+            } else {
+                None
+            };
         let selection_fitness =
             school_batch::selection_scores(&fitness, school_aggregates.as_deref(), school_bench);
         // carro-vivo stage: one score per genome (mean U over its K replicas).
@@ -7880,6 +8561,11 @@ fn main() {
             .as_mut()
             .and_then(|b| b.take_scores())
             .unwrap_or(selection_fitness);
+        // `--tracks-per-gen`: selection, elite and saved champion all use the min-laps score.
+        let selection_fitness = match multitrack_eval.as_ref() {
+            Some((_, _, _, score)) => score.clone(),
+            None => selection_fitness,
+        };
         if let Some(b) = bench.as_ref() {
             b.record_groups(gen_abs, &genomes, &selection_fitness, &out_dir);
         }
@@ -8211,6 +8897,56 @@ fn main() {
         if let Err(e) = save_genome(&genomes[best_physical_slot], &save_path) {
             eprintln!("[gen {:4}] AVISO: falha ao salvar genoma: {}", gen_abs, e);
         }
+        // `--tracks-per-gen`: every car's per-track metres and laps, and the saved
+        // champion's, so its score can be re-derived from the file by hand.
+        if let Some((seeds, per_track, laps_m, score)) = multitrack_eval.as_ref() {
+            let laps_of = |i: usize| -> Vec<f64> {
+                per_track.iter().zip(laps_m).map(|(f, l)| f[i] / l).collect()
+            };
+            let metres_of = |i: usize| -> Vec<f64> { per_track.iter().map(|f| f[i]).collect() };
+            let beings: Vec<serde_json::Value> = (0..n_seres)
+                .map(|i| {
+                    serde_json::json!({"slot": i, "metres": metres_of(i), "laps": laps_of(i),
+                        "score": score[i]})
+                })
+                .collect();
+            let tracks: Vec<serde_json::Value> = seeds
+                .iter()
+                .zip(per_track.iter().zip(laps_m))
+                .map(|(s, (f, l))| {
+                    let laps: Vec<f64> = f.iter().map(|x| x / l).collect();
+                    serde_json::json!({"seed": s, "lap_m": l,
+                        "median_m": multitrack::median(f), "max_m": multitrack::max(f),
+                        "median_laps": multitrack::median(&laps), "max_laps": multitrack::max(&laps)})
+                })
+                .collect();
+            let record = serde_json::json!({
+                "schema_version": 1,
+                "generation": gen_abs,
+                "formula": "score_i = min over tracks t of fitness_i(t) / lap_m(t); fitness = --fitness metres after the wall/impact discount",
+                "fitness_mode": modo_fitness,
+                "tracks": tracks,
+                "beings": beings,
+                "champion": {"slot": best_idx, "saved_as": save_path, "score": selection_fitness[best_idx],
+                    "metres": metres_of(best_idx), "laps": laps_of(best_idx)},
+            });
+            let path = format!("{out_dir}/multitrack_gen{gen_abs:04}.json");
+            if let Err(e) = std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()) {
+                eprintln!("ERROR writing {path}: {e}");
+                std::process::exit(1);
+            }
+            let laps_txt: Vec<String> = seeds
+                .iter()
+                .zip(laps_of(best_idx))
+                .map(|(s, l)| format!("{s}={l:.4}"))
+                .collect();
+            println!(
+                "  [multitrack] gen {gen_abs:4} saved champion slot {best_idx}: score {:.4} laps \
+                 = min of [{}] -> {save_path}",
+                selection_fitness[best_idx],
+                laps_txt.join(", ")
+            );
+        }
 
         // ── Relatório por geração ──────────────────────────────────────────────
         // Voltas REAIS: setores cruzados em ordem fechando o circuito. O contador antigo
@@ -8290,6 +9026,15 @@ fn main() {
                     gen_abs, lap_path, e
                 );
             }
+        }
+        // `--piece-stats` (#292): champion = the slot saved as evolve_best (argmax of the
+        // selection score, which is the multitrack score under --tracks-per-gen).
+        if let Some(ps) = piece_stats.take() {
+            let (json, line) = ps.report(gen_abs, best_physical_slot);
+            println!("  {line}");
+            let path = format!("{out_dir}/piece_stats_gen{gen_abs:04}.json");
+            std::fs::write(&path, serde_json::to_vec_pretty(&json).expect("piece stats"))
+                .unwrap_or_else(|e| eprintln!("[gen {gen_abs:4}] WARNING: could not write {path}: {e}"));
         }
 
         // ── Painel: fim de geração (E5) ─────────────────────────────────────────
@@ -9026,6 +9771,7 @@ fn main() {
                     impact_cost,
                     ho_seed,
                     &kan_knots_global,
+                    held_out_rules,
                 );
                 AUDITAR.store(auditar_visao, Ordering::Relaxed);
                 // Mesma classe do toggle AUDITAR acima: o held-out roda ctx.tick()

@@ -108,6 +108,7 @@ mod tests {
             organs: Default::default(),
             lifetime: Default::default(),
             organism: [0.0; 16],
+            modular: None,
         }
     }
 

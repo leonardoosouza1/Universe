@@ -59,6 +59,7 @@ pub mod evolution;
 // `crate::fly_map`.
 pub mod fly_map;
 pub mod genome_io;
+pub mod modular;
 pub mod hippocampus;
 pub mod perception;
 pub mod physics;

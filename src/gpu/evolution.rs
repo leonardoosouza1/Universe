@@ -261,6 +261,9 @@ pub struct Genome {
     /// Hereditary organism-taxi-v1 controls; acquired body state is never DNA.
     /// Neutral zeros preserve legacy formats and do not activate the scenario.
     pub organism: [f32; 16],
+    /// Modular brain (#290). `None` = today's brain; `Some` replaces the fast
+    /// and slow brains on the race path and is saved as genome format v6.
+    pub modular: Option<super::modular::ModularBrain>,
 }
 
 /// L1 and L2 neurons heritable by the P1.7 mechanisms — same numbers as
@@ -299,6 +302,14 @@ pub static NEURON_ACTIVATION_MUTATE_ON: AtomicBool = AtomicBool::new(true);
 /// ask for the hippocampus draws exactly the same random sequence it drew before C1
 /// existed. Same shape of gate as `SENSORS_EVOLVE_ON`, stronger reason.
 pub static HIPPOCAMPUS_MUTATE_ON: AtomicBool = AtomicBool::new(false);
+
+/// #292 review M2: `--mod-mutate new` on a modular genome. When set (and the child
+/// carries a modular brain), `evolve_legacy` leaves the legacy, non-dispatched blocks
+/// (l1, l2, gates_w, slow, tau and the four P1.7 neuron banks) EXACTLY as the parent had
+/// them, while still drawing the same random numbers, so the modular block's mutation
+/// sees the stream it saw before this switch existed. Default **false**: every other run
+/// (modular off, or `--mod-mutate all`) is untouched.
+pub static FREEZE_LEGACY_BLOCKS: AtomicBool = AtomicBool::new(false);
 
 /// Does `evolve()` mutate `Genome::fly`? Default **false**, exactly like
 /// `HIPPOCAMPUS_MUTATE_ON` and for the same reason, inherited: the `fly` block is now the
@@ -717,6 +728,7 @@ impl Genome {
             organs: Default::default(),
             lifetime: Default::default(),
             organism: [0.0; 16],
+            modular: None,
         }
     }
 
@@ -890,6 +902,7 @@ impl Genome {
             organs: Default::default(),
             lifetime: Default::default(),
             organism: [0.0; 16],
+            modular: None,
         }
     }
 
@@ -1707,12 +1720,18 @@ fn evolve_legacy(
 
         let pai = &genomes[parent_idx];
         let mut filho = pai.clone();
+        // #292 review M2: with `FREEZE_LEGACY_BLOCKS` and a modular child, every legacy
+        // block below keeps the parent's values; the draws are taken all the same.
+        let frozen = filho.modular.is_some() && FREEZE_LEGACY_BLOCKS.load(Ordering::Relaxed);
 
         // Gaussian mutation on L1 (2% of weights per generation, configurable σ).
         for w in filho.l1.iter_mut() {
             if rng.f32() < params.p_mutate {
-                *w += rng.gauss() * params.sigma;
-                *w = w.clamp(-2.0, 2.0);
+                let g = rng.gauss();
+                if !frozen {
+                    *w += g * params.sigma;
+                    *w = w.clamp(-2.0, 2.0);
+                }
             }
         }
         // P1.8, finding "DEAD_L1_INPUTS zeroes only at birth" — reapplies the mask
@@ -1722,9 +1741,11 @@ fn evolve_legacy(
         // each generation, so this is part of the normal process of generating
         // children — no test assumes `evolve()` preserves the raw mutation value
         // on those channels.
-        filho.zero_dead_inputs();
-        if params.mascara_regioes {
-            aplicar_mascara_regioes(&mut filho);
+        if !frozen {
+            filho.zero_dead_inputs();
+            if params.mascara_regioes {
+                aplicar_mascara_regioes(&mut filho);
+            }
         }
         // Gaussian mutation on L2. With `congela_l2_cegas`, only the rows with a
         // real consumer (0..L2_LINHAS_LIDAS) mutate — the blind ones stay as they are
@@ -1747,8 +1768,11 @@ fn evolve_legacy(
                 params.sigma
             };
             if rng.f32() < p_mutate {
-                *w += rng.gauss() * sigma;
-                *w = w.clamp(-2.0, 2.0);
+                let g = rng.gauss();
+                if !frozen {
+                    *w += g * sigma;
+                    *w = w.clamp(-2.0, 2.0);
+                }
             }
         }
         // Slow-brain mutation. Larger σ because it is a thousand weights against the fast
@@ -1756,14 +1780,20 @@ fn evolve_legacy(
         // M4: the conductor's gates mutate like the slow brain (few weights → slow brain's σ).
         for w in filho.gates_w.iter_mut() {
             if rng.f32() < params.p_mutate * 4.0 {
-                *w += rng.gauss() * params.sigma * 2.0;
-                *w = w.clamp(-2.0, 2.0);
+                let g = rng.gauss();
+                if !frozen {
+                    *w += g * params.sigma * 2.0;
+                    *w = w.clamp(-2.0, 2.0);
+                }
             }
         }
         for w in filho.slow.iter_mut() {
             if rng.f32() < params.p_mutate * 3.0 {
-                *w += rng.gauss() * params.sigma * 1.5;
-                *w = w.clamp(-2.0, 2.0);
+                let g = rng.gauss();
+                if !frozen {
+                    *w += g * params.sigma * 1.5;
+                    *w = w.clamp(-2.0, 2.0);
+                }
             }
         }
         // τ bank mutation: MULTIPLICATIVE, in log.
@@ -1787,7 +1817,7 @@ fn evolve_legacy(
         for d in filho.tau.iter_mut() {
             if rng.f32() < params.p_mutate * 3.0 {
                 let step = (rng.gauss() * 0.20).exp();
-                if !params.freeze_tau {
+                if !params.freeze_tau && !frozen {
                     *d = (*d * step).clamp(d_lo, d_hi);
                 }
             }
@@ -1832,7 +1862,10 @@ fn evolve_legacy(
         if NEURON_MEM_MUTATE_ON.load(Ordering::Relaxed) {
             for a in filho.neuron_alpha.iter_mut() {
                 if rng.f32() < params.p_mutate * 3.0 {
-                    *a = (*a + rng.gauss() * 0.10).clamp(0.0, 0.95);
+                    let v = (*a + rng.gauss() * 0.10).clamp(0.0, 0.95);
+                    if !frozen {
+                        *a = v;
+                    }
                 }
             }
         }
@@ -1846,7 +1879,9 @@ fn evolve_legacy(
             for p in filho.neuron_period_l1.iter_mut() {
                 if rng.f32() < params.p_mutate * 3.0 {
                     let passo = if rng.f32() < 0.5 { -1.0 } else { 1.0 };
-                    *p = (*p + passo).round().clamp(1.0, 8.0);
+                    if !frozen {
+                        *p = (*p + passo).round().clamp(1.0, 8.0);
+                    }
                 }
             }
         }
@@ -1859,7 +1894,10 @@ fn evolve_legacy(
         if NEURON_THRESHOLD_MUTATE_ON.load(Ordering::Relaxed) {
             for t in filho.neuron_threshold_l1.iter_mut() {
                 if rng.f32() < params.p_mutate * 3.0 {
-                    *t = (*t + rng.gauss() * 0.05).clamp(0.0, 0.9);
+                    let v = (*t + rng.gauss() * 0.05).clamp(0.0, 0.9);
+                    if !frozen {
+                        *t = v;
+                    }
                 }
             }
         }
@@ -1878,7 +1916,10 @@ fn evolve_legacy(
             const ACT_MUTATE_RATE: f32 = 0.002; // 0.2% per neuron per generation
             for act in filho.neuron_activation.iter_mut() {
                 if rng.f32() < ACT_MUTATE_RATE {
-                    *act = (rng.f32() * 4.0).floor().min(3.0);
+                    let v = (rng.f32() * 4.0).floor().min(3.0);
+                    if !frozen {
+                        *act = v;
+                    }
                 }
             }
         }
@@ -1937,6 +1978,13 @@ fn evolve_legacy(
                     &mut rng,
                 );
             }
+        }
+
+        // Modular brain (#290): after every legacy block, so a genome without it
+        // draws exactly the stream it drew before (zero draws here).
+        if let Some(m) = filho.modular.as_mut() {
+            let (p, sigma, only_new) = super::modular::mutation();
+            m.mutate(&mut rng, p, sigma, only_new);
         }
 
         nova.push(filho);

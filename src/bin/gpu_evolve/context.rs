@@ -139,6 +139,11 @@ pub struct GpuCtx {
     /// When enabled, a Fly backend is the direct command source and native brain stages
     /// are not dispatched or read back. Default false preserves LegacyHybrid behavior.
     pub brain_control_direct: bool,
+    /// Modular brain (#290). When set it replaces the fast and slow brains on the
+    /// race path: neither is dispatched and `intents[0..3]` come from it.
+    pub modular: Option<universe::gpu::modular::ModularGpu>,
+    /// `--mod-intent-dump`: raw `intents[0..3]` of every car, every tick (f32 LE).
+    pub mod_intent_dump: Option<std::io::BufWriter<std::fs::File>>,
     pub brain_tick: u32,
     /// Raw three-channel source command captured before Fly readout adaptation or
     /// native motor transforms. Empty unless the outer loop is writing a replay.
@@ -750,6 +755,8 @@ impl GpuCtx {
             last_intents: Vec::new(),
             brain_skip: 1,
             brain_control_direct: false,
+            modular: None,
+            mod_intent_dump: None,
             brain_tick: 0,
             replay_raw_motor: Vec::new(),
             replay_capture: false,
@@ -2064,7 +2071,23 @@ impl GpuCtx {
                 self.lifetime_reward_sum[i] += (state.learning_reward - pain).clamp(-1.0, 1.0);
             }
         }
-        if brain_fires {
+        if brain_fires && self.modular.is_some() {
+            let t_mod = if prints_this_tick {
+                self.timer
+                    .as_mut()
+                    .and_then(|t| t.mark_begin(&mut enc, "modular"))
+            } else {
+                None
+            };
+            self.modular
+                .as_ref()
+                .unwrap()
+                .encode(&mut enc, self.percept.buf_output(), n);
+            if let Some(t) = self.timer.as_mut() {
+                t.mark_end(&mut enc, t_mod);
+            }
+        }
+        if brain_fires && self.modular.is_none() {
             // No bracket recorded when `brain_fires` is false — an absent label reads
             // as "did not fire this tick" instead of a misleading 0.000 ms.
             let t_brain = if prints_this_tick {
@@ -2115,28 +2138,29 @@ impl GpuCtx {
 
         // Cérebro lento — colhe 48 canais da onda que já está na GPU e roda.
         // Encadeado no MESMO encoder: nenhum readback intermediário, nenhuma volta à CPU.
-        let t_slow_gather = if !self.brain_control_direct && prints_this_tick {
+        let legacy_slow = !self.brain_control_direct && self.modular.is_none();
+        let t_slow_gather = if legacy_slow && prints_this_tick {
             self.timer
                 .as_mut()
                 .and_then(|t| t.mark_begin(&mut enc, "slow.gather"))
         } else {
             None
         };
-        if !self.brain_control_direct {
+        if legacy_slow {
             self.slow
                 .dispatch_gather(&mut enc, self.percept.buf_output(), n);
         }
         if let Some(t) = self.timer.as_mut() {
             t.mark_end(&mut enc, t_slow_gather);
         }
-        let t_slow = if !self.brain_control_direct && prints_this_tick {
+        let t_slow = if legacy_slow && prints_this_tick {
             self.timer
                 .as_mut()
                 .and_then(|t| t.mark_begin(&mut enc, "slow"))
         } else {
             None
         };
-        if !self.brain_control_direct {
+        if legacy_slow {
             self.slow.dispatch(&mut enc, n, dt);
         }
         if let Some(t) = self.timer.as_mut() {
@@ -2179,10 +2203,13 @@ impl GpuCtx {
         // callback can only be serviced by a poll issued after `map_async`; requesting
         // them together turns three serial GPU/CPU waits into one shared wait while
         // preserving the exact command and decode order below.
-        let intent_read = (!self.brain_control_direct && brain_fires)
+        let intent_read = (!self.brain_control_direct && brain_fires && self.modular.is_none())
             .then(|| self.brain.request_intent_read(n))
             .flatten();
-        let slow_read = (!self.brain_control_direct)
+        let mod_read = brain_fires
+            .then(|| self.modular.as_ref().and_then(|m| m.request_read(n)))
+            .flatten();
+        let slow_read = legacy_slow
             .then(|| self.slow.request_output_read(n))
             .flatten();
         let digest_read = self.retina_digest.request_read(n, extra_bytes);
@@ -2275,6 +2302,22 @@ impl GpuCtx {
         let t_ri = prints_this_tick.then(std::time::Instant::now);
         let mut intents = if self.brain_control_direct {
             vec![[0.0f32; 96]; n]
+        } else if brain_fires && self.modular.is_some() {
+            let cmds = mod_read
+                .map(|ticket| self.modular.as_ref().unwrap().collect_read(n, ticket))
+                .unwrap_or_default();
+            let v: Vec<[f32; 96]> = cmds
+                .iter()
+                .map(|c| {
+                    let mut row = [0.0f32; 96];
+                    row[..3].copy_from_slice(c);
+                    row
+                })
+                .collect();
+            if v.len() == n {
+                self.last_intents = v.clone();
+            }
+            v
         } else if brain_fires {
             let v = intent_read
                 .map(|ticket| self.brain.collect_intent_read(n, ticket))
@@ -2395,7 +2438,10 @@ impl GpuCtx {
         {
             use std::sync::atomic::{AtomicBool, Ordering};
             static AVISADO: AtomicBool = AtomicBool::new(false);
-            if slow_out.len() != n && !AVISADO.swap(true, Ordering::Relaxed) {
+            if slow_out.len() != n
+                && self.modular.is_none()
+                && !AVISADO.swap(true, Ordering::Relaxed)
+            {
                 eprintln!(
                     "[slow] WARNING: read_outputs returned {} of {} beings — organ inert",
                     slow_out.len(),
@@ -2645,6 +2691,16 @@ impl GpuCtx {
             }
         }
 
+        // `--mod-intent-dump`: the raw motor intents that enter the motor mapping below.
+        if let Some(w) = self.mod_intent_dump.as_mut() {
+            use std::io::Write;
+            for row in intents.iter().take(n) {
+                for v in &row[..3] {
+                    let _ = w.write_all(&v.to_le_bytes());
+                }
+            }
+            let _ = w.flush();
+        }
         if let Some(t) = t_dl_outer {
             cpu_phases.push(("cpu.digest_loop", t.elapsed().as_secs_f32() * 1000.0));
         }
@@ -3363,6 +3419,9 @@ impl GpuCtx {
     /// Resets every recurrent state owned by this context for the active beings.
     /// Called between generations so offspring start without inherited memory.
     pub fn reset_cfc(&mut self, n: usize) {
+        if let Some(m) = self.modular.as_ref() {
+            m.reset_state(n);
+        }
         self.lifetime_reward_sum.fill(0.0);
         self.lifetime_reward_ticks = 0;
         self.retina_digest.reset(&self.queue, n);

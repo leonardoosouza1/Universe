@@ -162,6 +162,12 @@ pub const FLAGS: &[Flag] = &[
     flag("--ghost-home",                  &[],                             VALUE,  "ghost bench hidden home x,z in metres (default: the lane slot farthest from every station)"),
     flag("--ghost-station-rotation",      &[],                             VALUE,  "ghost bench station layout: station i on intersection (c_i, c_(2i+1+R) mod n), default R=0"),
     flag("--frozen-life",                 &[],                             SWITCH, "organism body: fuel/water/material never drawn; fatigue and wear frozen, no repair; maturity keeps its clock unpaid; metabolism still reported; integrity still falls with impacts"),
+    flag("--mod-inputs",                  &[],                             VALUE,  "modular brain (#290): input channels, e.g. walls,speed or curve,line,76-77 (presets walls speed body curve line approach, family names, all); turns the modular brain on for a from-scratch population"),
+    flag("--mod-layers",                  &[],                             VALUE,  "modular brain layers bottom-up, e.g. liquid:16:1-8,liquid:8:32-512,static:16 (tau in ticks); none or absent = M0 inputs->motor"),
+    flag("--mod-mutate",                  &[],                             VALUE,  "modular mutation scope: all (default) or new (only the layer added by the last mod_plug and its motor columns)"),
+    flag("--mod-p",                       &[],                             VALUE,  "modular per-weight mutation probability (default 0.1)"),
+    flag("--mod-sigma",                   &[],                             VALUE,  "modular mutation gaussian sigma (default 0.1)"),
+    flag("--mod-intent-dump",             &[],                             SWITCH, "write {out}/mod_intents.bin: raw intents[0..3] of every car every tick (f32 LE), for tick-by-tick identity checks"),
     flag("--liquid-bypass-rows",          &[],                             VALUE,  "slot ranges (e.g. 0-39,80) whose fast liquid filter is bypassed: filter output = input, state untouched"),
     flag("--parked-rows",                 &[],                             VALUE,  "organism slot ranges driven as the parked reference R0: applied throttle forced to 0"),
     flag("--bench-stage",                 &[],                             VALUE,  "carro-vivo stage file (JSON, carro-vivo-stage-v1): groups of brains in one run, tau seeded and optionally locked per group, selection = mean U over the K ghost replicas, evolution inside each group only"),
@@ -283,6 +289,9 @@ pub const FLAGS: &[Flag] = &[
     flag("--world-file",                  &[],                             VALUE,  "JSON array of WorldSpec objects, a world pool"),
     flag("--track-held-out",              &["--pista-held-out"],           VALUE,  "track seed reserved for measuring generalisation"),
     flag("--held-out-every",              &["--held-out-cada"],            VALUE,  "measure the held-out track every K generations (default 5)"),  // check-language: allow
+    flag("--tracks-per-gen",              &[],                             VALUE,  "evaluate every car on K of the --tracks (or all) each generation; select by the minimum laps over them"),
+    flag("--held-out-own-tank",           &[],                             SWITCH, "held-out uses its own track's tank and refuels like training (implied by --tracks-per-gen)"),
+    flag("--piece-stats",                 &[],                             SWITCH, "challenge/drill tracks: per piece type entries, completions, speed and where cars end (piece_stats_genNNNN.json)"),
     flag("--replay-every",                &["--replay-cada"],              VALUE,  "write a replay every N generations"),  // check-language: allow
     flag("--fly-map",                     &[],                             VALUE,  "path to a flymap v1 file; required by every other --fly-* flag"),
     flag("--fly-brain",                   &[],                             SWITCH, "the fly map's three commands replace the fast brain's intents"),

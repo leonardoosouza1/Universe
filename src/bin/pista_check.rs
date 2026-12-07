@@ -72,6 +72,12 @@ fn main() {
         i += 1;
     }
 
+    if spec.is_none() {
+        if let Err(e) = universe::world::check_track_seed(seed) {
+            eprintln!("[challenge] seed {seed} rejected: {e}");
+            std::process::exit(1);
+        }
+    }
     let world = {
         let _q = universe::world::silence_map_diag();
         match &spec {

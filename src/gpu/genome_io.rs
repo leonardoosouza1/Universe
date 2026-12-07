@@ -4,6 +4,10 @@
 //! champion whose real spread was 3.2×). The canonical parser lives HERE; binaries import
 //! it. On-disk genome persistence: `save_genome` / `load_genome`.
 //!
+//! # Format v6 (modular brain, #290)
+//! `UGEN | 6 | payload_bytes | body[2] | organs[2] | life[16] | organism[16] | mod_len:u32 | mod_block | v2_payload`.
+//! Written only when `Genome::modular` is `Some`; block format in `gpu::modular`.
+//!
 //! # Format v5 (organism-taxi-v1 hereditary controls)
 //! `UGEN | version=5:u32 | payload_bytes:u32 | body[2] | organs[2] | life[16] | organism[16] | v2_payload`.
 //! Organism controls are finite in [-1,1]; acquired state belongs in a snapshot.
@@ -105,7 +109,10 @@ pub fn save_genome(genome: &Genome, path: &str) -> std::io::Result<()> {
     // Neutral genomes keep their exact historical v2 bytes. A v3 envelope adds
     // payload length and body genes BEFORE the unchanged positional payload,
     // so the variable-length Fly tail is never mistaken for body genes.
-    let version = if genome.organism != [0.0; 16] {
+    let modular_block = genome.modular.as_ref().map(|m| m.to_bytes());
+    let version = if modular_block.is_some() {
+        6
+    } else if genome.organism != [0.0; 16] {
         FORMAT_VERSION
     } else if genome.organs != OrganGenes::default() || genome.lifetime != LifeGenes::default() {
         4
@@ -114,7 +121,7 @@ pub fn save_genome(genome: &Genome, path: &str) -> std::io::Result<()> {
     } else {
         2
     };
-    if version == 5 && !valid_v5_payload(genome) {
+    if version >= 5 && !valid_v5_payload(genome) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "v5 requires a complete finite neural payload",
@@ -154,6 +161,11 @@ pub fn save_genome(genome: &Genome, path: &str) -> std::io::Result<()> {
         for gene in genome.organism {
             f.write_all(&gene.to_le_bytes())?;
         }
+    }
+    // v6: modular brain block (#290), length-prefixed, before the positional payload.
+    if let Some(block) = modular_block.as_ref() {
+        f.write_all(&(block.len() as u32).to_le_bytes())?;
+        f.write_all(block)?;
     }
     for w in &genome.l1 {
         f.write_all(&w.to_le_bytes())?;
@@ -249,6 +261,7 @@ pub fn load_genome(path: &str) -> Option<Genome> {
     let bytes = std::fs::read(path).ok()?;
 
     // Sniff the first 4 bytes: separates v2 from legacy with no practical ambiguity.
+    let mut modular = None;
     let (base_off, body, organs, lifetime, organism) = if bytes.starts_with(MAGIC) {
         if bytes.len() < 8 {
             return None;
@@ -262,13 +275,21 @@ pub fn load_genome(path: &str) -> Option<Genome> {
                 LifeGenes::default(),
                 [0.0; 16],
             ),
-            3 | 4 | 5 => {
-                let header_bytes =
+            3 | 4 | 5 | 6 => {
+                let mut header_bytes =
                     20 + if version >= 4 {
                         (2 + N_LIFE_GENES) * 4
                     } else {
                         0
                     } + if version >= 5 { 16 * 4 } else { 0 };
+                // v6: length-prefixed modular block after the v5 header (#290).
+                if version == 6 {
+                    let at = header_bytes;
+                    let len = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+                    let block = bytes.get(at + 4..at.checked_add(4)?.checked_add(len)?)?;
+                    modular = Some(crate::gpu::modular::ModularBrain::from_bytes(block).ok()?);
+                    header_bytes = at + 4 + len;
+                }
                 if bytes.len() < header_bytes {
                     return None;
                 }
@@ -490,6 +511,7 @@ pub fn load_genome(path: &str) -> Option<Genome> {
         organs,
         lifetime,
         organism,
+        modular,
     })
 }
 

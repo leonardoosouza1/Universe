@@ -6,6 +6,7 @@ pub mod brain_capacity;
 pub mod brain_interface;
 pub mod cfc;
 pub mod chaos;
+pub mod challenge_track;
 pub mod config;
 pub mod contracts;
 pub mod dense_layer;

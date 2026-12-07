@@ -30,6 +30,7 @@ fn validate(name: &str, source: &str) -> Result<(), String> {
 fn runtime_shader_modules() -> Vec<(&'static str, &'static str)> {
     vec![
         ("brain.wgsl", include_str!("brain.wgsl")),
+        ("modular.wgsl", include_str!("modular.wgsl")),
         ("cortex_sheet.wgsl", include_str!("cortex_sheet.wgsl")),
         (
             "cortex_sheet_hebb.wgsl",

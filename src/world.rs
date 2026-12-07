@@ -99,7 +99,23 @@ impl VoxelWorld {
     pub fn new_from_spec(spec: &crate::world_spec::WorldSpec) -> Self {
         let width = spec.width.unwrap_or(28.0);
         let waypoints = track_waypoints_for_spec(spec);
-        Self::new_internal(spec.seed, width, waypoints, spec.holes)
+        // The seed start comes from the seed's DEFAULT track; a regenerated or
+        // recentred spec track can leave it off the road (seed=12 panicked in
+        // `canonical_start`). Only an off-road start is replaced, so every spec
+        // world that already started on the road is unchanged.
+        // same cell rounding as the grid fill and `material_at`
+        let seed_cell = track_start_for_seed(spec.seed).round();
+        let axis_m = waypoints
+            .windows(2)
+            .map(|s| dist_to_segment(seed_cell, s[0], s[1]))
+            .fold(f32::MAX, f32::min)
+            * 3.0;
+        let start = if axis_m < width / 2.0 || waypoints.len() < 2 {
+            None
+        } else {
+            Some((waypoints[0] + waypoints[1]) * 0.5)
+        };
+        Self::new_internal_with_start(spec.seed, width, waypoints, spec.holes, start, true)
     }
 
     /// Shared body of `new` and `new_from_spec`: `waypoints` are already resolved
@@ -109,6 +125,21 @@ impl VoxelWorld {
         track_width: f32,
         waypoints: Vec<Vec2>,
         holes_density: Option<f32>,
+    ) -> Self {
+        Self::new_internal_with_start(_seed, track_width, waypoints, holes_density, None, true)
+    }
+
+    /// `start_cells`: `None` keeps `track_start_for_seed` (every pre-existing path).
+    /// `honour_no_holes`: `false` only for the challenge world GATE, which must judge
+    /// the geometry with the seed's holes whatever `--no-holes` says, so the accepted
+    /// track never depends on that flag (review item A1).
+    fn new_internal_with_start(
+        _seed: u64,
+        track_width: f32,
+        waypoints: Vec<Vec2>,
+        holes_density: Option<f32>,
+        start_cells: Option<Vec2>,
+        honour_no_holes: bool,
     ) -> Self {
         let size = GRID_CELLS as usize; // 320×320 cells × 3m = 960×960m world (mapa maior)
         let cell_size = 3.0;
@@ -196,7 +227,7 @@ impl VoxelWorld {
         // independente, geometria sem relação com o que `do_curriculo` gerou para
         // seed≥1_000_000) e achado "buracos nascem em cima do eixo" (offset
         // lateral zero, sem guard de largura mínima).
-        let holes_iter = if NO_HOLES.load(Ordering::Relaxed) {
+        let holes_iter = if honour_no_holes && NO_HOLES.load(Ordering::Relaxed) {
             Vec::new()
         } else if let Some(density) = holes_density {
             track_holes_with_density(&waypoints, track_width / cell_size, density)
@@ -233,7 +264,7 @@ impl VoxelWorld {
         }
 
         // Start pos por pista — runway suficiente pra ler primeira curva a ~40m/s.
-        let start_pos_cells = track_start_for_seed(_seed);
+        let start_pos_cells = start_cells.unwrap_or_else(|| track_start_for_seed(_seed));
         let start_pos = Vec3::new(
             start_pos_cells.x * cell_size,
             0.5,
@@ -1407,6 +1438,10 @@ pub fn track_waypoints_for_seed(seed: u64) -> Vec<Vec2> {
         // baixas. Formato: 1_000_000 + degrau*1000 + variante.
         //   degrau 1 exige a sonda de 20 m · 2 a de 40 m · 3 a de 70 m · 4 a de 120 m
         // Ex.: `--seed 1003007` = degrau 3 (difícil), variante 7.
+        // Challenge band (#290): 5_000_000_000 + width*1e7 + lap*1e3 + variant, see
+        // `challenge_track`. Must precede the curriculum arm, which also matches it.
+        // EVERY seed in [5e9, 6e9) lands here; one that does not decode is an error.
+        s if crate::challenge_track::in_band(s) => challenge_waypoints(s),
         s if s >= 1_000_000 => {
             let degrau = (((s - 1_000_000) / 1000) as usize).clamp(1, 4);
             let variante = (s - 1_000_000) % 1000;
@@ -1448,6 +1483,92 @@ pub fn track_waypoints_for_seed(seed: u64) -> Vec<Vec2> {
                 procedural_waypoints(seed)
             }),
         _ => procedural_waypoints(seed),
+    }
+}
+
+/// Challenge track (#290) for a band seed, validated end to end: geometry in
+/// `challenge_track`, then the very world gpu_evolve builds for this seed (holes
+/// included, width from the seed) must start on road and pass `validar_pista`.
+///
+/// The world gate always builds WITH the seed's holes (`honour_no_holes = false`), so
+/// the accepted track is a function of the seed alone: `--no-holes` only removes the
+/// holes from the training world afterwards, and `replay_view` (which restores the
+/// run's `--no-holes` before rebuilding) gets the same geometry back. Results are
+/// cached per seed: the generator is pure, and gpu_evolve asks for the same seed
+/// several times (gate, world, start).
+pub fn challenge_track_for_seed(
+    seed: u64,
+) -> Result<crate::challenge_track::ChallengeTrack, String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Cache = Mutex<HashMap<u64, Result<crate::challenge_track::ChallengeTrack, String>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&seed) {
+        return hit.clone();
+    }
+    let out = challenge_track_with_gate_policy(seed, false);
+    cache.lock().unwrap().insert(seed, out.clone());
+    out
+}
+
+/// Uncached generator. `gate_honours_no_holes = false` is the production rule; `true`
+/// reproduces the old flag-dependent gate and exists only so a test can show the two
+/// differ (`tests/challenge_no_holes.rs`).
+#[doc(hidden)]
+pub fn challenge_track_with_gate_policy(
+    seed: u64,
+    gate_honours_no_holes: bool,
+) -> Result<crate::challenge_track::ChallengeTrack, String> {
+    // legacy, family and drill (#292) seeds alike: `generate_for_seed` dispatches
+    crate::challenge_track::generate_for_seed(seed, |t| {
+            // each candidate carries ITS seed: a family candidate at another width is
+            // judged with that width's holes and that width's road; a drill candidate
+            // with the drill seed's holes
+            let (s, width) = (t.world_seed, t.seed.width_m as f32);
+            let wps = t.wps_cells.clone();
+            let start = (wps[0] + wps[1]) * 0.5;
+            // nested-safe silence: restore the caller's setting afterwards
+            let quiet = QUIET_MAP.swap(true, Ordering::Relaxed);
+            let w = VoxelWorld::new_internal_with_start(
+                s,
+                width,
+                wps,
+                None,
+                Some(start),
+                gate_honours_no_holes,
+            );
+            QUIET_MAP.store(quiet, Ordering::Relaxed);
+            if w.material_at(start * 3.0) != VoxelType::Road {
+                return Err("start off road".into());
+            }
+            match w.validar_pista(width, w.lap_distance).first() {
+                None => Ok(()),
+                Some(d) => Err(format!("validar_pista: {d}")),
+            }
+    })
+}
+
+/// Every seed a binary is about to build a world from, checked BEFORE any world is
+/// built: `Ok` for seeds outside the challenge band, the generator's verdict inside it.
+/// Binaries call this at startup and exit(1) with the message (review item A3).
+pub fn check_track_seed(seed: u64) -> Result<(), String> {
+    if !crate::challenge_track::in_band(seed) {
+        return Ok(());
+    }
+    challenge_track_for_seed(seed).map(|_| ())
+}
+
+/// A rejected or undecodable challenge seed stops the program with a message and exit
+/// code 1, never a panic and never a fallback track. Binaries normally refuse such a
+/// seed earlier through `check_track_seed`; this is the last line for any other path.
+fn challenge_waypoints(seed: u64) -> Vec<Vec2> {
+    match challenge_track_for_seed(seed) {
+        Ok(t) => t.wps_cells,
+        Err(e) => {
+            eprintln!("[challenge] seed {seed} rejected: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -2141,5 +2262,183 @@ mod tests {
             d.r_min,
             default_d.r_min
         );
+    }
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+    use crate::challenge_track::encode;
+
+    /// #292: every drill type (and MIX) at width 28 and 16, lap 900, variant 1: the world
+    /// is the generator's waypoints, starts on road, passes `validar_pista`; the holes come
+    /// from the drill seed; the piece table covers the progress range without gaps and the
+    /// world's own progress of each piece's middle waypoint falls inside that piece.
+    #[test]
+    fn drill_worlds_pass_the_world_gate_and_cover_the_lap() {
+        use crate::challenge_track::drill::{ALL, encode as drill_encode};
+        use crate::challenge_track::pieces::{intervals, locate};
+        for k in ALL {
+            for width in [28u32, 16] {
+                let seed = drill_encode(k, width, 900, 1).unwrap();
+                let t = challenge_track_for_seed(seed).unwrap_or_else(|e| panic!("{k:?} {width}: {e}"));
+                assert_eq!(t.world_seed, seed);
+                let w = {
+                    let _q = silence_map_diag();
+                    VoxelWorld::new(seed, width as f32)
+                };
+                let expect: Vec<Vec2> = t.wps_cells.iter().map(|p| *p * 3.0).collect();
+                assert_eq!(w.waypoints_world, expect, "{k:?}");
+                let s = Vec2::new(w.start_pos.x, w.start_pos.z);
+                assert_eq!(w.material_at(s), VoxelType::Road, "{k:?} start off road");
+                assert!(w.validar_pista(width as f32, w.lap_distance).is_empty(), "{k:?}");
+                let ivs = intervals(&t, &w.waypoint_arcs, w.start_progress);
+                assert_eq!(ivs[0].start_m, 0.0);
+                for pair in ivs.windows(2) {
+                    assert_eq!(pair[0].end_m, pair[1].start_m, "{k:?} gap");
+                }
+                let end = ivs.last().unwrap().end_m;
+                assert!((end - (w.lap_distance - w.start_progress)).abs() < 1e-2, "{k:?}");
+                assert_eq!(ivs.iter().filter(|iv| iv.piece.is_some()).count(), t.pieces.len());
+                for iv in ivs.iter().filter(|iv| iv.piece.is_some()) {
+                    let mid = w.waypoints_world[(iv.first_wp + iv.last_wp) / 2];
+                    let p = w.get_track_progress(mid.x, mid.y);
+                    assert_eq!(locate(&ivs, p), iv.index, "{k:?} piece {:?}", iv.piece);
+                }
+            }
+        }
+    }
+
+    /// Band seeds build a world from exactly the generator's waypoints, start on road,
+    /// and pass the same passability gate `gpu_evolve` applies (`validar_pista`).
+    #[test]
+    fn challenge_worlds_match_generator_and_pass_validar_pista() {
+        for v in 1..=12u32 {
+            let seed = encode(28, 800, v).unwrap();
+            let t = challenge_track_for_seed(seed).unwrap();
+            let w = {
+                let _q = silence_map_diag();
+                VoxelWorld::new(seed, 28.0)
+            };
+            let expect: Vec<Vec2> = t.wps_cells.iter().map(|p| *p * 3.0).collect();
+            assert_eq!(w.waypoints_world, expect, "variant {v}");
+            let s = Vec2::new(w.start_pos.x, w.start_pos.z);
+            assert_eq!(
+                w.material_at(s),
+                VoxelType::Road,
+                "variant {v} start off road"
+            );
+            let defects = w.validar_pista(28.0, w.lap_distance);
+            assert!(defects.is_empty(), "variant {v}: {defects:?}");
+        }
+    }
+
+    /// Narrower width: holes land closer to the axis; the world gate must resample
+    /// those candidates, so every returned track still passes `validar_pista`.
+    #[test]
+    fn narrow_challenge_worlds_pass_the_gate_or_are_rejected() {
+        for (width, lap) in [(20u32, 800u32), (16, 700)] {
+            for v in 1..=12u32 {
+                let seed = encode(width, lap, v).unwrap();
+                let Ok(_) = challenge_track_for_seed(seed) else {
+                    continue;
+                };
+                let w = {
+                    let _q = silence_map_diag();
+                    VoxelWorld::new(seed, width as f32)
+                };
+                let defects = w.validar_pista(width as f32, w.lap_distance);
+                assert!(defects.is_empty(), "w{width} l{lap} v{v}: {defects:?}");
+            }
+        }
+    }
+
+    /// Lap 600 at width 28, variant 9: no candidate passes in 400 attempts -> Err.
+    #[test]
+    fn unreachable_challenge_seed_is_rejected_explicitly() {
+        let seed = encode(28, 600, 9).unwrap();
+        assert!(challenge_track_for_seed(seed).is_err());
+        assert!(check_track_seed(seed).is_err());
+    }
+
+    /// A3: every seed in [5e9, 6e9) is the challenge band; one that does not decode is
+    /// an error from the gate binaries call, never a curriculum track.
+    #[test]
+    fn undecodable_band_seed_is_an_error() {
+        for bad in [5_070_800_001u64, 5_280_300_001, 5_120_800_501] {
+            let e = check_track_seed(bad).unwrap_err();
+            assert!(e.contains("does not decode") || e.contains("family"), "{e}");
+        }
+        assert!(check_track_seed(8005).is_ok());
+        assert!(check_track_seed(1_003_007).is_ok());
+    }
+
+    /// A2 with the world gate: family layouts 1..3 at lap 800 have the same piece order
+    /// and sides at 28, 24, 20 and 16 m, and each world passes `validar_pista`.
+    #[test]
+    fn family_seeds_keep_the_layout_across_widths_with_the_world_gate() {
+        use crate::challenge_track::{FAMILY_VARIANT_BASE, FAMILY_WIDTHS_M};
+        for k in 1..=3u32 {
+            let v = FAMILY_VARIANT_BASE + k;
+            let mut keys = Vec::new();
+            for &width in &FAMILY_WIDTHS_M {
+                let seed = encode(width, 800, v).unwrap();
+                let t = challenge_track_for_seed(seed).unwrap();
+                keys.push((
+                    t.attempt,
+                    t.pieces.iter().map(|p| (p.kind, p.hand as i32)).collect::<Vec<_>>(),
+                ));
+                let w = {
+                    let _q = silence_map_diag();
+                    VoxelWorld::new(seed, width as f32)
+                };
+                let defects = w.validar_pista(width as f32, w.lap_distance);
+                assert!(defects.is_empty(), "w{width} layout {k}: {defects:?}");
+            }
+            assert!(keys.iter().all(|x| *x == keys[0]), "layout {k}: {keys:?}");
+        }
+    }
+
+    /// `--world seed=12,curves=14,length=900,radius=8` panicked in `canonical_start`:
+    /// the spec world took its start from `track_start_for_seed(12)`, i.e. from the
+    /// DEFAULT seed-12 track before recentring: 12.8 m off the spec axis, and its
+    /// rounded cell (what `material_at` reads) lies past the 14 m half-width: Wall.
+    #[test]
+    fn spec_world_off_road_seed_start_is_replaced() {
+        let spec = crate::world_spec::parse("seed=12,curves=14,length=900,radius=8").unwrap();
+        let wps = track_waypoints_for_spec(&spec);
+        let start = track_start_for_seed(12);
+        let d = wps
+            .windows(2)
+            .map(|s| dist_to_segment(start, s[0], s[1]))
+            .fold(f32::MAX, f32::min);
+        eprintln!("seed start {:.1} m from the spec axis", d * 3.0);
+        let old = VoxelWorld::new_internal(12, 28.0, wps.clone(), None);
+        assert_ne!(
+            old.material_at(Vec2::new(old.start_pos.x, old.start_pos.z)),
+            VoxelType::Road,
+            "precondition: the old start was off road"
+        );
+        let w = {
+            let _q = silence_map_diag();
+            VoxelWorld::new_from_spec(&spec)
+        };
+        let s = Vec2::new(w.start_pos.x, w.start_pos.z);
+        assert_eq!(w.material_at(s), VoxelType::Road);
+    }
+
+    /// A spec world whose seed start already lies on its road keeps that start.
+    #[test]
+    fn spec_world_on_road_seed_start_is_kept() {
+        let spec = crate::world_spec::parse("seed=8005,radius=9").unwrap();
+        let w = {
+            let _q = silence_map_diag();
+            VoxelWorld::new_from_spec(&spec)
+        };
+        let seed_start = track_start_for_seed(8005) * 3.0;
+        let s = Vec2::new(w.start_pos.x, w.start_pos.z);
+        if w.material_at(seed_start) == VoxelType::Road {
+            assert_eq!(s, seed_start);
+        }
     }
 }
