@@ -152,6 +152,37 @@ pub struct Placement {
 /// (6 m); otherwise one shift of one cell toward the wider side. `None` = postpone.
 pub fn place(track: &Track<'_>, s: f32, lateral: f32, n: i32) -> Option<Placement> {
     let (p, nl) = track.at_arc(s);
+    place_near(track, p, nl, lateral, n)
+}
+
+/// Point reached after `d` metres if the car keeps its current yaw rate (constant
+/// curvature `k = yaw_rate / v`; heading `psi = atan2(fz, fx)` grows with `av_y`, as in
+/// the host yaw step). This is "where the car is going", so a car that does not react
+/// drives into the box.
+pub fn predicted_point(pos: [f32; 2], fwd: [f32; 2], yaw_rate: f32, speed: f32, d: f32) -> [f32; 2] {
+    let (x0, z0) = (f64::from(pos[0]), f64::from(pos[1]));
+    let psi = f64::from(fwd[1]).atan2(f64::from(fwd[0]));
+    let k = if speed > 0.5 { f64::from(yaw_rate) / f64::from(speed) } else { 0.0 };
+    let d = f64::from(d);
+    if k.abs() < 1e-5 {
+        return [(x0 + psi.cos() * d) as f32, (z0 + psi.sin() * d) as f32];
+    }
+    let a = psi + k * d;
+    [(x0 + (a.sin() - psi.sin()) / k) as f32, (z0 - (a.cos() - psi.cos()) / k) as f32]
+}
+
+/// Box centred on point `q` (world x, z), gap measured along the racing-line normal at
+/// `q`'s projection; `center_offset` is `q`'s lateral offset from the line.
+pub fn place_at_point(track: &Track<'_>, q: [f32; 2], n: i32) -> Option<Placement> {
+    let v = bevy::math::Vec2::new(q[0], q[1]);
+    let pr = track.line.project_at(v)?;
+    let nl = [-pr.tangent.y, pr.tangent.x];
+    let p = [pr.point.x, pr.point.y];
+    let off = (q[0] - p[0]) * nl[0] + (q[1] - p[1]) * nl[1];
+    place_near(track, p, nl, off, n)
+}
+
+fn place_near(track: &Track<'_>, p: [f32; 2], nl: [f32; 2], lateral: f32, n: i32) -> Option<Placement> {
     let try_at = |off: f32| -> Option<(Placement, u32, u32)> {
         let q = [p[0] + nl[0] * off, p[1] + nl[1] * off];
         let half = (n as f32 - 1.0) * 0.5;
@@ -232,6 +263,8 @@ struct Car {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CarIn {
     pub pos: [f32; 2],
+    pub fwd: [f32; 2],
+    pub yaw_rate: f32,
     pub speed: f32,
     pub alive: bool,
 }
@@ -372,7 +405,7 @@ impl Obstacles {
         }
         let total = f64::from(track.line.total_len.max(1e-3));
         for i in 0..n {
-            let CarIn { pos, speed, alive } = states[i];
+            let CarIn { pos, fwd, yaw_rate, speed, alive } = states[i];
             let fb = self.feedback[i];
             // progress (unwrapped)
             let Some((s, lateral)) = track.arc_of(pos) else { continue };
@@ -449,7 +482,14 @@ impl Obstacles {
                 let c = &self.cars[i];
                 if c.prog + f64::from(d) >= sj + c.postpone {
                     let j = c.next_j;
-                    match place(track, s + d, lateral, self.cfg.size_cells) {
+                    // The box goes where the car is heading (its own path, constant yaw
+                    // rate), postponed 6 m at a time when that point is not road.
+                    let q = predicted_point(pos, fwd, yaw_rate, speed, d);
+                    let lateral = track
+                        .line
+                        .project_at(bevy::math::Vec2::new(q[0], q[1]))
+                        .map_or(lateral, |pr| track.line.lateral_offset_from(&pr, bevy::math::Vec2::new(q[0], q[1])));
+                    match place_at_point(track, q, self.cfg.size_cells) {
                         Some(pl) => {
                             let hb = self.cfg.size_cells as f32 * track.cell * 0.5;
                             let (side, sname) = if pl.free_left >= pl.free_right { (1.0f32, "left") } else { (-1.0, "right") };
@@ -537,6 +577,18 @@ mod tests {
     }
 
     #[test]
+    fn predicted_point_follows_the_current_arc() {
+        assert_eq!(predicted_point([1.0, 2.0], [1.0, 0.0], 0.0, 20.0, 30.0), [31.0, 2.0]);
+        // yaw rate +0.5 rad/s at 10 m/s: radius 20 m; heading grows from +x toward +z,
+        // so the centre is at (0, 20) for a car at the origin.
+        for d in [5.0f32, 15.0, 31.4] {
+            let q = predicted_point([0.0, 0.0], [1.0, 0.0], 0.5, 10.0, d);
+            let r = (q[0] * q[0] + (q[1] - 20.0) * (q[1] - 20.0)).sqrt();
+            assert!((r - 20.0).abs() < 1e-3 && q[1] > 0.0, "d {d} q {q:?}");
+        }
+    }
+
+    #[test]
     fn schedule_is_shared_and_independent_of_the_population() {
         let cfg = ObstacleConfig::default();
         let mut a = Schedule::new(&cfg, 7, 3);
@@ -587,7 +639,7 @@ mod tests {
         let (line, grid, size) = straight_track(8);
         let t = Track { line: &line, grid: &grid, size, cell: 3.0 };
         let mut o = Obstacles::new(ObstacleConfig { spacing_m: 120.0, ..Default::default() }, None);
-        let mut st = CarIn { pos: [0.0, 0.0], speed: 20.0, alive: true };
+        let mut st = CarIn { pos: [0.0, 0.0], fwd: [1.0, 0.0], yaw_rate: 0.0, speed: 20.0, alive: true };
         let z = line.points[0].y;
         let mut fired_ticks = Vec::new();
         for tick in 0..1500 {

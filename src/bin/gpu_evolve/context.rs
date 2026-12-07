@@ -2086,6 +2086,8 @@ impl GpuCtx {
                     let p = &st.phys;
                     crate::obstacles::CarIn {
                         pos: [p.pos[0], p.pos[2]],
+                        fwd: [p.fwd[0], p.fwd[2]],
+                        yaw_rate: p.av_y,
                         speed: (p.vel[0] * p.vel[0] + p.vel[2] * p.vel[2]).sqrt(),
                         alive: st.life_left > 0.0,
                     }
