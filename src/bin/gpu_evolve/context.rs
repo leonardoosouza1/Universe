@@ -4997,6 +4997,20 @@ impl GpuCtx {
 /// gputick S4b shadow check: a GPU value that differs from the host recomputation in any bit
 /// ends the run, naming tick, car and quantity.
 pub(crate) fn shadow_eq(tick: usize, car: usize, what: &str, gpu: u64, host: u64) {
+    // Positive control (`--shadow-inject`): flip the lowest bit of one GPU value.
+    let mut gpu = gpu;
+    if let Some((q, t, c)) = SHADOW_INJECT.lock().unwrap().as_ref() {
+        let target = match q.as_str() {
+            "life" => "life_after_loop",
+            "fuel" => "fuel_after_loop",
+            "laps" => "laps",
+            "impact" => "dano",
+            _ => "checkpoint",
+        };
+        if *t == tick && *c == car && target == what {
+            gpu ^= 1;
+        }
+    }
     if gpu != host {
         eprintln!(
             "[shadow] MISMATCH tick {tick} car {car} {what}: gpu bits {gpu:#x} host bits {host:#x}"

@@ -82,6 +82,7 @@ pub const FLAGS: &[Flag] = &[
     flag("--school-retain-skills", &[], VALUE, "reserve 1..16 offspring slots for proven archived skills; fresh school bench only"),
     flag("--driving-diagnostics", &[], SWITCH, "record contacts and selected sensory/brain snapshots"),
     flag("--shadow-host-check", &[], SWITCH, "gputick: recompute life, impact and the post-tick chain on the host and exit on any bit difference"),
+    flag("--shadow-inject", &[], VALUE, "gputick test only: flip one bit of a GPU value (life|fuel|laps|impact|checkpoint):TICK:CAR before the shadow comparison"),
     flag("--host-sensors", &[], SWITCH, "gputick: keep the host sensor/yaw/odometer path (reproduces the S4/old ruler bit for bit)"),
     flag("--sense-compare", &[], SWITCH, "gputick: also compute the host sensors on the same state and report per-family differences"),
     flag("--slow-kinematics", &[], VALUE, "slow-brain input mapping: canonical (default) | legacy"),

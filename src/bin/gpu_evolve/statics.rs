@@ -691,3 +691,9 @@ pub static SENSE_COMPARE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 pub fn sense_compare() -> bool {
     SENSE_COMPARE.load(Ordering::Relaxed)
 }
+
+/// gputick S5 (positive control of the shadow check, test only): `--shadow-inject
+/// QUANTITY:TICK:CAR` flips the lowest bit of ONE GPU-returned value before the shadow
+/// comparison (`life`, `fuel`, `laps`, `impact`, `checkpoint`). Refused unless
+/// `--shadow-host-check` is on. Never changes the simulation itself.
+pub static SHADOW_INJECT: std::sync::Mutex<Option<(String, usize, usize)>> = std::sync::Mutex::new(None);

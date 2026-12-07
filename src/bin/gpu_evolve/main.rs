@@ -1537,6 +1537,23 @@ fn main() {
                 "--shadow-host-check" => {
                     SHADOW_HOST_CHECK.store(true, Ordering::Relaxed);
                 }
+                "--shadow-inject" => {
+                    i += 1;
+                    let spec = args.get(i).cloned().unwrap_or_default();
+                    let parts: Vec<&str> = spec.split(':').collect();
+                    let ok = parts.len() == 3
+                        && ["life", "fuel", "laps", "impact", "checkpoint"].contains(&parts[0]);
+                    let (t, c) = (parts.get(1).and_then(|v| v.parse().ok()), parts.get(2).and_then(|v| v.parse().ok()));
+                    match (ok, t, c) {
+                        (true, Some(t), Some(c)) => {
+                            *SHADOW_INJECT.lock().unwrap() = Some((parts[0].to_string(), t, c));
+                        }
+                        _ => {
+                            eprintln!("ERROR --shadow-inject needs QUANTITY:TICK:CAR with QUANTITY in life|fuel|laps|impact|checkpoint");
+                            std::process::exit(2);
+                        }
+                    }
+                }
                 "--host-sensors" => {
                     HOST_SENSORS.store(true, Ordering::Relaxed);
                 }
@@ -3841,6 +3858,10 @@ fn main() {
     }
     if statics::organism_signed_brake() && statics::organism_legacy_pedals() {
         eprintln!("--organism-signed-brake needs the exclusive net; drop --organism-legacy-pedals");
+        std::process::exit(2);
+    }
+    if SHADOW_INJECT.lock().unwrap().is_some() && !shadow_host_check() {
+        eprintln!("ERROR --shadow-inject is a test of the shadow check and needs --shadow-host-check");
         std::process::exit(2);
     }
     // Written into every per-generation manifest (docs/GAP-SWEEP-20260924.md P1-10).
