@@ -2,11 +2,13 @@
 // `gpu_evolve::context::tick` (poses, wall probes, racing-line channels, curve horizons,
 // proprioception, reverse probe, extra2, fuel body slot) and the derived values the S3/S4
 // kernels used to receive from the host (speed, rpm excess, wall_close, fwd_dist).
-// gputick S5b: the arithmetic follows the host operation by operation with correctly rounded
-// f32 division/sqrt (f64-checked, as in race_body.wgsl) and FMA barriers, so most channels
-// are bit-identical; atan2 (curves, curve risk) and hypot use accurate f64 versions that
-// can differ from libm in the last bit. Not guaranteed bit-identical as a whole;
-// the old host path stays behind `--host-sensors`.
+// gputick S5b/S5c/S5d: the arithmetic follows the host operation by operation: correctly
+// rounded f32 division/sqrt (f64-checked, as in race_body.wgsl), FMA and reassociation
+// barriers (`nf`) on every product and sum, and ports of the glibc 2.39 float `atan2f`
+// (curves, curve risk). Bit-identical to the host on every run tested; the host side is
+// checked against glibc at startup (`libm_probe`) and sampled under `--shadow-host-check`.
+// A division/sqrt outside its proven range sets bit 1 of `SenseOut.on_grass` (numeric edge)
+// and the host aborts. The old host path stays behind `--host-sensors`.
 
 struct SenseParams {
     n_beings: u32,
@@ -89,20 +91,28 @@ fn nf(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ p.zero_bits); }
 fn up32(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) + 1u); }
 fn down32(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) - 1u); }
 fn even32(x: f32) -> bool { return (bitcast<u32>(x) & 1u) == 0u; }
+// gputick S5d (review L2): same edge detection as race_body.wgsl (estimate below 2^-126 or
+// above f32::MAX, or the correction loop did not settle).
+var<private> numeric_edge: bool = false;
 fn div_pos(a: f32, b: f32) -> f32 {
     let A = f64(a);
     let B = f64(b);
-    var q = f32(A / B);
+    let qd = A / B;
+    if (qd < 1.1754943508222875e-38lf || qd > 3.4028234663852886e38lf) { numeric_edge = true; }
+    var q = f32(qd);
     if (q == 0.0 || q > 3.4e38) { return q; }
+    var settled = false;
     for (var k = 0u; k < 4u; k = k + 1u) {
         let ph_ = ((f64(q) + f64(up32(q))) * 0.5lf) * B;
         if (A > ph_) { q = up32(q); continue; }
-        if (A == ph_) { if (!even32(q)) { q = up32(q); } break; }
+        if (A == ph_) { if (!even32(q)) { q = up32(q); } settled = true; break; }
         let pl_ = ((f64(q) + f64(down32(q))) * 0.5lf) * B;
         if (A < pl_) { q = down32(q); continue; }
-        if (A == pl_) { if (!even32(q)) { q = down32(q); } break; }
+        if (A == pl_) { if (!even32(q)) { q = down32(q); } settled = true; break; }
+        settled = true;
         break;
     }
+    if (!settled) { numeric_edge = true; }
     return q;
 }
 // Rust `a / b` for finite a and finite b != 0.
@@ -115,15 +125,19 @@ fn sq(x: f32) -> f32 {
     if (x <= 0.0) { return sqrt(x); }
     let X = f64(x);
     var s = f32(sqrt(X));
+    // sqrt of a positive finite f32 lies in [2^-75, 2^64]: only the loop can fail.
+    var settled = false;
     for (var k = 0u; k < 4u; k = k + 1u) {
         let mh = (f64(s) + f64(up32(s))) * 0.5lf;
         if (X > mh * mh) { s = up32(s); continue; }
-        if (X == mh * mh) { if (!even32(s)) { s = up32(s); } break; }
+        if (X == mh * mh) { if (!even32(s)) { s = up32(s); } settled = true; break; }
         let ml = (f64(s) + f64(down32(s))) * 0.5lf;
         if (X < ml * ml) { s = down32(s); continue; }
-        if (X == ml * ml) { if (!even32(s)) { s = down32(s); } break; }
+        if (X == ml * ml) { if (!even32(s)) { s = down32(s); } settled = true; break; }
+        settled = true;
         break;
     }
+    if (!settled) { numeric_edge = true; }
     return s;
 }
 fn is_nan32(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
@@ -155,7 +169,7 @@ fn madd2(a: vec2<f32>, d: vec2<f32>, t: f32) -> vec2<f32> {
 // no fused multiply-add; constants read out of this machine's libm.so.6), so the curve
 // horizons and the curvature risk equal the host `f32::atan2` bit for bit. Every product
 // and sum sits behind `nf` and divisions use the correctly rounded `dv`. Checked on the
-// host against the real libm on 4e7 argument pairs (0 mismatches).
+// host libm by `src/gpu/glibc_math_tests.rs` (Rust transcription and this WGSL on the GPU).
 fn fb(b: u32) -> f32 { return bitcast<f32>(b); }
 fn glibc_atanf(x0: f32) -> f32 {
     let hx = bitcast<u32>(x0);
@@ -357,14 +371,14 @@ fn ray_distance(px: f32, pz: f32, dx: f32, dz: f32, horizon: f32, holes: bool) -
     var ddz = 3.4028235e38;
     if (abs(rx) > 1e-6) {
         sx = select(-1, 1, rx > 0.0);
-        let b = (f32(cx) + nf(0.5 * f32(sx))) * p.cell_size;
-        nx = rmax(dv(b - px, rx), 0.0);
+        let b = nf(nf(f32(cx) + nf(0.5 * f32(sx))) * p.cell_size);
+        nx = rmax(dv(nf(b - px), rx), 0.0);
         ddx = dv(p.cell_size, abs(rx));
     }
     if (abs(rz) > 1e-6) {
         sz = select(-1, 1, rz > 0.0);
-        let b = (f32(cz) + nf(0.5 * f32(sz))) * p.cell_size;
-        nz = rmax(dv(b - pz, rz), 0.0);
+        let b = nf(nf(f32(cz) + nf(0.5 * f32(sz))) * p.cell_size);
+        nz = rmax(dv(nf(b - pz), rz), 0.0);
         ddz = dv(p.cell_size, abs(rz));
     }
     let iters = 2u * p.grid_size + 2u;
@@ -448,7 +462,8 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     ri.wall_close = select(0u, 1u, min(dist_f, min(dist_l, dist_r)) < 3.0);
     ri.fwd_dist = fwd_dist;
     race_in[i] = ri;
-    sense_out[i] = SenseOut(dist_l, dist_r, dist_f, select(0u, 1u, voxel_at(px, pz) == 0u));
+    let grass = select(0u, 1u, voxel_at(px, pz) == 0u);
+    sense_out[i] = SenseOut(dist_l, dist_r, dist_f, grass | select(0u, 2u, numeric_edge));
 }
 
 // Pass 2: racing-line channels, curve horizons and the curvature risk (temporal 28).
@@ -485,6 +500,7 @@ fn sense_line(@builtin(global_invocation_id) gid: vec3<u32>) {
     let vz = ph(i, p.off_vel + 2u);
     let speed_sq = nf(vx * vx) + nf(vz * vz);
     temporal[tb + 28u] = rclamp(dv(speed_sq * kappa, bitcast<f32>(p.g_mu_bits)), 0.0, 1.0);
+    if (numeric_edge) { sense_out[i].on_grass = sense_out[i].on_grass | 2u; }
 }
 
 // Pass 3: proprioception (except the risk slot 28), extra2, body block, derived inputs.
@@ -507,7 +523,7 @@ fn sense_prop(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_rpm = ph(i, p.off_max_rpm);
     var rpm_r = 0.0;
     if (max_rpm > 0.0) { rpm_r = rclamp(dv(rpm, max_rpm), 0.0, 1.0); }
-    let tt = (((ph(i, p.off_wheels + 4u) + ph(i, p.off_wheels + 12u)) + ph(i, p.off_wheels + 20u))
+    let tt = nf(nf(nf(ph(i, p.off_wheels + 4u) + ph(i, p.off_wheels + 12u)) + ph(i, p.off_wheels + 20u))
         + ph(i, p.off_wheels + 28u)) * 0.25;
     let fb = F64_HEAD + i * F64_STRIDE;
     let time_life = rclamp(dv(f32(f64s[fb]), f32(p.life_cap)), 0.0, 1.0);
@@ -522,14 +538,14 @@ fn sense_prop(@builtin(global_invocation_id) gid: vec3<u32>) {
     temporal[tb + 25u] = f32(phys[i * p.phys_stride_words + p.off_gear]);
     temporal[tb + 26u] = rclamp(tt, 0.0, 1.0);
     temporal[tb + 27u] = temp_motor;
-    temporal[tb + 29u] = select(0.0, 1.0, sense_out[i].on_grass != 0u);
+    temporal[tb + 29u] = select(0.0, 1.0, (sense_out[i].on_grass & 1u) != 0u);
     temporal[tb + 30u] = rclamp(abs(steer), 0.0, 1.0);
     temporal[tb + 31u] = rclamp(f32(r.stagnation) * 0.015625, 0.0, 1.0);
     for (var k = 33u; k < 49u; k = k + 1u) { temporal[tb + k] = 0.0; }
     var slip = 0.0;
     if (speed > 1.0) {
         let inv = dv(1.0, speed);
-        slip = nf(fx * (vz * inv)) - nf(fz * (vx * inv));
+        slip = nf(fx * nf(vz * inv)) - nf(fz * nf(vx * inv));
     }
     temporal[tb + 49u] = rclamp(slip, -1.0, 1.0);
     temporal[tb + 50u] = si.joy_tick;
@@ -559,4 +575,5 @@ fn sense_prop(@builtin(global_invocation_id) gid: vec3<u32>) {
     ri.rpm_high = select(0u, 1u, rpm_frac > 0.9);
     ri.rpm_excess = select(0.0, rmin(dv(rpm_frac - 0.9, 0.1), 1.5), rpm_frac > 0.9);
     race_in[i] = ri;
+    if (numeric_edge) { sense_out[i].on_grass = sense_out[i].on_grass | 2u; }
 }

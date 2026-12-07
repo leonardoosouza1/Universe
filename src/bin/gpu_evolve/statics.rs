@@ -697,3 +697,16 @@ pub fn sense_compare() -> bool {
 /// comparison (`life`, `fuel`, `laps`, `impact`, `checkpoint`). Refused unless
 /// `--shadow-host-check` is on. Never changes the simulation itself.
 pub static SHADOW_INJECT: std::sync::Mutex<Option<(String, usize, usize)>> = std::sync::Mutex::new(None);
+
+/// gputick S5d (review M3): under `--shadow-host-check` the full sensor comparison of
+/// `--sense-compare` also runs every N ticks (strict rule: any differing bit exits 1).
+/// `--shadow-sense-every N` changes N (default 64).
+pub static SHADOW_SENSE_EVERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);
+pub fn shadow_sense_every() -> usize {
+    SHADOW_SENSE_EVERY.load(Ordering::Relaxed).max(1) as usize
+}
+/// Quantities `--shadow-inject` accepts (the first five map onto their shadow names).
+pub const SHADOW_INJECT_NAMES: [&str; 13] = [
+    "life", "fuel", "laps", "impact", "checkpoint", "odometer_step", "odometer_total",
+    "center_prog", "wp_near", "joy_tick", "joy_streak", "yaw", "sensor",
+];

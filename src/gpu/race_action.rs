@@ -730,6 +730,7 @@ pub struct SenseOut {
     pub dist_l: f32,
     pub dist_r: f32,
     pub dist_f: f32,
+    /// bit 0: on grass; bit 1: numeric edge in the sensor pass (host aborts).
     pub on_grass: u32,
 }
 

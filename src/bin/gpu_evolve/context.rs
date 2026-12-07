@@ -98,6 +98,8 @@ pub struct GpuCtx {
     sense_first_seen: std::collections::BTreeSet<&'static str>,
     /// gputick S5c: compare ticks skipped (readback missing or shape mismatch).
     pub sense_skipped: u64,
+    /// gputick S5d: the full sensor comparison runs this tick.
+    cmp_tick: bool,
     pub f64_ok: bool,
     /// Set by `main` right before a training tick to run its post-tick chain on the GPU.
     pub chain_request: Option<ChainRequest>,
@@ -806,6 +808,7 @@ impl GpuCtx {
             sense_cmp: Default::default(),
             sense_first_seen: Default::default(),
             sense_skipped: 0,
+            cmp_tick: false,
             f64_ok,
             chain_request: None,
             chain_active: None,
@@ -1164,7 +1167,7 @@ impl GpuCtx {
         let cmp_r = (n * std::mem::size_of::<universe::gpu::race_action::RaceIn>()) as u64;
         // gputick S5c (review M3): both pose buffers too (32 B per being each).
         let cmp_p = (n * 64) as u64;
-        let cmp_ticket = if s5 && sense_compare() {
+        let cmp_ticket = if s5 && self.cmp_tick {
             if self.cmp_staging.is_none() {
                 let cap = self.capacity;
                 self.cmp_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1269,17 +1272,29 @@ impl GpuCtx {
                 states[i].dist_wall_l = sense[i].dist_l;
                 states[i].dist_wall_r = sense[i].dist_r;
                 states[i].dist_wall_f = sense[i].dist_f;
-                self.lap_grass[i] = sense[i].on_grass != 0;
+                self.lap_grass[i] = sense[i].on_grass & 1 != 0;
+                if sense[i].on_grass & 2 != 0 {
+                    // gputick S5d (review L2): sensor division/sqrt outside its proven range.
+                    eprintln!(
+                        "[gputick] numeric edge in the GPU sensors car {i} tick {}; aborting",
+                        self.shadow_tick
+                    );
+                    std::process::exit(1);
+                }
             }
             let cmp_ok = !cmp_words.is_empty()
                 && cmp_host.0.len() == n * universe::gpu::perception::HOST_SLOT_COUNT
                 && cmp_host.2.len() == n * 20
                 && cmp_host.3.len() == n * 16;
-            if sense_compare() && !cmp_ok {
+            if self.cmp_tick && !cmp_ok {
                 // gputick S5c (review M3): a skipped compare tick fails the run at the report.
                 self.sense_skipped += 1;
+                if shadow_host_check() {
+                    eprintln!("[shadow] sensor comparison skipped at tick {} (readback missing or shape mismatch)", self.shadow_tick);
+                    std::process::exit(1);
+                }
             }
-            if sense_compare() && cmp_ok {
+            if self.cmp_tick && cmp_ok {
                 let stride = universe::gpu::perception::TEMPORAL_STRIDE;
                 let hs = universe::gpu::perception::HOST_SLOT_COUNT;
                 for i in 0..n {
@@ -1288,7 +1303,10 @@ impl GpuCtx {
                         if slot == 32 {
                             continue; // reverse timer: GPU reverse step, not a sensor
                         }
-                        let g = f32::from_bits(cmp_words[i * stride + slot]);
+                        let mut g = f32::from_bits(cmp_words[i * stride + slot]);
+                        if k == 0 && shadow_inject_hits(self.shadow_tick, i, "sensor") {
+                            g = f32::from_bits(g.to_bits() ^ 1); // positive control (test only)
+                        }
                         let h = f32::from_bits(cmp_host.0[i * hs + k]);
                         self.sense_compare_add_at(slot_family(slot), g, h, i, slot);
                     }
@@ -1453,21 +1471,10 @@ impl GpuCtx {
         if s5 && (sense_compare() || shadow_host_check()) {
             // Host yaw on the same pre-yaw heading vs the GPU yaw already in `outs`.
             for i in 0..n {
-                let theta = outs[i].av_y * dt;
-                let (s, c) = theta.sin_cos();
-                let (f, l) = (phys_states[i].fwd, phys_states[i].lat);
-                let mut h = [
-                    f[0] * c - f[2] * s,
-                    f[0] * s + f[2] * c,
-                    l[0] * c - l[2] * s,
-                    l[0] * s + l[2] * c,
-                ];
-                let fnn = (h[0].powi(2) + h[1].powi(2)).sqrt().max(1e-6);
-                let lnn = (h[2].powi(2) + h[3].powi(2)).sqrt().max(1e-6);
-                h[0] /= fnn;
-                h[1] /= fnn;
-                h[2] /= lnn;
-                h[3] /= lnn;
+                // gputick S5d (review L5): the same function the host path uses.
+                let (mut f, mut l) = (phys_states[i].fwd, phys_states[i].lat);
+                host_yaw_step(&mut f, &mut l, outs[i].av_y * dt);
+                let h = [f[0], f[2], l[0], l[2]];
                 let g = [outs[i].fwd[0], outs[i].fwd[2], outs[i].lat[0], outs[i].lat[2]];
                 for k in 0..4 {
                     self.sense_compare_add_at("yaw", g[k], h[k], i, k);
@@ -1640,24 +1647,8 @@ impl GpuCtx {
             // igual à CPU (physics.rs:760: transform.rotate_y(body.angular_velocity.y * dt)).
             if host_yaw && self.organism.is_none() {
                 let theta = states[i].phys.av_y * dt;
-                let (sin_t, cos_t) = theta.sin_cos();
-                let fwd = states[i].phys.fwd;
-                let lat = states[i].phys.lat;
-                states[i].phys.fwd[0] = fwd[0] * cos_t - fwd[2] * sin_t;
-                states[i].phys.fwd[2] = fwd[0] * sin_t + fwd[2] * cos_t;
-                states[i].phys.lat[0] = lat[0] * cos_t - lat[2] * sin_t;
-                states[i].phys.lat[2] = lat[0] * sin_t + lat[2] * cos_t;
-                // Normalize to avoid accumulated numerical drift.
-                let fn_ = (states[i].phys.fwd[0].powi(2) + states[i].phys.fwd[2].powi(2))
-                    .sqrt()
-                    .max(1e-6);
-                let ln_ = (states[i].phys.lat[0].powi(2) + states[i].phys.lat[2].powi(2))
-                    .sqrt()
-                    .max(1e-6);
-                states[i].phys.fwd[0] /= fn_;
-                states[i].phys.fwd[2] /= fn_;
-                states[i].phys.lat[0] /= ln_;
-                states[i].phys.lat[2] /= ln_;
+                let p = &mut states[i].phys;
+                host_yaw_step(&mut p.fwd, &mut p.lat, theta);
             }
         }
     }
@@ -1806,7 +1797,13 @@ impl GpuCtx {
         // `--host-sensors` or a host-only sensor feature is on. `n_prep` is the number of
         // beings the host prep loops still run for (all of them when comparing).
         let s5 = fused && !host_sensors() && self.s5_sensors_eligible();
-        let n_prep = if !s5 || sense_compare() { n } else { 0 };
+        // gputick S5d (review M3): full sensor comparison this tick? Always with
+        // `--sense-compare`; every `--shadow-sense-every` ticks (and at an inject tick) with
+        // `--shadow-host-check`.
+        self.cmp_tick = sense_compare()
+            || (shadow_host_check()
+                && (tick_idx % shadow_sense_every() == 0 || shadow_inject_tick() == Some(tick_idx)));
+        let n_prep = if !s5 || self.cmp_tick { n } else { 0 };
         if s5 {
             self.path_sensors += 1;
         }
@@ -2700,13 +2697,13 @@ impl GpuCtx {
             self.percept.stage_host_slots(&self.queue, &host_slots);
         }
         // gputick S5 compare mode keeps the host slot words to compare after the readback.
-        let host_slot_words: Vec<u32> = if s5 && sense_compare() {
+        let host_slot_words: Vec<u32> = if s5 && self.cmp_tick {
             host_slots.finish().to_vec()
         } else {
             Vec::new()
         };
         // gputick S5c compare mode: host poses (retina then perception, 8 words each).
-        let host_pose_words: Vec<u32> = if s5 && sense_compare() {
+        let host_pose_words: Vec<u32> = if s5 && self.cmp_tick {
             let mut w: Vec<u32> = bytemuck::cast_slice(&pose_raw[..]).to_vec();
             w.extend_from_slice(bytemuck::cast_slice(&poses_percept[..n_prep]));
             w
@@ -2835,7 +2832,7 @@ impl GpuCtx {
                 .as_mut()
                 .unwrap()
                 .upload(&params, &inputs, &knots);
-            if s5 && sense_compare() {
+            if s5 && self.cmp_tick {
                 host_race_in_words = bytemuck::cast_slice(&inputs[..]).to_vec();
             }
             if !self.phys_gpu.write_input(&fused_phys) {
@@ -5058,20 +5055,30 @@ impl GpuCtx {
 
 /// gputick S4b shadow check: a GPU value that differs from the host recomputation in any bit
 /// ends the run, naming tick, car and quantity.
-pub(crate) fn shadow_eq(tick: usize, car: usize, what: &str, gpu: u64, host: u64) {
-    // Positive control (`--shadow-inject`): flip the lowest bit of one GPU value.
-    let mut gpu = gpu;
+/// True when `--shadow-inject` targets this comparison (tick, car, shadow name).
+pub(crate) fn shadow_inject_hits(tick: usize, car: usize, what: &str) -> bool {
     if let Some((q, t, c)) = SHADOW_INJECT.lock().unwrap().as_ref() {
         let target = match q.as_str() {
             "life" => "life_after_loop",
             "fuel" => "fuel_after_loop",
-            "laps" => "laps",
             "impact" => "dano",
-            _ => "checkpoint",
+            other => other,
         };
-        if *t == tick && *c == car && target == what {
-            gpu ^= 1;
-        }
+        return *t == tick && *c == car && target == what;
+    }
+    false
+}
+
+/// Tick at which `--shadow-inject` is set (forces the sampled sensor comparison that tick).
+fn shadow_inject_tick() -> Option<usize> {
+    SHADOW_INJECT.lock().unwrap().as_ref().map(|(_, t, _)| *t)
+}
+
+pub(crate) fn shadow_eq(tick: usize, car: usize, what: &str, gpu: u64, host: u64) {
+    // Positive control (`--shadow-inject`): flip the lowest bit of one GPU value.
+    let mut gpu = gpu;
+    if shadow_inject_hits(tick, car, what) {
+        gpu ^= 1;
     }
     if gpu != host {
         eprintln!(
@@ -5126,27 +5133,37 @@ impl SenseStat {
 }
 
 /// gputick S5c (review M3): the failure rule of `--sense-compare`, per family.
-/// Returns the largest allowed ulp distance (0 = bit-identical).
-fn sense_rule(family: &str) -> u64 {
-    if family.starts_with("curves") || family == "prop.curve_risk" {
-        2
-    } else {
-        0
-    }
+/// Returns the largest allowed ulp distance (0 = bit-identical). gputick S5d (review L4):
+/// every family is bit-identical since the glibc ports, so the rule is 0 everywhere.
+fn sense_rule(_family: &str) -> u64 {
+    0
 }
 
 impl GpuCtx {
     /// gputick S4b (review M2/L3): one-line proof of which path the ticks took.
     pub fn path_line(&self) -> String {
         format!(
-            "fused_ticks={} gpu_chain_ticks={} gpu_sensor_ticks={} old_path_ticks={} denormal_fallbacks={} f64_ok={}",
-            self.path_fused, self.path_chain, self.path_sensors, self.path_old, self.path_denormal, self.f64_ok
+            "fused_ticks={} gpu_chain_ticks={} gpu_sensor_ticks={} old_path_ticks={} denormal_fallbacks={} f64_ok={} {}",
+            self.path_fused, self.path_chain, self.path_sensors, self.path_old, self.path_denormal, self.f64_ok,
+            crate::libm_probe::summary()
         )
     }
 
     fn sense_first(&mut self, family: &'static str, what: String) {
         if self.sense_first_seen.insert(family) {
             println!("  [sense-compare] first difference {family}: {what}");
+        }
+    }
+
+    /// gputick S5d (review M3): under `--shadow-host-check` any differing sensor bit stops
+    /// the run at once (every family is bit-identical, rule 0).
+    fn sense_strict_fail(&self, family: &str) {
+        if shadow_host_check() {
+            eprintln!(
+                "[shadow] MISMATCH tick {} sensor family {family} (first difference above)",
+                self.shadow_tick
+            );
+            std::process::exit(1);
         }
     }
 
@@ -5158,6 +5175,7 @@ impl GpuCtx {
                 family,
                 format!("tick {t} car {car} slot {slot} gpu {:#010x} host {:#010x}", gpu.to_bits(), host.to_bits()),
             );
+            self.sense_strict_fail(family);
         }
     }
 
@@ -5172,6 +5190,7 @@ impl GpuCtx {
                 family,
                 format!("tick {t} car {car} gpu {:#018x} host {:#018x}", gpu.to_bits(), host.to_bits()),
             );
+            self.sense_strict_fail(family);
         }
     }
 
@@ -5223,4 +5242,23 @@ fn slot_family(slot: usize) -> &'static str {
         58..=65 => "body",
         _ => "curves",
     }
+}
+
+/// Host yaw step (`apply_physics_results`, and the gputick shadow/compare reference):
+/// rotate `fwd`/`lat` about +Y by `theta`, then renormalise.
+///   rotate_y(θ): x' = x·cos(θ) - z·sin(θ),  z' = x·sin(θ) + z·cos(θ)
+pub(crate) fn host_yaw_step(fwd: &mut [f32; 3], lat: &mut [f32; 3], theta: f32) {
+    let (sin_t, cos_t) = theta.sin_cos();
+    let (f, l) = (*fwd, *lat);
+    fwd[0] = f[0] * cos_t - f[2] * sin_t;
+    fwd[2] = f[0] * sin_t + f[2] * cos_t;
+    lat[0] = l[0] * cos_t - l[2] * sin_t;
+    lat[2] = l[0] * sin_t + l[2] * cos_t;
+    // Normalize to avoid accumulated numerical drift.
+    let fn_ = (fwd[0].powi(2) + fwd[2].powi(2)).sqrt().max(1e-6);
+    let ln_ = (lat[0].powi(2) + lat[2].powi(2)).sqrt().max(1e-6);
+    fwd[0] /= fn_;
+    fwd[2] /= fn_;
+    lat[0] /= ln_;
+    lat[2] /= ln_;
 }

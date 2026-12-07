@@ -84,6 +84,7 @@ mod reverse_controller;
 mod school_batch;
 mod service_course;
 mod starting_grid;
+mod libm_probe;
 mod statics;
 mod survival;
 #[cfg(test)]
@@ -1542,14 +1543,14 @@ fn main() {
                     let spec = args.get(i).cloned().unwrap_or_default();
                     let parts: Vec<&str> = spec.split(':').collect();
                     let ok = parts.len() == 3
-                        && ["life", "fuel", "laps", "impact", "checkpoint"].contains(&parts[0]);
+                        && SHADOW_INJECT_NAMES.contains(&parts[0]);
                     let (t, c) = (parts.get(1).and_then(|v| v.parse().ok()), parts.get(2).and_then(|v| v.parse().ok()));
                     match (ok, t, c) {
                         (true, Some(t), Some(c)) => {
                             *SHADOW_INJECT.lock().unwrap() = Some((parts[0].to_string(), t, c));
                         }
                         _ => {
-                            eprintln!("ERROR --shadow-inject needs QUANTITY:TICK:CAR with QUANTITY in life|fuel|laps|impact|checkpoint");
+                            eprintln!("ERROR --shadow-inject needs QUANTITY:TICK:CAR with QUANTITY in {}", SHADOW_INJECT_NAMES.join("|"));
                             std::process::exit(2);
                         }
                     }
@@ -1559,6 +1560,16 @@ fn main() {
                 }
                 "--sense-compare" => {
                     SENSE_COMPARE.store(true, Ordering::Relaxed);
+                }
+                "--shadow-sense-every" => {
+                    i += 1;
+                    match args.get(i).and_then(|v| v.parse::<u32>().ok()).filter(|&v| v >= 1) {
+                        Some(v) => SHADOW_SENSE_EVERY.store(v, Ordering::Relaxed),
+                        None => {
+                            eprintln!("ERROR --shadow-sense-every needs an integer >= 1");
+                            std::process::exit(2);
+                        }
+                    }
                 }
                 "--driving-diagnostics" => {
                     driving_diagnostics_on = true;
@@ -3863,6 +3874,21 @@ fn main() {
     if SHADOW_INJECT.lock().unwrap().is_some() && !shadow_host_check() {
         eprintln!("ERROR --shadow-inject is a test of the shadow check and needs --shadow-host-check");
         std::process::exit(2);
+    }
+    // gputick S5d (review M2): the GPU sensors copy glibc 2.39; refuse them on another libm.
+    if !host_sensors() && !libm_probe::get().ok {
+        if shadow_host_check() {
+            eprintln!(
+                "ERROR [gputick] host libm does not match the glibc 2.39 results the GPU sensors reproduce ({}); --shadow-host-check refuses the run",
+                libm_probe::summary()
+            );
+            std::process::exit(1);
+        }
+        eprintln!(
+            "WARNING [gputick] host libm does not match glibc 2.39 ({}); using --host-sensors",
+            libm_probe::summary()
+        );
+        HOST_SENSORS.store(true, Ordering::Relaxed);
     }
     // Written into every per-generation manifest (docs/GAP-SWEEP-20260924.md P1-10).
     let provenance = serde_json::json!({
@@ -10353,6 +10379,7 @@ fn main() {
             "old_path_ticks": ctx.path_old,
             "denormal_fallbacks": ctx.path_denormal,
             "f64_ok": ctx.f64_ok,
+            "libm": libm_probe::json(),
         })
         .to_string(),
     );

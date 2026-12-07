@@ -129,3 +129,5 @@ mod school_tests;
 mod taxi_progress_tests;
 #[cfg(test)]
 mod wgsl_static_tests;
+#[cfg(test)]
+mod glibc_math_tests;

@@ -566,10 +566,11 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // gputick S5c: glibc 2.39 `sinf`/`cosf` (optimized-routines sincosf, FMA ifunc variant
 // that this CPU selects: double polynomial with fused multiply-adds, table `__sincosf_table`
-// read out of this machine's libm.so.6), so the GPU yaw equals the
-// host `f32::sin_cos` bit for bit. Checked on the host against the real libm on 4e7 inputs in |x| <= 3
-// and 2e7 in |x| < 119 (0 mismatches with fused multiply-adds). Valid for |x| < 120; outside it the car is flagged
-// (`numeric_edge`) and the host aborts.
+// read out of this machine's libm.so.6), so the GPU yaw equals the host `f32::sin_cos` bit for
+// bit. Evidence: `src/gpu/glibc_math_tests.rs` (fixed seeds, 1e6 inputs per region: |x| < 2^-12,
+// < pi/4, pi/4..3, 3..119): the Rust transcription vs host libm, and these WGSL functions on the
+// GPU vs host libm. Valid for |x| < 120; outside it (or NaN) the car is flagged (`numeric_edge`)
+// and the host aborts.
 fn sc_sign(k: u32) -> f64 { return select(1.0lf, 0.0lf - 1.0lf, k == 1u || k == 2u); }
 // p = 0: table 0 (c0 = 1); p = 1: table 1 (c0, c1, c2, c3, c4 negated).
 fn sc_poly(x: f64, x2: f64, tab: u32, n: i32) -> f32 {
