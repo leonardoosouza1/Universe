@@ -3036,6 +3036,14 @@ pub(crate) fn run(argv: Vec<String>) {
                 "--real-peripheral-vision" => {
                     universe::gpu::perception::PERIF_REAL.store(true, Ordering::Relaxed);
                 }
+                // visao: long forward fan + rear/side rays (gpu::vision). Off by default.
+                "--forward-fan" => {
+                    FORWARD_FAN.store(true, Ordering::Relaxed);
+                }
+                // visao: the reverse gear is a brain decision; no automatic maneuver.
+                "--manual-reverse" => {
+                    MANUAL_REVERSE.store(true, Ordering::Relaxed);
+                }
                 // M4: maestro de regiões (lento→gates com reserva). Ver statics.rs.
                 "--neuromod-regions" => {
                     NEUROMOD_REGIOES.store(true, Ordering::Relaxed);
@@ -5309,6 +5317,33 @@ pub(crate) fn run(argv: Vec<String>) {
     // loaded with one (`--resume` of a v6 file) keeps its own. Either way, when the
     // population carries it, it replaces the fast and slow brains on the race path.
     universe::gpu::modular::set_mutation(mod_p, mod_sigma, mod_only_new);
+    // visao: --forward-fan / --manual-reverse run on the race path only.
+    if vision_flags() != 0 {
+        let conflict = if organism_taxi || ecology_on {
+            Some("organism/ecology paths")
+        } else if bench.is_some() {
+            Some("--bench-*")
+        } else if ctx.brain_control_direct || universe::fly_map::layout().is_some() {
+            Some("fly map brains")
+        } else if forward_fan() && universe::gpu::perception::PERIF_REAL.load(Ordering::Relaxed) {
+            Some("--real-peripheral-vision (both own ch144-159)")
+        } else if manual_reverse()
+            && (PILOTO_GANHO.load(Ordering::Relaxed) != 0.0 || PILOTO_SENSOR.load(Ordering::Relaxed) != 0.0)
+        {
+            Some("--pilot / --pilot-sensor (they drive the car instead of the brain)")
+        } else {
+            None
+        };
+        if let Some(c) = conflict {
+            eprintln!("[ERROR] --forward-fan / --manual-reverse conflict with {c}");
+            crate::batch::exit(2);
+        }
+        println!(
+            "  [visao] forward_fan={} manual_reverse={} (gpu::vision: fan ch144-159, side ch92/93, rear ch61-63; reverse ch89, signed speed ch91)",
+            forward_fan(),
+            manual_reverse()
+        );
+    }
     if mod_inputs.is_some() || mod_layers.is_some() {
         let inputs = universe::gpu::modular::parse_inputs(
             mod_inputs.as_deref().unwrap_or("walls,speed"),
@@ -5340,6 +5375,14 @@ pub(crate) fn run(argv: Vec<String>) {
                         crate::batch::exit(2);
                     }),
             );
+        }
+    }
+    if manual_reverse() {
+        // visao: every modular brain gets the reverse motor row (born silent when new).
+        for g in genomes.iter_mut() {
+            if let Some(m) = g.modular.as_ref() {
+                g.modular = Some(m.with_reverse_row());
+            }
         }
     }
     if genomes.iter().any(|g| g.modular.is_some()) {

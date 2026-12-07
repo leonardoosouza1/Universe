@@ -51,7 +51,9 @@ pub struct RaceParams {
     pub rev_pedal: f32,
     pub rev_stag_ticks: u32,
     pub digest_stride: u32,
-    pub _pad0: u32,
+    /// visao `--manual-reverse`: 0 = automatic reverse (historical); `k + 1` = no
+    /// automatic reverse, the reverse gear is a brain decision read at `intents[ib + k]`.
+    pub manual_rev: u32,
 }
 
 #[repr(C)]
@@ -101,7 +103,8 @@ pub struct RaceOut {
     pub raw1: f32,
     pub raw2: f32,
     pub mem0: f32,
-    pub _p0: u32,
+    /// visao: f32 bits of the raw reverse command under `--manual-reverse` (else 0).
+    pub raw_rev_bits: u32,
 }
 
 pub const RACE_OUT_ALIVE: u32 = 1;
@@ -692,7 +695,8 @@ pub struct SenseParams {
     pub continuous: u32,
     pub zero_bits: u32,
     pub g_mu_bits: u32,
-    pub _q2: u32,
+    /// visao: bit0 forward fan, bit1 manual-reverse senses (`gpu::vision`); 0 = off.
+    pub vision_flags: u32,
     pub cell_size: f32,
     pub half_width: f32,
     pub total_len: f32,
@@ -742,6 +746,9 @@ pub struct SenseBindings<'a> {
     pub temporal: &'a wgpu::Buffer,
     pub poses_retina: &'a wgpu::Buffer,
     pub poses_percept: &'a wgpu::Buffer,
+    /// visao: per-car vision rows (`gpu::vision::VisionGpu::buf_vision`), or `None`
+    /// (a small internal buffer is bound; nothing writes it while `vision_flags == 0`).
+    pub vision: Option<&'a wgpu::Buffer>,
 }
 
 pub struct RaceSenseGpu {
@@ -761,6 +768,7 @@ pub struct RaceSenseGpu {
     last_params: Option<SenseParams>,
     last_line: Vec<f32>,
     group: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>,
+    buf_vision_none: wgpu::Buffer,
 }
 
 impl RaceSenseGpu {
@@ -774,7 +782,7 @@ impl RaceSenseGpu {
         for b in 1..=5u32 {
             entries.push(storage_entry(b, true));
         }
-        for b in 6..=10u32 {
+        for b in 6..=11u32 {
             entries.push(storage_entry(b, false));
         }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -814,6 +822,7 @@ impl RaceSenseGpu {
         let buf_in = mk("race-sense-in", cap * std::mem::size_of::<SenseIn>(), U::STORAGE | U::COPY_DST);
         let buf_out = mk("race-sense-out", cap * std::mem::size_of::<SenseOut>(), U::STORAGE | U::COPY_SRC);
         let buf_line = mk("race-sense-line", 16, U::STORAGE | U::COPY_DST);
+        let buf_vision_none = mk("race-sense-vision-none", 16, U::STORAGE);
         Self {
             device,
             queue,
@@ -828,6 +837,7 @@ impl RaceSenseGpu {
             last_params: None,
             last_line: Vec::new(),
             group: None,
+            buf_vision_none,
         }
     }
 
@@ -867,6 +877,7 @@ impl RaceSenseGpu {
     }
 
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, n: usize, b: &SenseBindings<'_>) {
+        let vision = b.vision.unwrap_or(&self.buf_vision_none).clone();
         let key = vec![
             b.phys.clone(),
             b.grid.clone(),
@@ -876,6 +887,7 @@ impl RaceSenseGpu {
             b.poses_retina.clone(),
             b.poses_percept.clone(),
             self.buf_line.clone(),
+            vision.clone(),
         ];
         if !matches!(&self.group, Some((k, _)) if *k == key) {
             fn e(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -899,6 +911,7 @@ impl RaceSenseGpu {
                     e(8, b.poses_retina),
                     e(9, b.poses_percept),
                     e(10, &self.buf_out),
+                    e(11, &vision),
                 ],
             });
             self.group = Some((key, group));

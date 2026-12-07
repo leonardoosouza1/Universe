@@ -274,6 +274,8 @@ pub const FLAGS: &[Flag] = &[
     flag("--tau-seeded",                  &["--tau-semeado"],              SWITCH, "seed tau per region block instead of uniformly (default)"),
     flag("--no-tau-seeded",               &[],                             SWITCH, "disable the default region-specific tau seed"),
     flag("--real-peripheral-vision",      &["--visao-periferica-real"],    SWITCH, "ch144-159 look at the retina edges instead of copying the fovea"),
+    flag("--forward-fan",                 &[],                             SWITCH, "visao: 16 DDA rays over +-45 deg to 150 m (ch144-159), side rays +-67.5 deg (ch92/93), rear rays 40 m (ch61-63); log distance code"),
+    flag("--manual-reverse",              &[],                             SWITCH, "visao: no automatic reverse; the reverse gear is a brain output (brain A intent[5], modular 4th motor row); senses ch89 reverse engaged, ch91 signed speed, ch61-63 rear rays"),
     flag("--neuromod-regions",            &["--neuromod-regioes"],         SWITCH, "M4 region conductor: the slow brain gates regions"),
     flag("--no-neuromod-regions",         &[],                             SWITCH, "disable the slow-brain region conductor (default)"),
     flag("--observe",                     &["--observar"],                 VALUE,  "record the neural chain of being 0 per tick into this path"),

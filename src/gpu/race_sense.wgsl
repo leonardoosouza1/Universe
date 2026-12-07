@@ -22,7 +22,7 @@ struct SenseParams {
     continuous: u32,         // continuous DDA wall probes (`wall_probes::sample`, default)
     zero_bits: u32,          // always 0 (FMA barrier)
     g_mu_bits: u32,          // bits of the host f32 constant 0.9 * 9.81
-    _q2: u32,
+    vision_flags: u32,       // visao: bit0 forward fan, bit1 manual reverse senses (vision.rs)
     cell_size: f32,
     half_width: f32,         // racing_line.half_width.max(1)
     total_len: f32,
@@ -80,6 +80,36 @@ struct SenseOut {
 @group(0) @binding(8) var<storage, read_write> poses_retina: array<f32>;
 @group(0) @binding(9) var<storage, read_write> poses_percept: array<f32>;
 @group(0) @binding(10) var<storage, read_write> sense_out: array<SenseOut>;
+// visao: per-car vision row (`vision.rs`, VISION_STRIDE f32), written only when
+// `p.vision_flags != 0`.
+@group(0) @binding(11) var<storage, read_write> vision: array<f32>;
+
+const VISION_STRIDE: u32 = 24u;
+// (cos, sin) f32 bits of the 21 vision rays (vision.rs RAY_CS_BITS, checked by a test):
+// fan k = -45 + 6k degrees, rear 180/-150/+150, side -67.5/+67.5. right = (-fz, fx).
+const RAY_CS = array<vec2<u32>, 21>(
+    vec2<u32>(0x3f3504f3u, 0xbf3504f3u),
+    vec2<u32>(0x3f46f30au, 0xbf211b24u),
+    vec2<u32>(0x3f56b31du, 0xbf0b6d77u),
+    vec2<u32>(0x3f641901u, 0xbee87171u),
+    vec2<u32>(0x3f6eff20u, 0xbeb77c01u),
+    vec2<u32>(0x3f7746eau, 0xbe8483eeu),
+    vec2<u32>(0x3f7cd925u, 0xbe20305bu),
+    vec2<u32>(0x3f7fa62fu, 0xbd565e3au),
+    vec2<u32>(0x3f7fa62fu, 0x3d565e3au),
+    vec2<u32>(0x3f7cd925u, 0x3e20305bu),
+    vec2<u32>(0x3f7746eau, 0x3e8483eeu),
+    vec2<u32>(0x3f6eff20u, 0x3eb77c01u),
+    vec2<u32>(0x3f641901u, 0x3ee87171u),
+    vec2<u32>(0x3f56b31du, 0x3f0b6d77u),
+    vec2<u32>(0x3f46f30au, 0x3f211b24u),
+    vec2<u32>(0x3f3504f3u, 0x3f3504f3u),
+    vec2<u32>(0xbf800000u, 0x00000000u),
+    vec2<u32>(0xbf5db3d7u, 0xbf000000u),
+    vec2<u32>(0xbf5db3d7u, 0x3f000000u),
+    vec2<u32>(0x3ec3ef15u, 0xbf6c835eu),
+    vec2<u32>(0x3ec3ef15u, 0x3f6c835eu),
+);
 
 const F64_HEAD: u32 = 8u;
 const F64_STRIDE: u32 = 16u;
@@ -463,6 +493,25 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     ri.fwd_dist = fwd_dist;
     race_in[i] = ri;
     let grass = select(0u, 1u, voxel_at(px, pz) == 0u);
+    if (p.vision_flags != 0u) {
+        // visao: the 21 rays use the exact DDA of the probes above (host:
+        // `wall_probes::vision_row`). dir = fwd*cos + right*sin, right = (-fz, fx).
+        let vb = i * VISION_STRIDE;
+        for (var k = 0u; k < 21u; k = k + 1u) {
+            let c = bitcast<f32>(RAY_CS[k].x);
+            let s = bitcast<f32>(RAY_CS[k].y);
+            let dx = nf(nf(fx * c) + nf(-fz * s));
+            let dz = nf(nf(fz * c) + nf(fx * s));
+            var hz = 150.0;
+            if (k >= 16u && k < 19u) { hz = 40.0; }
+            vision[vb + k] = ray_distance(px, pz, dx, dz, hz, true);
+        }
+        let vx = ph(i, p.off_vel);
+        let vz = ph(i, p.off_vel + 2u);
+        vision[vb + 21u] = nf(nf(vx * fx) + nf(vz * fz));
+        vision[vb + 22u] = select(0.0, 1.0, phys[i * p.phys_stride_words + p.off_gear] == 0u);
+        vision[vb + 23u] = 0.0;
+    }
     sense_out[i] = SenseOut(dist_l, dist_r, dist_f, grass | select(0u, 2u, numeric_edge));
 }
 

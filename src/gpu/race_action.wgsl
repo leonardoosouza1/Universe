@@ -49,7 +49,7 @@ struct RaceParams {
     rev_pedal: f32,
     rev_stag_ticks: u32,
     digest_stride: u32,
-    _pad0: u32,
+    manual_rev: u32,         // visao: 0 = automatic reverse; k+1 = manual, command at intents[ib+k]
 }
 
 // Host → GPU, one per being (20 words).
@@ -109,7 +109,7 @@ struct RaceOut {
     raw1: f32,
     raw2: f32,
     mem0: f32,
-    _p0: u32,
+    raw_rev_bits: u32,     // visao: raw reverse command bits under --manual-reverse
 }
 
 @group(0) @binding(0) var<uniform> p: RaceParams;
@@ -185,7 +185,14 @@ fn race_reverse(@builtin(global_invocation_id) gid: vec3<u32>) {
     var since = r.rev_since;
     var reset = 0u;
     let dt = p.dt;
-    if (p.reverse_v2 == 0u) {
+    if (p.manual_rev != 0u) {
+        // visao --manual-reverse: no automatic reverse maneuver at all; the gear is the
+        // brain's decision (race_action). The state stays idle.
+        rem = 0.0;
+        lock = 0.0;
+        fail = 0u;
+        since = since + dt;
+    } else if (p.reverse_v2 == 0u) {
         // Historical inline controller (context.rs, default arm).
         if (lock > 0.0) {
             lock = rmax(lock - dt, 0.0);
@@ -286,7 +293,12 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
     o.raw0 = raw0;
     o.raw1 = raw1;
     o.raw2 = raw2;
-    o._p0 = 0u;
+    o.raw_rev_bits = 0u;
+    var raw_rev = 0.0;
+    if (p.manual_rev != 0u) {
+        raw_rev = intents[ib + p.manual_rev - 1u];
+        o.raw_rev_bits = bitcast<u32>(raw_rev);
+    }
 
     let pb = i * p.phys_stride_words;
     var gear = phys_in[pb + p.off_gear];
@@ -336,7 +348,25 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let is_reversing = rs.remaining > 0.0;
         let in_lockout = rs.lockout > 0.0;
-        if (is_reversing) {
+        if (p.manual_rev != 0u) {
+            // visao --manual-reverse: every pedal and the wheel are the brain's; the
+            // reverse gear (0) engages when the brain's reverse command is > 0.5 and
+            // leaves when it is <= 0.5, but a change of direction only happens below
+            // MANUAL_REV_ENGAGE_SPEED (a real gearbox cannot swap direction at speed).
+            thr = m_thr;
+            steer = filtered;
+            brake = m_brake;
+            let want_rev = raw_rev > 0.5;
+            let slow_enough = r.speed < 2.0;
+            if (gear == 0u) {
+                if (!want_rev && slow_enough) { gear = 2u; }
+            } else if (want_rev && slow_enough) {
+                gear = 0u;
+            } else {
+                if (gear <= 1u) { gear = 2u; }
+                if (gear > 2u && r.speed < 3.0) { gear = gear - 1u; }
+            }
+        } else if (is_reversing) {
             thr = p.rev_pedal;
             if (rs.failures == 0u) {
                 steer = 0.0;
@@ -377,7 +407,7 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             steer = steer * (1.0 - nf(0.3 * d));
         }
         // ── gearbox ──
-        if (p.gearbox_mode > 0u && !is_reversing) {
+        if (p.gearbox_mode > 0u && !is_reversing && !(p.manual_rev != 0u && gear == 0u)) {
             let engaged = gear >= 2u && r.speed > 3.5;
             var cd = rmax(r.shift_cooldown - p.dt, 0.0);
             if (cd <= 0.0) {

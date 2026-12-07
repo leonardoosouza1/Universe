@@ -92,9 +92,127 @@ pub fn sample(
     ]
 }
 
+/// visao: host mirror of the vision row written by `race_sense.wgsl` `sense_probes`
+/// (`universe::gpu::vision`): 21 rays (fan, rear, side) with the probe DDA (holes seen),
+/// signed longitudinal speed `vel·fwd`, reverse-gear flag, box slot 0.
+pub fn vision_row(
+    grid: &[u32],
+    size: usize,
+    cell_size_m: f32,
+    position: [f32; 2],
+    forward: [f32; 2],
+    velocity: [f32; 2],
+    gear: u32,
+) -> [f32; universe::gpu::vision::VISION_STRIDE] {
+    use universe::gpu::vision as v;
+    let mut row = [0.0f32; v::VISION_STRIDE];
+    for (k, slot) in row.iter_mut().enumerate().take(v::N_RAYS) {
+        let dir = v::ray_dir(forward[0], forward[1], k);
+        *slot = distance(grid, size, cell_size_m, position, dir, v::ray_horizon(k), true);
+    }
+    row[v::VLONG_SLOT] = velocity[0] * forward[0] + velocity[1] * forward[1];
+    row[v::DIR_SLOT] = if gear == 0 { 1.0 } else { 0.0 };
+    row
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Random walled grid: border walls, random wall/hole cells inside.
+    fn random_grid(size: usize, seed: u64) -> Vec<u32> {
+        let mut s = seed;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut g = vec![1u32; size * size];
+        for z in 0..size {
+            for x in 0..size {
+                let r = next() % 100;
+                g[z * size + x] = if x == 0 || z == 0 || x == size - 1 || z == size - 1 || r < 3 {
+                    2
+                } else if r < 4 {
+                    3
+                } else if r < 10 {
+                    0
+                } else {
+                    1
+                };
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn fan_ray_at_angle_zero_equals_the_front_probe_on_random_poses() {
+        // The fan reuses `distance`; a ray built with the fan formula at 0 degrees
+        // (cos 1, sin 0) must equal the front probe wherever the front probe sees
+        // (< 50 m), and reach >= 50 m where the front probe reports its horizon.
+        let size = 120;
+        let grid = random_grid(size, 0x9e37_79b9_7f4a_7c15);
+        let mut s = 12345u64;
+        let mut u = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+        let (mut seen, mut far) = (0, 0);
+        for _ in 0..20_000 {
+            let pos = [3.0 + u() * 350.0, 3.0 + u() * 350.0];
+            let a = u() * std::f32::consts::TAU;
+            let fwd = [a.cos(), a.sin()];
+            let (c, sn) = (1.0f32, 0.0f32);
+            let dir = [fwd[0] * c + (-fwd[1]) * sn, fwd[1] * c + fwd[0] * sn];
+            let fan = distance(&grid, size, 3.0, pos, dir, 150.0, true);
+            let front = sample(&grid, size, 3.0, pos, fwd)[2];
+            if front < 50.0 {
+                assert_eq!(fan.to_bits(), front.to_bits(), "pos {pos:?} fwd {fwd:?}");
+                seen += 1;
+            } else {
+                assert!(fan >= 50.0, "fan {fan} front {front}");
+                far += 1;
+            }
+        }
+        assert!(seen > 10_000 && far > 100, "seen {seen} far {far}");
+    }
+
+    #[test]
+    fn vision_row_rays_match_direct_distance_and_mirror_symmetrically() {
+        use universe::gpu::vision as v;
+        let size = 100;
+        // A grid symmetric about the column x = 50 (cells mirrored x -> 100 - x).
+        let mut grid = random_grid(size, 77);
+        for z in 0..size {
+            for x in 51..size {
+                grid[z * size + x] = grid[z * size + (100 - x)];
+            }
+        }
+        let mut checked = 0;
+        for i in 0..2000 {
+            let z = 20.0 + (i % 50) as f32 * 5.1;
+            let pos = [150.0, z]; // on the mirror axis x = 50 * 3 m
+            let fwd = [0.0f32, if i % 2 == 0 { 1.0 } else { -1.0 }];
+            let row = vision_row(&grid, size, 3.0, pos, fwd, [0.0, 3.0], 2);
+            for k in 0..v::N_RAYS {
+                let d = distance(&grid, size, 3.0, pos, v::ray_dir(fwd[0], fwd[1], k), v::ray_horizon(k), true);
+                assert_eq!(row[k].to_bits(), d.to_bits());
+            }
+            // Rear left/right (17/18), side (19/20) and fan k / 15-k mirror each other.
+            assert_eq!(row[17].to_bits(), row[18].to_bits(), "rear asym at {pos:?} {fwd:?}");
+            assert_eq!(row[19].to_bits(), row[20].to_bits());
+            for k in 0..8 {
+                assert_eq!(row[k].to_bits(), row[15 - k].to_bits());
+            }
+            assert!(row[16] <= v::REAR_HORIZON_M);
+            checked += 1;
+        }
+        assert_eq!(checked, 2000);
+        let r = vision_row(&grid, size, 3.0, [150.0, 150.0], [0.0, 1.0], [0.0, -2.5], 0);
+        assert_eq!(r[v::VLONG_SLOT], -2.5);
+        assert_eq!(r[v::DIR_SLOT], 1.0);
+    }
 
     #[test]
     fn constant_velocity_gives_continuous_approach_without_bin_spikes() {

@@ -715,10 +715,58 @@ pub fn shadow_sense_every() -> usize {
     SHADOW_SENSE_EVERY.load(Ordering::Relaxed).max(1) as usize
 }
 /// Quantities `--shadow-inject` accepts (the first five map onto their shadow names).
-pub const SHADOW_INJECT_NAMES: [&str; 13] = [
+pub const SHADOW_INJECT_NAMES: [&str; 15] = [
     "life", "fuel", "laps", "impact", "checkpoint", "odometer_step", "odometer_total",
     "center_prog", "wp_near", "joy_tick", "joy_streak", "yaw", "sensor",
+    // visao: first fan distance of the car (vision rows) / manual reverse gear decision
+    "fan", "manual_gear",
 ];
 /// gputick S6c (test only, batch only): `--test-panic-tick T` panics at the start of tick T
 /// (proves a failing scenario does not hang the others). -1 = off.
 pub static TEST_PANIC_TICK: crate::tl::TlI64 = crate::tl::TlI64::new(-1);
+
+// ── visao (front "visao", 2026-12-07) — per-scenario (thread-local) switches ──────────
+/// `--manual-reverse`: no automatic reverse maneuver; the reverse gear is a brain output
+/// (brain A `intent[5]`, modular brain motor row 3) and the brain senses direction,
+/// signed speed and the rear rays (`gpu::vision`).
+pub static MANUAL_REVERSE: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub fn manual_reverse() -> bool {
+    MANUAL_REVERSE.load(Ordering::Relaxed)
+}
+/// `--forward-fan`: 16 DDA rays over ±45° to 150 m + rear + side rays (`gpu::vision`).
+pub static FORWARD_FAN: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub fn forward_fan() -> bool {
+    FORWARD_FAN.load(Ordering::Relaxed)
+}
+/// Host `intents` index of the reverse command under `--manual-reverse` (brain A: the
+/// free L2 output 5; the modular brain's 4th motor row is copied there on the host).
+pub const MANUAL_REVERSE_INTENT: usize = 5;
+/// Direction changes (forward <-> reverse gear) only below this speed (m/s).
+pub const MANUAL_REVERSE_ENGAGE_SPEED: f32 = 2.0;
+/// Vision flags of `gpu::vision` for this scenario (0 = everything off).
+pub fn vision_flags() -> u32 {
+    (forward_fan() as u32) * universe::gpu::vision::FLAG_FAN
+        | (manual_reverse() as u32) * universe::gpu::vision::FLAG_MANUAL_REVERSE
+}
+/// visao: `--manual-reverse` gear rule, host reference of `race_action.wgsl` (returns the
+/// gear before the automatic gearbox, which never selects 0).
+pub fn manual_reverse_gear(prev_gear: u32, speed: f32, raw_rev: f32) -> u32 {
+    let want_rev = raw_rev > 0.5;
+    let slow_enough = speed < MANUAL_REVERSE_ENGAGE_SPEED;
+    let mut gear = prev_gear;
+    if gear == 0 {
+        if !want_rev && slow_enough {
+            gear = 2;
+        }
+    } else if want_rev && slow_enough {
+        gear = 0;
+    } else {
+        if gear <= 1 {
+            gear = 2;
+        }
+        if gear > 2 && speed < 3.0 {
+            gear -= 1;
+        }
+    }
+    gear
+}

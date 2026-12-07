@@ -60,6 +60,7 @@ pub mod evolution;
 pub mod fly_map;
 pub mod genome_io;
 pub mod modular;
+pub mod vision;
 pub mod hippocampus;
 pub mod perception;
 pub mod physics;

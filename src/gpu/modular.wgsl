@@ -22,7 +22,7 @@ struct Params {
     stride: u32,
     state_stride: u32,
     motor_off: u32,
-    _pad: u32,
+    rev_row: u32,                   // visao: 1 = 4th motor row (reverse command) present
     layer_a: array<vec4<u32>, 4>,   // width, kind (0 static, 1 liquid), in_dim, off_w
     layer_b: array<vec4<u32>, 4>,   // off_r, off_b, off_tau, state_off
     inputs: array<vec4<u32>, 48>,   // channel indices
@@ -105,5 +105,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
             acc = acc + W[row + j] * z[j];
         }
         out_buf[car * 4u + t] = squash(acc);
+    }
+    // visao --manual-reverse: reverse-gear command from the 4th motor row (weights after
+    // the three motor biases, then its bias). Absent (rev_row 0): out[3] stays 0.
+    if (t == 3u && P.rev_row == 1u) {
+        let rb = wbase + P.motor_off + 3u * P.motor_in + 3u;
+        var acc = W[rb + P.motor_in];
+        for (var j = 0u; j < P.motor_in; j = j + 1u) {
+            acc = acc + W[rb + j] * z[j];
+        }
+        out_buf[car * 4u + 3u] = squash(acc);
     }
 }
