@@ -77,10 +77,10 @@
 use std::sync::atomic::Ordering;
 
 /// f32 atômico simples sobre AtomicU32 — só precisa de store/load, sem aritmética.
-pub struct AtomicF32(std::sync::atomic::AtomicU32);
+pub struct AtomicF32(crate::tl::TlU32);
 impl AtomicF32 {
     pub const fn new() -> Self {
-        Self(std::sync::atomic::AtomicU32::new(0))
+        Self(crate::tl::TlU32::new(0))
     }
     pub fn store(&self, v: f32, o: Ordering) {
         self.0.store(v.to_bits(), o)
@@ -94,13 +94,13 @@ impl AtomicF32 {
 /// do consumo. O órgão continua rodando (mesmo custo, mesmo estado, mesma evolução dos
 /// pesos) — só não INFORMA. É a ablação pareada correta: isola o efeito do sinal, não
 /// o efeito de existir. Comparar contra um binário sem o órgão mudaria duas coisas.
-pub static SLOW_ABLATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static SLOW_ABLATED: crate::tl::TlBool = crate::tl::TlBool::new(false);
 
 /// Population-relative observations are inappropriate while genomes are evaluated as
 /// independent drivers on identical copies of a track: changing a competitor would then
 /// change an elite's input and fitness. Multi-being worlds can opt in explicitly.
-pub static SOCIAL_SENSORS_ON: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static SOCIAL_SENSORS_ON: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 
 #[inline]
 pub fn social_sensors_on() -> bool {
@@ -108,10 +108,10 @@ pub fn social_sensors_on() -> bool {
 }
 
 /// Opt-in repairs to sensory contracts; legacy remains the baseline for checkpoints.
-pub static SLOW_CANONICAL_KINEMATICS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-pub static CONTINUOUS_WALL_PROBES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static SLOW_CANONICAL_KINEMATICS: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
+pub static CONTINUOUS_WALL_PROBES: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 
 pub fn slow_canonical_kinematics() -> bool {
     SLOW_CANONICAL_KINEMATICS.load(Ordering::Relaxed)
@@ -132,13 +132,13 @@ pub fn slow_ablated() -> bool {
 /// Distância à frente abaixo da qual o ser conta como "colado" na parede.
 pub const WALL_NEAR_M: f32 = 3.0;
 /// Liga o combustível (mecanismo restaurado das branches que completavam voltas).
-pub static FUEL_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static FUEL_ON: crate::tl::TlBool = crate::tl::TlBool::new(false);
 /// A cada quantas voltas reabastece. Na f1-world era 3.
-pub static REFUEL_LAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+pub static REFUEL_LAPS: crate::tl::TlU32 = crate::tl::TlU32::new(1);
 /// organism-taxi-v1 navigation observation schema (2 or 3); written once by `main()`
 /// from `--navigation-observation`, read by `context.rs::start_organism`.
-pub static NAVIGATION_OBSERVATION: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(2);
+pub static NAVIGATION_OBSERVATION: crate::tl::TlU32 =
+    crate::tl::TlU32::new(2);
 /// Tamanho do tanque. 1,0 é o original da `f1-world`.
 ///
 /// Com consumo `(0,002 + acel²·0,004)/s`, um tanque de 1,0 dura de 166 s (pé no fundo) a
@@ -147,15 +147,15 @@ pub static NAVIGATION_OBSERVATION: std::sync::atomic::AtomicU32 =
 /// combustível só cria incentivo se puder faltar antes do fim da geração.
 pub static FUEL_TANK: AtomicF32 = AtomicF32::new();
 /// Se cada SETOR reabastece (padrão) ou só a volta inteira (`--refuel-lap-only`).
-pub static SETOR_PAGA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-pub static AUDITAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static SETOR_PAGA: crate::tl::TlBool = crate::tl::TlBool::new(true);
+pub static AUDITAR: crate::tl::TlBool = crate::tl::TlBool::new(false);
 /// Modo do câmbio (`--cambio`): 0 = travado (histórico: piso marcha 2, NUNCA sobe —
 /// teto físico v_max = 21,5 m/s com ratio 3,8×3,7, max_rpm 8750, raio 0,33; o pico
 /// real medido da população era 21,9 m/s, colado no limitador), 1 = auto por RPM
 /// (paridade com motor.rs:2476-2482), 2 = neural (auto + override intent[3]/[4],
 /// paridade com motor.rs:2484-2487). Padrão 0 até o A/B validar — mudar dinâmica
 /// por default sem medir é proibido (docs/PLANO_EVOLUCAO.md).
-pub static CAMBIO_MODO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static CAMBIO_MODO: crate::tl::TlU32 = crate::tl::TlU32::new(0);
 /// Telemetria por geração: pico de velocidade (m/s) e marcha máxima atingida.
 /// Zerados no início de cada geração (main.rs), atualizados no laço de decisão
 /// (context.rs, single-thread — load/compare/store basta). Provam se o câmbio
@@ -164,21 +164,21 @@ pub static CAMBIO_MODO: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 /// liberar até a 6ª (69 m/s) de uma vez DESTRÓI: retina cega >28 m/s. Teto 3
 /// (30,5 m/s) sobe o limite ~40% ficando na borda da percepção — degrau de
 /// currículo do CORPO, não do cérebro.
-pub static CAMBIO_TETO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(6);
+pub static CAMBIO_TETO: crate::tl::TlU32 = crate::tl::TlU32::new(6);
 /// `--cambio-curriculo`: o teto COMEÇA em 2 (≡ travado) e sobe +1 a cada promoção
 /// por mérito (mesmo gatilho da rotação de pista), até `CAMBIO_TETO_MAX` (o valor
 /// de `--cambio-teto`). A promoção que sobe o teto NÃO roda a pista — um degrau
 /// de cada vez, corpo primeiro, pista depois (teto3 fixo: readaptação incompleta
 /// em 30 gens, Σ≥1V/gen 6-22 vs 24-36 do travado; teto6 direto: colapso 30-100×).
-pub static CAMBIO_CURRICULO: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-pub static CAMBIO_TETO_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(6);
+pub static CAMBIO_CURRICULO: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
+pub static CAMBIO_TETO_MAX: crate::tl::TlU32 = crate::tl::TlU32::new(6);
 pub static VEL_PICO: AtomicF32 = AtomicF32::new();
-pub static MARCHA_PICO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static MARCHA_PICO: crate::tl::TlU32 = crate::tl::TlU32::new(0);
 /// Autoridade da metade lenta sobre o volante (padrão 0,20 histórico).
 pub static SLOW_STEER_AUTH: AtomicF32 = AtomicF32::new();
 /// Portais nas CURVAS em vez de setores uniformes.
-pub static PORTAL_CURVA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static PORTAL_CURVA: crate::tl::TlBool = crate::tl::TlBool::new(false);
 /// Setores do circuito que precisam ser cruzados EM ORDEM.
 ///
 /// 24 setores em 2.928 m dá ~122 m cada: perto o bastante para o próximo estar sempre ao
@@ -188,14 +188,14 @@ pub const N_CHECKPOINTS: u32 = 24;
 pub static STEER_ALPHA: AtomicF32 = AtomicF32::new();
 /// Native motor-head transfer: 0 keeps the historical spline; 1 selects the
 /// diagnostic linear transfer. The default preserves every existing checkpoint.
-pub static MOTOR_HEAD_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static MOTOR_HEAD_MODE: crate::tl::TlU32 = crate::tl::TlU32::new(0);
 #[inline]
 pub fn motor_head_linear() -> bool {
     MOTOR_HEAD_MODE.load(Ordering::Relaxed) == 1
 }
 /// Native throttle merge: 0 floors the head before modulation; 1 clamps after a signed merge.
-pub static THROTTLE_ARBITRATION_MODE: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+pub static THROTTLE_ARBITRATION_MODE: crate::tl::TlU32 =
+    crate::tl::TlU32::new(0);
 #[inline]
 pub fn throttle_arbitration_signed() -> bool {
     THROTTLE_ARBITRATION_MODE.load(Ordering::Relaxed) == 1
@@ -203,27 +203,27 @@ pub fn throttle_arbitration_signed() -> bool {
 /// `--organism-legacy-pedals`: drop the resident-taxi body flags that commit 43f0b44
 /// made unconditional (exclusive pedals, low-speed brake, static rest) so a paired A/B
 /// is possible. Off (the default) keeps every 2026-09-22+ school run as it was.
-pub static ORGANISM_LEGACY_PEDALS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static ORGANISM_LEGACY_PEDALS: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 #[inline]
 pub fn organism_legacy_pedals() -> bool {
     ORGANISM_LEGACY_PEDALS.load(Ordering::Relaxed)
 }
 /// Reproduce the historical, non-power-conjugate front-wheel force transform.
 /// Corrected taxi runs use the v2 transform; race runs keep their existing flags.
-pub static ORGANISM_LEGACY_TIRE_FRAME: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static ORGANISM_LEGACY_TIRE_FRAME: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 pub fn organism_legacy_tire_frame() -> bool {
     ORGANISM_LEGACY_TIRE_FRAME.load(Ordering::Relaxed)
 }
 /// Explicit numerical profile; old checkpoints retain their original dynamics.
-pub static ORGANISM_POWERTRAIN_V2: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static ORGANISM_POWERTRAIN_V2: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 pub fn organism_powertrain_v2() -> bool {
     ORGANISM_POWERTRAIN_V2.load(Ordering::Relaxed)
 }
-pub static ORGANISM_STABLE_WHEELS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static ORGANISM_STABLE_WHEELS: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 pub fn organism_stable_wheels() -> bool {
     ORGANISM_STABLE_WHEELS.load(Ordering::Relaxed)
 }
@@ -231,20 +231,20 @@ pub fn organism_stable_wheels() -> bool {
 /// the exclusive net as drive instead of being clipped (the clip left the brake row on a
 /// dead zone with no selection gradient; docs/SCHOOL-STOP-CONTRACT-AB-20260924.md).
 /// Off (the default) keeps the 2026-09-22+ command mapping bit for bit.
-pub static ORGANISM_SIGNED_BRAKE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static ORGANISM_SIGNED_BRAKE: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 #[inline]
 pub fn organism_signed_brake() -> bool {
     ORGANISM_SIGNED_BRAKE.load(Ordering::Relaxed)
 }
-pub static ORGANISM_BRAKE_PRIORITY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static ORGANISM_BRAKE_PRIORITY: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 pub fn organism_brake_priority() -> bool {
     ORGANISM_BRAKE_PRIORITY.load(Ordering::Relaxed)
 }
 /// Enables the corrected reverse state machine. Off preserves the historical inline path.
-pub static REVERSE_CONTROLLER_V2: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static REVERSE_CONTROLLER_V2: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 #[inline]
 pub fn reverse_controller_v2() -> bool {
     REVERSE_CONTROLLER_V2.load(Ordering::Relaxed)
@@ -269,8 +269,8 @@ pub static CUSTO_FIACAO: AtomicF32 = AtomicF32::new();
 /// M4: liga o maestro — cérebro lento → 4 gates de região com RESERVA finita
 /// (doc-09 §6.2). gate_b = 1 + 0,5·tanh(Σ w·slow_out + b) atenuado pela reserva;
 /// usar o gate longe de 1,0 GASTA reserva (repõe devagar) → burnout mensurável.
-pub static NEUROMOD_REGIOES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static NEUROMOD_REGIOES: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 /// `--fuel-auto k`: o 4º VALOR da regra de três do Leonardo (2026-08-16).
 /// MEDIDO na rodada 2 da energia: tanque 0,30 durou ~100 s → consumo 0,003/s;
 /// 1875 m em 100 s → v típica 18,75 m/s. Logo o tanque VIÁVEL para uma volta L:
@@ -288,8 +288,8 @@ pub static DANO_ESCALA: AtomicF32 = AtomicF32::new();
 /// sobre 18k pesos tem variância interindividual ≈ 0 (dist 0,2491 vs 0,2493 ≈
 /// acaso 0,25) — imposto constante não seleciona (mesma lei do Landauer/controle).
 /// A cauda é onde genomas DIFEREM: seleção ganha gradiente.
-pub static FIACAO_CAUDA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static WALL_LIFE_DRAIN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub static FIACAO_CAUDA: crate::tl::TlU32 = crate::tl::TlU32::new(0);
+pub static WALL_LIFE_DRAIN: crate::tl::TlI64 = crate::tl::TlI64::new(0);
 /// Ticks de vida consumidos a mais por tick PARADO (stagnation_ticks > 128). 0 = sem custo.
 ///
 /// Conserto 1 (2026-08-12): o ser para em 272 m com vida = 3010 ticks e fica ESTÁTICO até
@@ -298,7 +298,7 @@ pub static WALL_LIFE_DRAIN: std::sync::atomic::AtomicI64 = std::sync::atomic::At
 /// drain × 64 ticks de vida. Com drain=2 e 3010 ticks restantes, o ser tem ~23 s para
 /// tentar sair; com drain=4 tem ~12 s. Análogo ao wall_drain mas trigado por AUSÊNCIA
 /// de movimento. Risco baixo se drain ≤ 2: quem reduz para curva tem stag=0 (speed≥1,5).
-pub static STAG_LIFE_DRAIN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub static STAG_LIFE_DRAIN: crate::tl::TlI64 = crate::tl::TlI64::new(0);
 /// Initial exploration budget when life must be earned: 1,920 ticks = 30 s at 64 Hz.
 /// At the default `life_earn = 12`, continued survival still requires new ordered
 /// progress above 64/12 = 5.33 m/s; stopping consumes this finite budget.
@@ -314,7 +314,7 @@ pub const LIFE_START: i64 = 1920;
 ///
 /// É a mesma armadilha do orçamento de 8.000 ticks: uma constante que ninguém conferiu
 /// contra a tarefa vira o resultado.
-pub static LIFE_CAP_TICKS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(3840);
+pub static LIFE_CAP_TICKS: crate::tl::TlI64 = crate::tl::TlI64::new(3840);
 #[inline]
 pub fn life_cap() -> i64 {
     LIFE_CAP_TICKS.load(Ordering::Relaxed)
@@ -359,9 +359,9 @@ pub static PILOTO_SENSOR: AtomicF32 = AtomicF32::new();
 /// `buf_cfc` (o de `final_intent` já acontece todo tick de qualquer forma — ver
 /// comentário no ponto de amostragem). Desligado (padrão), custo é zero: nenhum
 /// buffer novo é lido, nenhuma amostra é empilhada.
-pub static ATIVACAO_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static ATIVACAO_ON: crate::tl::TlBool = crate::tl::TlBool::new(false);
 /// `--ativacao-n <N>`: período de amostragem em ticks. Padrão 64 (REFACTOR_PLAN.md §E4).
-pub static ATIVACAO_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);
+pub static ATIVACAO_N: crate::tl::TlU32 = crate::tl::TlU32::new(64);
 
 // ─── HOSTILE WORLD (BODY PHASE, 2026-08-17) ────────────────────────────────────
 //
@@ -421,7 +421,7 @@ pub const STATION_PROX_REF_M: f32 = 300.0;
 /// REPLACES the per-sector refill — leaving both on would keep an infinite fuel
 /// source next to a scarce one, which is a pressure that is off wearing the costume
 /// of a pressure that is on (the `--fuel-auto` denominator bug, ESCADA_DIFICULDADE.md).
-pub static STATIONS_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static STATIONS_N: crate::tl::TlU32 = crate::tl::TlU32::new(0);
 /// `--resource-load <C>`: max and initial charge of each station, fuel units.
 pub static STATION_CAPACITY: AtomicF32 = AtomicF32::new();
 /// `--resource-regen <R>`: passive recharge per tick, fuel units. Deliberately below
@@ -450,8 +450,8 @@ pub static PREDATOR_PERCEPT_M: AtomicF32 = AtomicF32::new();
 /// arithmetic says a newborn (LIFE_START = 1,920) dies in 384 ticks = 6 s at D = 4, i.e.
 /// before it could possibly have fled — that is the metric hitting a limit, not a being
 /// failing (CLAUDE.md rule 4).
-pub static PREDATOR_GRACE_TICKS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(1280);
+pub static PREDATOR_GRACE_TICKS: crate::tl::TlU32 =
+    crate::tl::TlU32::new(1280);
 /// `--predator-spawn <m>`: how far BEHIND the generation's start line the predator is
 /// placed, in metres of track arc.
 pub static PREDATOR_SPAWN_BACK_M: AtomicF32 = AtomicF32::new();
@@ -473,7 +473,7 @@ pub static TIRE_THERMAL_GAIN: AtomicF32 = AtomicF32::new();
 /// a constant tax does not select. A family sum has somewhere to go.
 pub static SENSOR_COST: AtomicF32 = AtomicF32::new();
 /// `--sensor-cost-k <K>`: size of the per-family top-K tail. Default 4.
-pub static SENSOR_COST_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+pub static SENSOR_COST_K: crate::tl::TlU32 = crate::tl::TlU32::new(4);
 /// `--sensor-cost-cap <C>`: ceiling of the normalised per-family use `u_F`. Default
 /// 2.0, which also bounds the whole tax at `2 * DOSE` — the ceiling the metric plan is
 /// computed against.
@@ -483,7 +483,7 @@ pub static SENSOR_COST_CAP: AtomicF32 = AtomicF32::new();
 /// (the default — this instrument is diagnostic-only and must not change what a run
 /// measures). First per-kernel timing this project has ever had; see
 /// `src/gpu/timing.rs` for why no external profiler could produce this before.
-pub static PERFIL_KERNEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static PERFIL_KERNEL: crate::tl::TlU32 = crate::tl::TlU32::new(0);
 #[inline]
 pub fn perfil_kernel() -> u32 {
     PERFIL_KERNEL.load(Ordering::Relaxed)
@@ -496,8 +496,8 @@ pub fn perfil_kernel() -> u32 {
 /// a paired A/B, not faith; with the flag off, `context.rs::tick()` sets the kernel's
 /// `beings_on` uniform field to 0 and the retina takes exactly the DDA-only path it had
 /// before this flag existed.
-pub static RETINA_BEINGS_ON: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static RETINA_BEINGS_ON: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 #[inline]
 pub fn retina_beings_on() -> bool {
     RETINA_BEINGS_ON.load(Ordering::Relaxed)
@@ -523,8 +523,8 @@ pub fn retina_beings_on() -> bool {
 /// bias. OFF by default, so a run that does not ask for it takes exactly the old code
 /// path (the bias is `[0, 0, 0]` and is added to commands that are then clamped exactly
 /// as before).
-pub static HIPPOCAMPUS_ON: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static HIPPOCAMPUS_ON: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 #[inline]
 pub fn hippocampus_on() -> bool {
     HIPPOCAMPUS_ON.load(Ordering::Relaxed)
@@ -541,8 +541,8 @@ pub fn hippocampus_on() -> bool {
 ///
 /// To remove the ORGAN, use `--no-hippocampus`. The two are different experiments; running  // check-language: allow -- quoting the flag name verbatim
 /// the wrong one answers a question nobody asked.
-pub static HIPPOCAMPUS_ERASE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static HIPPOCAMPUS_ERASE: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 #[inline]
 pub fn hippocampus_erase() -> bool {
     HIPPOCAMPUS_ERASE.load(Ordering::Relaxed)
@@ -558,8 +558,8 @@ pub fn hippocampus_erase() -> bool {
 ///
 /// Same shape as `--no-neuron-memory` and the rest of the P1.7 control flags: freeze  // check-language: allow -- quoting the flag name verbatim
 /// the field AND ignore it downstream, which is strictly stronger than either alone.
-pub static HIPPOCAMPUS_DISABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static HIPPOCAMPUS_DISABLED: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 #[inline]
 pub fn hippocampus_disabled() -> bool {
     HIPPOCAMPUS_DISABLED.load(Ordering::Relaxed)
@@ -583,7 +583,7 @@ pub fn hippocampus_active() -> bool {
 /// path. The override is the full-brain-replacement pattern of `PILOTO_GANHO` — the
 /// governor, the sentinel and every clamp downstream of it are the same ones as today,
 /// which is what makes the arm comparable to a normal run.
-pub static FLY_BRAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static FLY_BRAIN: crate::tl::TlBool = crate::tl::TlBool::new(false);
 #[inline]
 pub fn fly_brain() -> bool {
     FLY_BRAIN.load(Ordering::Relaxed)
@@ -593,7 +593,7 @@ pub fn fly_brain() -> bool {
 /// The flag is deliberately separate from `FLY_BRAIN`: it selects the numerical model
 /// (delayed spikes + synaptic current + K3 readout) as well as the override, while keeping
 /// the legacy rate model available for A/B runs.
-pub static FLY_SPIKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static FLY_SPIKING: crate::tl::TlBool = crate::tl::TlBool::new(false);
 #[inline]
 pub fn fly_spiking() -> bool {
     FLY_SPIKING.load(Ordering::Relaxed)
@@ -647,8 +647,8 @@ pub fn fly_reflex_sign() -> f32 {
 /// which does not carry `reflex_out`). `false` unless `--fly-readout reflex` is on and
 /// the map says so; `context.rs::tick()` reads it to decide whether
 /// [`fly_cruise_throttle`] substitutes for the map's own (structurally zero) throttle.
-pub static FLY_REFLEX_THROTTLE_IS_NONE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static FLY_REFLEX_THROTTLE_IS_NONE: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 #[inline]
 pub fn fly_reflex_throttle_is_none() -> bool {
     FLY_REFLEX_THROTTLE_IS_NONE.load(Ordering::Relaxed)
@@ -674,20 +674,20 @@ pub fn sector_of(progress_m: f32, lap_dist_m: f32) -> u32 {
 /// gputick S4b (review M1): `--shadow-host-check` also runs the host life loop, impact block
 /// and post-tick chain on copies during fused ticks and compares bit for bit with the GPU;
 /// any mismatch exits(1) naming car, tick and quantity. Off by default (no behaviour change).
-pub static SHADOW_HOST_CHECK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static SHADOW_HOST_CHECK: crate::tl::TlBool =
+    crate::tl::TlBool::new(false);
 pub fn shadow_host_check() -> bool {
     SHADOW_HOST_CHECK.load(Ordering::Relaxed)
 }
 /// gputick S5: `--host-sensors` keeps the S4 path (host sensors, host yaw/odometer/joy/
 /// centering), which reproduces the old ruler bit for bit. Off = sensors on the GPU.
-pub static HOST_SENSORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static HOST_SENSORS: crate::tl::TlBool = crate::tl::TlBool::new(false);
 pub fn host_sensors() -> bool {
     HOST_SENSORS.load(Ordering::Relaxed)
 }
 /// gputick S5 validation: `--sense-compare` also runs the host sensor formulas on the same
 /// state and prints per-family max relative differences (GPU values still drive the car).
-pub static SENSE_COMPARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static SENSE_COMPARE: crate::tl::TlBool = crate::tl::TlBool::new(false);
 pub fn sense_compare() -> bool {
     SENSE_COMPARE.load(Ordering::Relaxed)
 }
@@ -701,7 +701,7 @@ pub static SHADOW_INJECT: std::sync::Mutex<Option<(String, usize, usize)>> = std
 /// gputick S5d (review M3): under `--shadow-host-check` the full sensor comparison of
 /// `--sense-compare` also runs every N ticks (strict rule: any differing bit exits 1).
 /// `--shadow-sense-every N` changes N (default 64).
-pub static SHADOW_SENSE_EVERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);
+pub static SHADOW_SENSE_EVERY: crate::tl::TlU32 = crate::tl::TlU32::new(64);
 pub fn shadow_sense_every() -> usize {
     SHADOW_SENSE_EVERY.load(Ordering::Relaxed).max(1) as usize
 }

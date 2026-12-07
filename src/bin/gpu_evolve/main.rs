@@ -41,6 +41,18 @@
 //!   env -u DISPLAY nice -n 19 ./target/release/gpu_evolve \
 //!       --beings 60 --ticks 20000 --gens 100 --resume
 
+// gputick S6: in a `--batch` run every scenario thread writes its own stdout.log; these
+// shadow the std print macros for this binary crate (`out_sink` routes to the thread's
+// file when one is set, to stdout/stderr otherwise — unchanged for a solo run).
+macro_rules! println {
+    () => { $crate::out_sink::write(false, format_args!("\n")) };
+    ($($a:tt)*) => { $crate::out_sink::write(false, format_args!("{}\n", format_args!($($a)*))) };
+}
+macro_rules! eprintln {
+    () => { $crate::out_sink::write(true, format_args!("\n")) };
+    ($($a:tt)*) => { $crate::out_sink::write(true, format_args!("{}\n", format_args!($($a)*))) };
+}
+
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -89,6 +101,9 @@ mod statics;
 mod survival;
 #[cfg(test)]
 mod tests;
+mod batch;
+mod out_sink;
+mod tl;
 mod types;
 mod visual_telemetry;
 mod wall_probes;
@@ -1145,6 +1160,17 @@ fn main() {
         );
         return;
     }
+    // gputick S6: several scenarios in one process (one thread each, one GPU submission
+    // per tick for all of them). See `batch.rs`.
+    if std::env::args().nth(1).as_deref() == Some("--batch") {
+        let file = std::env::args().nth(2).unwrap_or_default();
+        std::process::exit(batch::run_batch(&file));
+    }
+    run(std::env::args().collect());
+}
+
+/// One scenario: the whole former `main` body, with its own argument vector.
+pub(crate) fn run(argv: Vec<String>) {
     // Production body defaults. Raw code3 is SECOND forward gear (0=R,1=N).
     // The automatic gearbox is limited to second gear until
     // the curriculum proves that perception/control can safely use a higher ceiling.
@@ -1166,7 +1192,7 @@ fn main() {
     }
 
     // ── Parsing de args ────────────────────────────────────────────────────────
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = argv.clone();
     let mut n_seres: usize = 60;
     // At the historical champion's measured 9-11 m/s, 8,000 ticks cannot cover the
     // 1,639 m validation lap. Twenty thousand ticks gives selection time to observe
@@ -3895,7 +3921,7 @@ fn main() {
         "git_commit": option_env!("UNIVERSE_GIT_COMMIT").unwrap_or("unknown"),
         "git_dirty": option_env!("UNIVERSE_GIT_DIRTY").unwrap_or("unknown"),
         "source_sha256": option_env!("UNIVERSE_SOURCE_SHA256").unwrap_or("unknown"),
-        "argv": std::env::args().collect::<Vec<_>>(),
+        "argv": argv.clone(),
         "seed": pop_seed,
         "legacy_pedals": statics::organism_legacy_pedals(),
         "legacy_tire_frame": statics::organism_legacy_tire_frame(),
@@ -7524,6 +7550,7 @@ fn main() {
             ctx.set_chain_track(&world, &portais);
         }
         let mut episode_end_reason = "horizon";
+        batch::set_tick_loop(true);
         for tick_i in first_tick..n_ticks {
             ctx.force_organism_sample =
                 tick_i + 1 == n_ticks || (snapshot_every > 0 && (tick_i + 1) % snapshot_every == 0);
@@ -8230,6 +8257,7 @@ fn main() {
                 break;
             }
         }
+        batch::set_tick_loop(false);
         let n_ticks = executed_ticks;
         println!("  [gputick] gen {gen_abs} {}", ctx.path_line());
         if sense_compare() {

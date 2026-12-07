@@ -118,6 +118,8 @@ pub struct GpuCtx {
     pub path_denormal: u64,
     /// gputick S5: ticks whose sensors, yaw, odometer, joy and centering ran on the GPU.
     pub path_sensors: u64,
+    /// gputick S6: set when this tick's work joined the batch round.
+    batch_arrived: bool,
     /// Current tick index (for shadow-check messages).
     shadow_tick: usize,
     pub grid_size: u32,
@@ -594,6 +596,8 @@ impl GpuCtx {
             }
         }
 
+        // gputick S6: in a `--batch` run every scenario shares ONE device and queue.
+        let (device, queue, name) = crate::batch::device_or(|| {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             ..Default::default()
@@ -652,13 +656,15 @@ impl GpuCtx {
         ))
         .ok()?;
         let device = Arc::new(raw_device);
+        let queue = Arc::new(raw_queue);
+        Some((device, queue, name))
+        })?;
         let f64_ok = device
             .features()
             .contains(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64);
         if !f64_ok {
             eprintln!("[gputick] SHADER_F64/SHADER_INT64 not granted: every tick uses the two-submission path");
         }
-        let queue = Arc::new(raw_queue);
         // 16 label slots: `tick()` uses at most 7 this session (retina, perception,
         // retina_digest, fly, brain, slow.gather, slow) plus headroom for the next kernel
         // someone adds without having to revisit this constant.
@@ -822,6 +828,7 @@ impl GpuCtx {
             path_old: 0,
             path_denormal: 0,
             path_sensors: 0,
+            batch_arrived: false,
             shadow_tick: 0,
             brain_skip: 1,
             brain_control_direct: false,
@@ -1193,7 +1200,14 @@ impl GpuCtx {
         if let (Some(t0), true) = (tick_t0, prints_this_tick) {
             cpu_phases.push(("cpu.record", t0.elapsed().as_secs_f32() * 1000.0));
         }
-        self.queue.submit(Some(enc.finish()));
+        // gputick S6: inside a `--batch` tick loop the command buffer joins this tick's ONE
+        // submission of all scenarios (`batch::Batcher::arrive`).
+        if let Some((id, b)) = crate::batch::active() {
+            b.arrive(id, Some(enc.finish()));
+            self.batch_arrived = true;
+        } else {
+            self.queue.submit(Some(enc.finish()));
+        }
         let mut cmp_words: Vec<u32> = Vec::new();
         let words: Vec<u32> = {
             let rb = &self.race.as_ref().unwrap().buf_readback;
@@ -1757,6 +1771,27 @@ impl GpuCtx {
     /// SEM muletas: sem escape_ticks, sem throttle forçado, sem curvature governor.
     /// O cérebro decide tudo.
     pub fn tick(
+        &mut self,
+        states: &mut Vec<BeingState>,
+        n: usize,
+        dt: f32,
+        tick_idx: usize,
+        kan_knots: &[[f32; KAN_OUT_KNOTS]; 3],
+    ) -> bool {
+        // gputick S6: every tick of a scenario inside a `--batch` tick loop takes part in
+        // exactly one round; a tick that did not hand its work to the round (two-submission
+        // path, organism, early return) still checks in, with nothing to submit.
+        self.batch_arrived = false;
+        let ok = self.tick_body(states, n, dt, tick_idx, kan_knots);
+        if !self.batch_arrived {
+            if let Some((id, b)) = crate::batch::active() {
+                b.arrive(id, None);
+            }
+        }
+        ok
+    }
+
+    fn tick_body(
         &mut self,
         states: &mut Vec<BeingState>,
         n: usize,
@@ -3719,7 +3754,7 @@ impl GpuCtx {
         // cai em `unwrap_or([0;3])` e o lento fica inerte sem nenhum sinal de erro.
         {
             use std::sync::atomic::{AtomicBool, Ordering};
-            static AVISADO: AtomicBool = AtomicBool::new(false);
+            static AVISADO: crate::tl::TlBool = crate::tl::TlBool::new(false);
             if slow_out.len() != n
                 && self.modular.is_none()
                 && !AVISADO.swap(true, Ordering::Relaxed)

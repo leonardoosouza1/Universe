@@ -405,13 +405,14 @@ pub fn resolve_value(flag: &str, value: &str) -> Option<&'static str> {
 /// times in the life of a run, and the alternative is a second table to keep in step
 /// with the first.
 fn warn_once(key: &'static str, message: &str) {
-    static WARNED: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
-    let seen = WARNED.get_or_init(|| Mutex::new(BTreeSet::new()));
-    // A poisoned lock here means another thread panicked mid-warning. Losing a
-    // deprecation notice is not worth aborting a run that is otherwise fine.
-    if let Ok(mut set) = seen.lock() {
-        if set.insert(key) {
+    // gputick S6: per thread, so each scenario of a `--batch` warns like a solo run.
+    thread_local! {
+        static WARNED: std::cell::RefCell<BTreeSet<&'static str>> =
+            const { std::cell::RefCell::new(BTreeSet::new()) };
+    }
+    WARNED.with(|set| {
+        if set.borrow_mut().insert(key) {
             eprintln!("{message}");
         }
-    }
+    });
 }
