@@ -10333,6 +10333,7 @@ fn main() {
         serde_json::json!({
             "fused_ticks": ctx.path_fused,
             "gpu_chain_ticks": ctx.path_chain,
+            "gpu_sensor_ticks": ctx.path_sensors,
             "old_path_ticks": ctx.path_old,
             "denormal_fallbacks": ctx.path_denormal,
             "f64_ok": ctx.f64_ok,

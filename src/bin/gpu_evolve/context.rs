@@ -111,6 +111,8 @@ pub struct GpuCtx {
     pub path_chain: u64,
     pub path_old: u64,
     pub path_denormal: u64,
+    /// gputick S5: ticks whose sensors, yaw, odometer, joy and centering ran on the GPU.
+    pub path_sensors: u64,
     /// Current tick index (for shadow-check messages).
     shadow_tick: usize,
     pub grid_size: u32,
@@ -811,6 +813,7 @@ impl GpuCtx {
             path_chain: 0,
             path_old: 0,
             path_denormal: 0,
+            path_sensors: 0,
             shadow_tick: 0,
             brain_skip: 1,
             brain_control_direct: false,
@@ -1760,6 +1763,9 @@ impl GpuCtx {
         // beings the host prep loops still run for (all of them when comparing).
         let s5 = fused && !host_sensors() && self.s5_sensors_eligible();
         let n_prep = if !s5 || sense_compare() { n } else { 0 };
+        if s5 {
+            self.path_sensors += 1;
+        }
         // gputick S4: a chain request is only honoured by a fused tick; otherwise `main`
         // runs its host chain (it sees `chain_out == None`).
         self.chain_out = None;
@@ -5063,8 +5069,8 @@ impl GpuCtx {
     /// gputick S4b (review M2/L3): one-line proof of which path the ticks took.
     pub fn path_line(&self) -> String {
         format!(
-            "fused_ticks={} gpu_chain_ticks={} old_path_ticks={} denormal_fallbacks={} f64_ok={}",
-            self.path_fused, self.path_chain, self.path_old, self.path_denormal, self.f64_ok
+            "fused_ticks={} gpu_chain_ticks={} gpu_sensor_ticks={} old_path_ticks={} denormal_fallbacks={} f64_ok={}",
+            self.path_fused, self.path_chain, self.path_sensors, self.path_old, self.path_denormal, self.f64_ok
         )
     }
 
