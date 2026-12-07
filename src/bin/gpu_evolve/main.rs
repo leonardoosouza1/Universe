@@ -62,6 +62,7 @@ mod cli;
 mod cli_flags;
 mod setup;
 mod generation;
+mod tick;
 mod output;
 #[cfg(test)]
 mod cli_flags_tests;
