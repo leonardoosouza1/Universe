@@ -52,9 +52,10 @@ struct RaceParams {
     _pad0: u32,
 }
 
-// Host → GPU, one per being (16 words).
+// Host → GPU, one per being (20 words).
 struct RaceIn {
-    alive_mask: u32,       // bit (near*2 + reset): being alive after the life loop in that case
+    alive_mask: u32,       // bit k=(near*2+reset): !(life_left <= 0) after the life loop in that case;
+                           // bit 4+k: life_left > 0 (the D4 damage gate), same case
     prev_steer: f32,
     speed: f32,            // |vel| of the pre-physics state, computed on the host
     rpm_excess: f32,       // ((rpm/max(max_rpm,1) - 0.9)/0.1).min(1.5), host
@@ -138,18 +139,29 @@ fn rclamp(x: f32, lo: f32, hi: f32) -> f32 {
     if (y > hi) { y = hi; }
     return y;
 }
-// Rust `f32::max(a, b)` / `min` for non-NaN operands.
-fn rmax(a: f32, b: f32) -> f32 { return select(a, b, b > a); }
-fn rmin(a: f32, b: f32) -> f32 { return select(a, b, b < a); }
+// NaN test on the bits (a float self-compare may be folded by the optimiser).
+fn is_nan(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
+// Rust `f32::max(a, b)` / `min`: a NaN operand is dropped (the other one is returned).
+fn rmax(a: f32, b: f32) -> f32 {
+    if (is_nan(a)) { return b; }
+    if (is_nan(b)) { return a; }
+    return select(a, b, b > a);
+}
+fn rmin(a: f32, b: f32) -> f32 {
+    if (is_nan(a)) { return b; }
+    if (is_nan(b)) { return a; }
+    return select(a, b, b < a);
+}
 
 // `universe::kan::eval_knots`.
 fn eval_knots(being: u32, out_idx: u32, x: f32) -> f32 {
     let xc = rclamp(x, -2.0, 2.0);
     let u = (xc + 2.0) * 0.25;
     let fpos = u * f32(KNOTS - 1u);
-    let i0 = u32(floor(fpos));
+    // Rust `fpos.floor() as usize` saturates NaN to 0.
+    let i0 = select(u32(floor(fpos)), 0u, is_nan(fpos));
     let i1 = min(i0 + 1u, KNOTS - 1u);
-    let frac = fpos - f32(i0);
+    let frac = nf(fpos) - f32(i0);
     let base = being * 36u + out_idx * KNOTS;
     let a = knots[base + i0];
     let b = knots[base + i1];
@@ -281,7 +293,10 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
     var gear = phys_in[pb + p.off_gear];
 
     let near = select(0u, 1u, digest[i * p.digest_stride] < p.wall_near_m);
-    let alive = ((r.alive_mask >> (near * 2u + rs.reset)) & 1u) != 0u;
+    let case_bit = near * 2u + rs.reset;
+    let alive = ((r.alive_mask >> case_bit) & 1u) != 0u;
+    // Host D4 gate is `life_left > 0.0` (differs from `!(life_left <= 0.0)` only for NaN).
+    let life_pos = ((r.alive_mask >> (4u + case_bit)) & 1u) != 0u;
 
     var thr: f32;
     var steer: f32;
@@ -347,7 +362,7 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (gear > 2u && r.speed < 3.0) { gear = gear - 1u; }
         }
         // ── D4 hidden damage ──
-        if (p.damage_scale > 0.0) {
+        if (p.damage_scale > 0.0 && life_pos) {
             var inc = 0.0;
             if (r.rpm_high != 0u) {
                 inc = inc + nf(0.00015 * r.rpm_excess);

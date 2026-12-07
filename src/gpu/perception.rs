@@ -318,6 +318,8 @@ pub struct PerceptionGpu {
     layout_spatial: wgpu::BindGroupLayout,
     // ── Pipeline temporal (perception_temporal.wgsl) — 8 bindings ───────────────
     pipeline_temporal: wgpu::ComputePipeline,
+    /// gputick S2: the same kernel at workgroup size 1 (populations <= SMALL_POPULATION_WG1_MAX).
+    pipeline_temporal_wg1: wgpu::ComputePipeline,
     layout_temporal: wgpu::BindGroupLayout,
     // ── Pipeline motion (perception_motion.wgsl) — 4 bindings ───────────────────
     // Calcula ch 21-27 (motion_per_row) comparando retina atual vs anterior.
@@ -617,6 +619,24 @@ impl PerceptionGpu {
             cache: None,
         });
         eprintln!("[perception] pipeline (temporal) OK");
+        // gputick S2: same source at workgroup size 1, for small populations.
+        let shader_temporal_wg1 = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("perception-temporal-wg1"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(
+                crate::gpu::core::wgsl_with_workgroup_size_1(include_str!(
+                    "perception_temporal.wgsl"
+                )),
+            )),
+        });
+        let pipeline_temporal_wg1 =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("perception-temporal-pipeline-wg1"),
+                layout: Some(&pipe_layout_temporal),
+                module: &shader_temporal_wg1,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
 
         // ── Pipeline de motion: perception_motion.wgsl (4 bindings) ──────────
         // Calcula ch 21-27 (fluxo óptico por linha) comparando retina atual vs anterior.
@@ -828,6 +848,7 @@ impl PerceptionGpu {
             pipeline_spatial,
             layout_spatial,
             pipeline_temporal,
+            pipeline_temporal_wg1,
             layout_temporal,
             pipeline_motion,
             layout_motion,
@@ -1097,10 +1118,15 @@ impl PerceptionGpu {
                 label: Some("pass-percep-temporal"),
                 timestamp_writes: None,
             });
-            passe.set_pipeline(&self.pipeline_temporal);
+            // gputick S2: size-1 kernel for small populations, 64-lane kernel above.
+            let wg1 = n <= crate::gpu::core::SMALL_POPULATION_WG1_MAX;
+            passe.set_pipeline(if wg1 {
+                &self.pipeline_temporal_wg1
+            } else {
+                &self.pipeline_temporal
+            });
             passe.set_bind_group(0, &bg_temporal, &[]);
-            // gputick S2: workgroup_size(64), one invocation per being.
-            passe.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+            passe.dispatch_workgroups(crate::gpu::core::per_being_workgroups(n, wg1), 1, 1);
         }
         enc.copy_buffer_to_buffer(&self.buf_output, 0, &self.buf_readback, 0, bytes_out);
         queue.submit(Some(enc.finish()));
@@ -1825,10 +1851,15 @@ impl PerceptionGpu {
                 label: Some("pass-percep-temporal-chain"),
                 timestamp_writes: None,
             });
-            passe.set_pipeline(&self.pipeline_temporal);
+            // gputick S2: size-1 kernel for small populations, 64-lane kernel above.
+            let wg1 = n <= crate::gpu::core::SMALL_POPULATION_WG1_MAX;
+            passe.set_pipeline(if wg1 {
+                &self.pipeline_temporal_wg1
+            } else {
+                &self.pipeline_temporal
+            });
             passe.set_bind_group(0, bg_temporal, &[]);
-            // gputick S2: workgroup_size(64), one invocation per being.
-            passe.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+            passe.dispatch_workgroups(crate::gpu::core::per_being_workgroups(n, wg1), 1, 1);
         }
 
         {

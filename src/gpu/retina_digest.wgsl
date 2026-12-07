@@ -98,9 +98,10 @@
 //
 // # Dispatch
 //
-// `@workgroup_size(1)`, `dispatch_workgroups(n_beings, 1, 1)` — 1 thread per being,
-// mirroring `perception_temporal.wgsl` (a pattern proven safe against the ACO/RADV
-// compiler SIGSEGV that loops over storage buffers with workgroup_size>1 used to trigger).
+// One invocation per being (`gid.x`), no shared memory, no barriers, no subgroup ops, so
+// the workgroup size never changes per-being arithmetic. The host compiles this source
+// twice (gputick S2): the 64-lane size as written, and a copy with size 1 used for
+// small populations (see `crate::gpu::core::SMALL_POPULATION_WG1_MAX`).
 
 struct Params {
     n_beings: u32,
@@ -198,8 +199,8 @@ fn sigmoid_(x: f32) -> f32 {
     return 1.0 / (1.0 + exp(-x));
 }
 
-// gputick S2: 64 lanes, one being per invocation (was workgroup_size(1) with one
-// workgroup per being). The per-being arithmetic is unchanged.
+// gputick S2: one being per invocation. Compiled as written (64 lanes) and as a size-1
+// copy for small populations (`gpu::core::SMALL_POPULATION_WG1_MAX`); identical per-being arithmetic.
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let being = gid.x;

@@ -84,7 +84,8 @@ pub struct GpuCtx {
     pub buf_poses_retina: wgpu::Buffer,
     pub buf_retina_out: wgpu::Buffer,
     /// gputick S1: (retina params bytes, bind group) reused while the params repeat.
-    pub retina_bg_cache: Option<(Vec<u8>, wgpu::BindGroup)>,
+    /// gputick S1: (params bytes, [grid, poses, retina-out] buffers) → bind group, reused while all repeat.
+    pub retina_bg_cache: Option<(Vec<u8>, [wgpu::Buffer; 3], wgpu::BindGroup)>,
     /// gputick S3: GPU action stage of the fused legacy tick (created on first use).
     pub race: Option<universe::gpu::race_action::RaceActionGpu>,
     pub grid_size: u32,
@@ -1124,10 +1125,20 @@ impl GpuCtx {
         // 4. Command side effects; the alive gate used on the GPU must equal the real one.
         for i in 0..n {
             let r = &race[i];
-            let alive = states[i].life_left > 0.0;
+            // Same predicate as the host mapping (`life_left <= 0.0` means dead).
+            let alive = !(states[i].life_left <= 0.0);
             if alive != (r.flags & RACE_OUT_ALIVE != 0) {
                 eprintln!(
                     "[race-fused] alive gate mismatch for being {i} (host {alive}); invalidating the run"
+                );
+                return false;
+            }
+            let damage_expected = alive
+                && DANO_ESCALA.load(Ordering::Relaxed) > 0.0
+                && states[i].life_left > 0.0;
+            if damage_expected != (r.flags & RACE_OUT_DAMAGE != 0) {
+                eprintln!(
+                    "[race-fused] damage gate mismatch for being {i}; invalidating the run"
                 );
                 return false;
             }
@@ -1393,7 +1404,12 @@ impl GpuCtx {
 
         // gputick S3: one submission + one readback when nothing on the host needs the
         // command between the brain and the physics (see `fused_tick_eligible`).
-        let fused = self.fused_tick_eligible();
+        // Subnormal guard (review L2): the GPU may flush f32 subnormals to zero while the
+        // host keeps them. A tick whose host-side action inputs contain one runs on the
+        // two-submission path, which is the host arithmetic itself, so the guard can only
+        // select the reference path and never changes a result.
+        let fused = self.fused_tick_eligible()
+            && action_inputs_are_normal(&states[..n], kan_knots, &self.per_being_heads, dt);
 
         let diagnostic_alive: Vec<bool> = if self.driving_diagnostics.is_some() {
             states.iter().map(|state| state.life_left > 0.0).collect()
@@ -2309,8 +2325,14 @@ impl GpuCtx {
                         let mut v = LifeView::of(st);
                         let stag = if reset { 0 } else { st.stagnation_ticks };
                         self.life_tick(i, near, stag, &st.phys, &mut v);
+                        let k = (near as u32) * 2 + reset as u32;
+                        // Mapping gate of the host path: dead iff `life_left <= 0.0`.
+                        if !(v.life_left <= 0.0) {
+                            alive_mask |= 1u32 << k;
+                        }
+                        // D4 damage gate of the host path: `life_left > 0.0`.
                         if v.life_left > 0.0 {
-                            alive_mask |= 1u32 << ((near as u32) * 2 + reset as u32);
+                            alive_mask |= 1u32 << (4 + k);
                         }
                     }
                 }
@@ -2458,9 +2480,16 @@ impl GpuCtx {
             _pad1: 0,
             _pad2: 0,
         };
-        // gputick S1: uniform + bind group rebuilt only when the params bytes change.
+        // gputick S1: uniform + bind group rebuilt when the params bytes or any bound
+        // buffer change.
         let rp_key: Vec<u8> = bytemuck::bytes_of(&retina_params).to_vec();
-        let rp_hit = matches!(&self.retina_bg_cache, Some((k, _)) if *k == rp_key);
+        let rp_bufs = [
+            self.buf_grid.clone(),
+            self.buf_poses_retina.clone(),
+            self.buf_retina_out.clone(),
+        ];
+        let rp_hit =
+            matches!(&self.retina_bg_cache, Some((k, b, _)) if *k == rp_key && *b == rp_bufs);
         if let Some(t) = t_prep_encoder_setup {
             cpu_phases.push(("prep.encoder_setup", t.elapsed().as_secs_f32() * 1000.0));
         }
@@ -2502,9 +2531,9 @@ impl GpuCtx {
                 },
             ],
         });
-        self.retina_bg_cache = Some((rp_key, bg));
+        self.retina_bg_cache = Some((rp_key, rp_bufs, bg));
         }
-        let bg_retina = self.retina_bg_cache.as_ref().unwrap().1.clone();
+        let bg_retina = self.retina_bg_cache.as_ref().unwrap().2.clone();
 
         // Bracketed with `mark_begin`/`mark_end` rather than `scope`: `write_timestamp`
         // is called from here, where `&mut enc` is already in hand, instead of inside
@@ -4290,4 +4319,59 @@ impl LifeView {
         s.wall_ticks = self.wall_ticks;
         s.ticks_alive = self.ticks_alive;
     }
+}
+
+/// Nonzero and below `f32::MIN_POSITIVE`.
+fn is_subnormal(x: f32) -> bool {
+    x != 0.0 && x.abs() < f32::MIN_POSITIVE
+}
+
+/// gputick S3 (review L2): true when no f32 the host uploads to the GPU action stage is
+/// subnormal. Covers the per-being values, the derived speed and rpm excess, the KAN knots
+/// and the scalar params; GPU-produced inputs (intents, slow output) are not visible here.
+fn action_inputs_are_normal(
+    states: &[BeingState],
+    kan_knots: &[[f32; KAN_OUT_KNOTS]; 3],
+    per_being_heads: &[[[f32; KAN_OUT_KNOTS]; 3]],
+    dt: f32,
+) -> bool {
+    let scalars = [
+        dt,
+        STEER_ALPHA.load(Ordering::Relaxed),
+        SLOW_STEER_AUTH.load(Ordering::Relaxed),
+        DANO_ESCALA.load(Ordering::Relaxed),
+    ];
+    if scalars.iter().any(|&x| is_subnormal(x)) {
+        return false;
+    }
+    let knots_ok = |k: &[[f32; KAN_OUT_KNOTS]; 3]| k.iter().flatten().all(|&x| !is_subnormal(x));
+    if !knots_ok(kan_knots) || !per_being_heads.iter().all(knots_ok) {
+        return false;
+    }
+    states.iter().all(|st| {
+        let p = &st.phys;
+        let speed = (p.vel[0].powi(2) + p.vel[2].powi(2)).sqrt();
+        let rpm_frac = p.current_rpm / p.max_rpm.max(1.0);
+        let excess = if rpm_frac > 0.9 {
+            ((rpm_frac - 0.9) / 0.1).min(1.5)
+        } else {
+            0.0
+        };
+        [
+            st.prev_steer,
+            st.dano,
+            st.shift_cooldown,
+            st.shift_up_prev,
+            st.shift_down_prev,
+            st.reverse_timer,
+            st.post_reverse_lockout,
+            st.re_desde_saida,
+            speed,
+            excess,
+            p.current_rpm,
+            p.max_rpm,
+        ]
+        .iter()
+        .all(|&x| !is_subnormal(x))
+    })
 }

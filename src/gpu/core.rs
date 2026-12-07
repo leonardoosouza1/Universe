@@ -710,3 +710,30 @@ pub fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntr
 //   (future optimisation: copy only the CfC slice = 60×96×4 = 23,040 bytes
 //    via offsets — needs wgpu::CommandEncoder::copy_buffer_to_buffer with
 //    source_offset = being * stride_bytes + cfc_offset_bytes)
+
+/// gputick S2: populations up to this size dispatch the per-being kernels
+/// (`perception_temporal.wgsl`, `retina_digest.wgsl`) with `@workgroup_size(1)`, larger
+/// ones with 64. With size 1 each being is its own wave and the waves spread over the
+/// RX 6750 XT's 40 compute units; with 64 a small population sits in ONE wave on one CU
+/// and its per-being memory latency is not hidden (measured at 24 beings: digest+temporal
+/// 0.43 → 0.52 ms of GPU time). Above 40 beings size 1 no longer gets a CU per being and
+/// the 64-lane form wins (workgroup launch overhead; digest was 2.31 ms at 768 beings with
+/// size 1). Bit-identical either way: one invocation per being, no shared memory, no
+/// barriers, no subgroup operations.
+pub const SMALL_POPULATION_WG1_MAX: usize = 40;
+
+/// Returns `source` with `@workgroup_size(64)` replaced by `@workgroup_size(1)`
+/// (asserts the source declares exactly one 64-wide entry point).
+pub fn wgsl_with_workgroup_size_1(source: &str) -> String {
+    assert_eq!(
+        source.matches("@workgroup_size(64)").count(),
+        1,
+        "expected exactly one @workgroup_size(64) entry point"
+    );
+    source.replace("@workgroup_size(64)", "@workgroup_size(1)")
+}
+
+/// Workgroup count for a per-being kernel compiled at `wg1` (size 1) or 64.
+pub fn per_being_workgroups(n: usize, wg1: bool) -> u32 {
+    if wg1 { n as u32 } else { (n as u32).div_ceil(64) }
+}

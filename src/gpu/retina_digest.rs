@@ -59,6 +59,8 @@ struct ParamsGpu {
 /// `gpu_evolve` — never opens a second device (same rule as `PerceptionGpu`).
 pub struct RetinaDigestGpu {
     pipeline: wgpu::ComputePipeline,
+    /// gputick S2: the same kernel at workgroup size 1 (populations <= SMALL_POPULATION_WG1_MAX).
+    pipeline_wg1: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     /// Perception CfC weights, flattened via `math::cfc_perception::flat_weights`.
     /// SINGLE buffer, shared by all beings — the weights are fixed and identical
@@ -129,6 +131,21 @@ impl RetinaDigestGpu {
             compilation_options: Default::default(),
             cache: None,
         });
+        // gputick S2: the same source at workgroup size 1, for small populations.
+        let shader_wg1 = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("retina-digest-wg1"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(
+                crate::gpu::core::wgsl_with_workgroup_size_1(include_str!("retina_digest.wgsl")),
+            )),
+        });
+        let pipeline_wg1 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("retina-digest-pipeline-wg1"),
+            layout: Some(&pipe_layout),
+            module: &shader_wg1,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         // ── CfC weights — single buffer, flattened, uploaded once ─────────────────
         // RetinaPerception::new() uses a FIXED seed (0xCAFE_BABE_DEAD_BEEF) — all
@@ -173,6 +190,7 @@ impl RetinaDigestGpu {
 
         Self {
             pipeline,
+            pipeline_wg1,
             layout,
             buf_cfc_weights,
             buf_cfc_state,
@@ -271,10 +289,11 @@ impl RetinaDigestGpu {
                 label: Some("pass-retina-digest"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            // gputick S2: size-1 kernel for small populations, 64-lane kernel above.
+            let wg1 = n <= crate::gpu::core::SMALL_POPULATION_WG1_MAX;
+            pass.set_pipeline(if wg1 { &self.pipeline_wg1 } else { &self.pipeline });
             pass.set_bind_group(0, bg, &[]);
-            // gputick S2: workgroup_size(64), one invocation per being.
-            pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(crate::gpu::core::per_being_workgroups(n, wg1), 1, 1);
         }
 
         let bytes_extra = (n * EXTRA_OUT_STRIDE * std::mem::size_of::<f32>()) as u64;
