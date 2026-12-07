@@ -4,7 +4,7 @@
 //! ```text
 //! mod_plug info  FILE
 //! mod_plug plug  IN OUT --add liquid:8:32-512|static:16 [--in-sigma S] [--seed N]
-//! mod_plug poke  IN OUT motor:K:J=V | mbias:K=V | layer:L:in:N:J=V | layer:L:rec:N:M=V | layer:L:b:N=V
+//! mod_plug poke  IN OUT motor:K:J=V | mbias:K=V | rev:J=V | layer:L:in:N:J=V | layer:L:rec:N:M=V | layer:L:b:N=V
 //! mod_plug diff  A B
 //! mod_plug count --inputs LIST [--layers SPEC]
 //! ```
@@ -141,10 +141,16 @@ fn poke(args: &[String]) {
         .filter_map(|s| s.parse().ok())
         .collect();
     let kind = lhs.split(':').collect::<Vec<_>>();
+    // visao: `rev:J=V` pokes the reverse motor row (J < motor_in: weight, J == motor_in:
+    // bias), adding the born-silent row first when the brain has none.
+    if kind.first() == Some(&"rev") {
+        m = m.with_reverse_row();
+    }
     let mi = m.motor_in();
     let slot: &mut f32 = match kind.as_slice() {
         ["motor", _, _] => &mut m.motor[p[0] * mi + p[1]],
         ["mbias", _] => &mut m.motor_bias[p[0]],
+        ["rev", _] => &mut m.rev.as_mut().unwrap()[p[0]],
         ["layer", _, "in", _, _] => {
             let d = m.in_dim(p[0]);
             &mut m.layers[p[0]].w_in[p[1] * d + p[2]]

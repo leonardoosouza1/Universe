@@ -770,3 +770,30 @@ pub fn manual_reverse_gear(prev_gear: u32, speed: f32, raw_rev: f32) -> u32 {
     }
     gear
 }
+
+#[cfg(test)]
+mod visao_tests {
+    use super::manual_reverse_gear;
+
+    #[test]
+    fn manual_reverse_gear_rule() {
+        // No command: never selects reverse, at any speed.
+        for g in 1..=6 {
+            for v in [0.0f32, 0.5, 1.99, 2.0, 5.0] {
+                assert_ne!(manual_reverse_gear(g, v, 0.0), 0);
+                assert_ne!(manual_reverse_gear(g, v, 0.5), 0);
+            }
+        }
+        // Command > 0.5 engages only below 2 m/s.
+        assert_eq!(manual_reverse_gear(3, 1.0, 0.9), 0);
+        assert_eq!(manual_reverse_gear(3, 2.5, 0.9), 2);
+        // In reverse: stays until the command drops AND the car is slow.
+        assert_eq!(manual_reverse_gear(0, 5.0, 0.0), 0);
+        assert_eq!(manual_reverse_gear(0, 1.0, 0.9), 0);
+        assert_eq!(manual_reverse_gear(0, 1.0, 0.2), 2);
+        // Forward rules untouched: neutral -> 1st, downshift below 3 m/s.
+        assert_eq!(manual_reverse_gear(1, 2.5, 0.0), 2);
+        assert_eq!(manual_reverse_gear(4, 2.5, 0.0), 3);
+        assert_eq!(manual_reverse_gear(4, 3.5, 0.0), 4);
+    }
+}

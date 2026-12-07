@@ -135,6 +135,9 @@ pub struct GpuCtx {
     pub vision_box_compared: u64,
     /// visao: manual-reverse gear decisions compared with the host rule.
     pub manual_gear_compared: u64,
+    /// visao `--vision-dump N`: CSV of the host vision rows (bit-identical to the GPU rows
+    /// under the shadow check) of every car every N ticks; host-only, changes nothing.
+    pub vision_dump: Option<(std::io::BufWriter<std::fs::File>, usize)>,
     pub grid_size: u32,
     pub cell_size: f32,
     pub percept: PerceptionGpu,
@@ -850,6 +853,7 @@ impl GpuCtx {
             vision_fan_compared: 0,
             vision_box_compared: 0,
             manual_gear_compared: 0,
+            vision_dump: None,
             brain_skip: 1,
             brain_control_direct: false,
             modular: None,
@@ -3217,6 +3221,44 @@ impl GpuCtx {
                 }
                 if !s5 {
                     self.vision.as_ref().unwrap().upload_rows(&self.vision_host_rows);
+                }
+            }
+        }
+        if let Some((w, every)) = self.vision_dump.as_mut() {
+            if tick_idx % (*every).max(1) == 0 {
+                use std::io::Write;
+                use universe::gpu::vision as v;
+                let gs = self.grid_size_cpu as usize;
+                let cs = self.cell_size_cpu;
+                for (i, st) in states.iter().take(n).enumerate() {
+                    let p = &st.phys;
+                    let row = crate::wall_probes::vision_row(
+                        &self.grid_cpu,
+                        gs,
+                        cs,
+                        [p.pos[0], p.pos[2]],
+                        [p.fwd[0], p.fwd[2]],
+                        [p.vel[0], p.vel[2]],
+                        p.current_gear,
+                    );
+                    let mut line = format!(
+                        "{tick_idx},{i},{},{:.3},{:.3},{:.4},{},{},{:.3}",
+                        (st.life_left > 0.0) as u8,
+                        p.pos[0],
+                        p.pos[2],
+                        row[v::VLONG_SLOT],
+                        p.current_gear,
+                        row[v::DIR_SLOT] as u8,
+                        st.dist_wall_f,
+                    );
+                    for (k, d) in row.iter().enumerate().take(v::N_RAYS) {
+                        line.push_str(&format!(",{d:.3}"));
+                        let _ = k;
+                    }
+                    for (k, d) in row.iter().enumerate().take(v::N_RAYS) {
+                        line.push_str(&format!(",{}", v::log_code(*d, v::ray_horizon(k))));
+                    }
+                    let _ = writeln!(w, "{line}");
                 }
             }
         }

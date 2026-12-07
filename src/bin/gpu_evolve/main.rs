@@ -1343,6 +1343,8 @@ pub(crate) fn run(argv: Vec<String>) {
     let mut mod_p: f32 = 0.1;
     let mut mod_sigma: f32 = 0.1;
     let mut mod_intent_dump = false;
+    // visao: `--vision-dump N` (0 = off).
+    let mut vision_dump_every: usize = 0;
     let mut liquid_bypass_rows: Option<Vec<usize>> = None;
     let mut parked_rows: Option<Vec<usize>> = None;
     // carro-vivo groups, table and exam (M4/M7/M8): `bench_run.rs`.
@@ -2393,6 +2395,13 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 "--mod-intent-dump" => {
                     mod_intent_dump = true;
+                }
+                "--vision-dump" => {
+                    i += 1;
+                    vision_dump_every = args.get(i).and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or_else(|| {
+                        eprintln!("ERROR --vision-dump needs a tick cadence N >= 1");
+                        crate::batch::exit(2);
+                    });
                 }
                 "--liquid-bypass-rows" => {
                     i += 1;
@@ -5483,6 +5492,21 @@ pub(crate) fn run(argv: Vec<String>) {
              block (--resume of a mod_plug seed)"
         );
         crate::batch::exit(1);
+    }
+    if vision_dump_every > 0 {
+        use std::io::Write;
+        std::fs::create_dir_all(&out_dir).expect("create output directory");
+        let path = format!("{out_dir}/vision_dump.csv");
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&path).expect("create vision_dump.csv"));
+        let mut head = String::from("tick,car,alive,x,z,v_long,gear,reverse,front_probe_prev");
+        for k in 0..universe::gpu::vision::N_RAYS {
+            head.push_str(&format!(",d{k}"));
+        }
+        for k in 0..universe::gpu::vision::N_RAYS {
+            head.push_str(&format!(",code{k}"));
+        }
+        let _ = writeln!(w, "{head}");
+        ctx.vision_dump = Some((w, vision_dump_every));
     }
     if mod_intent_dump {
         std::fs::create_dir_all(&out_dir).expect("create output directory");
