@@ -13,8 +13,13 @@
 
 use crate::cli_flags::{FLAGS, VALUE_ALIASES, canonical, canonical_value, resolve, resolve_value};
 
-/// The parser's own source, read at test-compile time.
-const MAIN_RS: &str = include_str!("main.rs");
+/// The parser's own source (the argument loop moved to `cli/` in the modsplit refactor), read
+/// at test-compile time.
+const MAIN_RS: &str = concat!(
+    include_str!("cli/arms_1.rs"),
+    include_str!("cli/arms_2.rs"),
+    include_str!("cli/parse.rs")
+);
 
 /// Every `"--flag" => {` arm of the argument loop, with `true` when the arm's body
 /// opens by consuming the next argument (`i += 1;`) — i.e. when the flag takes a value.
