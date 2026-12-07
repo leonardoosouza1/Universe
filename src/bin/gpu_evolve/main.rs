@@ -1534,6 +1534,9 @@ fn main() {
             let raw = args[i].as_str();
             let arg = cli_flags::resolve(raw).map_or(raw, |f| f.name);
             match arg {
+                "--shadow-host-check" => {
+                    SHADOW_HOST_CHECK.store(true, Ordering::Relaxed);
+                }
                 "--driving-diagnostics" => {
                     driving_diagnostics_on = true;
                 }
@@ -7481,6 +7484,12 @@ fn main() {
                 );
             }
             if gpu_chain_ok {
+                // Sector-pays refuel is unreachable in this tree (`setor_paga` is only ever
+                // assigned false) and the GPU chain does not implement it (S4b).
+                assert!(
+                    !SETOR_PAGA.load(Ordering::Relaxed),
+                    "sector-pays refuel is not supported by the GPU chain"
+                );
                 let life_capacity = if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
                     life_cap().max(1) as f64
                 } else {
@@ -7623,6 +7632,31 @@ fn main() {
                         if b.flags & universe::gpu::race_action::BODY_CHAIN == 0 {
                             eprintln!("[race-chain] being {i} alive on the host but not on the GPU");
                             std::process::exit(1);
+                        }
+                    }
+                    if let Some((c, _)) = gpu {
+                        if shadow_host_check() {
+                            let life_capacity = if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
+                                life_cap().max(1) as f64
+                            } else {
+                                n_ticks.max(1) as f64
+                            };
+                            shadow_chain(
+                                &ctx,
+                                &world,
+                                &portais,
+                                c,
+                                i,
+                                tick_i,
+                                lap_dist as f32,
+                                prog_prev[i],
+                                prog_acum[i],
+                                life_progress_max[i],
+                                checkpoint[i],
+                                voltas_reais[i],
+                                &states[i],
+                                life_capacity,
+                            );
                         }
                     }
                     let ld = lap_dist as f32;
@@ -8077,6 +8111,7 @@ fn main() {
             }
         }
         let n_ticks = executed_ticks;
+        println!("  [gputick] gen {gen_abs} {}", ctx.path_line());
         if organism_taxi {
             std::fs::write(format!("{out_dir}/organism_episode_gen{gen_abs:04}.json"),
                 serde_json::json!({"schema_version":1,"end_reason":episode_end_reason,"ticks_executed":executed_ticks,
@@ -10210,5 +10245,101 @@ fn main() {
         audit::auditoria_relatorio();
     }
 
+    // gputick S4b (review M2/L3): which path the ticks took, on stdout and in a file.
+    println!("[gputick] run {}", ctx.path_line());
+    let _ = std::fs::write(
+        format!("{out_dir}/gputick.meta.json"),
+        serde_json::json!({
+            "fused_ticks": ctx.path_fused,
+            "gpu_chain_ticks": ctx.path_chain,
+            "old_path_ticks": ctx.path_old,
+            "denormal_fallbacks": ctx.path_denormal,
+            "f64_ok": ctx.f64_ok,
+        })
+        .to_string(),
+    );
     println!("=== FIM gpu_evolve ===");
+}
+
+/// gputick S4b (review M1): the main.rs post-tick chain recomputed on the host, on copies,
+/// for one car of one fused tick, compared bit for bit with the GPU result (`c`).
+#[allow(clippy::too_many_arguments)]
+fn shadow_chain(
+    ctx: &GpuCtx,
+    world: &universe::world::VoxelWorld,
+    portais: &[f32],
+    c: &context::ChainOut,
+    i: usize,
+    tick: usize,
+    ld: f32,
+    prog_prev: f32,
+    prog_acum: f64,
+    best: f64,
+    checkpoint: u32,
+    voltas: u32,
+    state: &types::BeingState,
+    life_capacity: f64,
+) {
+    use context::shadow_eq;
+    use universe::gpu::race_action::{BODY_HOLE, BODY_LAP, BODY_SECTOR};
+    let b = c.body[i];
+    let p1 = state.phys.pos;
+    let cur = world.get_track_progress(p1[0], p1[2]);
+    let mut d = cur - prog_prev;
+    if d < -ld * 0.5 {
+        d += ld;
+    } else if d > ld * 0.5 {
+        d -= ld;
+    }
+    let avanco = d.clamp(-ld * 0.1, ld * 0.1);
+    let pa = prog_acum + avanco as f64;
+    shadow_eq(tick, i, "progress", u64::from(b.cur.to_bits()), u64::from(cur.to_bits()));
+    shadow_eq(tick, i, "avanco", u64::from(b.avanco.to_bits()), u64::from(avanco.to_bits()));
+    shadow_eq(tick, i, "prog_acum", c.prog_acum[i].to_bits(), pa.to_bits());
+    let mut life = state.life_left;
+    let mut cd = state.hole_cooldown_ticks;
+    let mut probe = state.clone();
+    let (vox, _) = joy_update(ctx, &mut probe);
+    let hole = survival::apply_hole_contact(&mut life, &mut cd, vox == 3, life_capacity);
+    shadow_eq(tick, i, "hole_hit", u64::from(b.flags & BODY_HOLE != 0), u64::from(hole));
+    shadow_eq(tick, i, "hole_cooldown", u64::from(b.hole_cooldown), u64::from(cd));
+    let (setor, total) = if PORTAL_CURVA.load(Ordering::Relaxed) {
+        (
+            portais.iter().filter(|&&p| cur >= p).count().saturating_sub(1) as u32,
+            portais.len() as u32,
+        )
+    } else {
+        (sector_of(cur, ld), N_CHECKPOINTS)
+    };
+    let mut cp = checkpoint;
+    let mut v = voltas;
+    let mut fuel = state.fuel;
+    let (mut sector, mut lap) = (false, false);
+    if setor == cp % total.max(1) {
+        cp += 1;
+        sector = true;
+        if cp % total.max(1) == 0 {
+            v += 1;
+            lap = true;
+            if v % REFUEL_LAPS.load(Ordering::Relaxed) == 0 {
+                fuel = state.fuel_capacity;
+            }
+        }
+    }
+    shadow_eq(tick, i, "sector_event", u64::from(b.flags & BODY_SECTOR != 0), u64::from(sector));
+    if sector {
+        shadow_eq(tick, i, "sector_index", u64::from(b.setor), u64::from(setor));
+    }
+    shadow_eq(tick, i, "lap_event", u64::from(b.flags & BODY_LAP != 0), u64::from(lap));
+    shadow_eq(tick, i, "checkpoint", u64::from(b.checkpoint), u64::from(cp));
+    shadow_eq(tick, i, "laps", u64::from(b.voltas), u64::from(v));
+    let mut best2 = best;
+    let ganho = LIFE_EARN.load(Ordering::Relaxed);
+    if ganho > 0.0 {
+        let earned = survival::life_gain_from_new_progress(pa, &mut best2, ganho as f64);
+        life = (life + earned).min(life_cap() as f64);
+    }
+    shadow_eq(tick, i, "best_progress", c.best[i].to_bits(), best2.to_bits());
+    shadow_eq(tick, i, "life_after_chain", c.life[i].to_bits(), life.to_bits());
+    shadow_eq(tick, i, "fuel_after_chain", c.fuel[i].to_bits(), fuel.to_bits());
 }

@@ -332,7 +332,7 @@ impl RaceActionGpu {
 
 /// f64 slots: constants first, then `F64_STRIDE` per being (see `race_body.wgsl`).
 pub const F64_HEAD: usize = 8;
-pub const F64_STRIDE: usize = 12;
+pub const F64_STRIDE: usize = 16;
 pub mod f64slot {
     pub const LIFE: usize = 0;
     pub const FUEL: usize = 1;
@@ -343,6 +343,9 @@ pub mod f64slot {
     pub const LIFE_AFTER_TICK: usize = 6;
     pub const FUEL_AFTER_TICK: usize = 7;
     pub const FUEL_CAPACITY: usize = 8;
+    /// Life and fuel right after `race_life` (S4b shadow check).
+    pub const LIFE_AFTER_LOOP: usize = 12;
+    pub const FUEL_AFTER_LOOP: usize = 13;
 }
 pub mod f64head {
     pub const WALL_DRAIN: usize = 0;
@@ -362,6 +365,8 @@ pub const BODY_CHAIN: u32 = 2;
 pub const BODY_HOLE: u32 = 4;
 pub const BODY_SECTOR: u32 = 8;
 pub const BODY_LAP: u32 = 16;
+/// A corrected f32 division/sqrt left its proven range (review L1): the host aborts.
+pub const BODY_EDGE: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -423,7 +428,9 @@ pub struct BodyOut {
     pub hole_cooldown: u32,
     pub cur: f32,
     pub avanco: f32,
-    pub _p: [u32; 5],
+    pub dano_d4: f32,
+    pub lap_damage_d4: f32,
+    pub _p: [u32; 3],
 }
 
 /// Extra bindings of the body passes that belong to other subsystems.

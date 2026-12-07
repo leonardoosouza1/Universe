@@ -101,6 +101,13 @@ pub struct GpuCtx {
     pub chain_n_waypoints: u32,
     pub chain_n_portals: u32,
     pub chain_start_progress: f32,
+    /// gputick S4b (review M2): which path each tick took (cumulative over the run).
+    pub path_fused: u64,
+    pub path_chain: u64,
+    pub path_old: u64,
+    pub path_denormal: u64,
+    /// Current tick index (for shadow-check messages).
+    shadow_tick: usize,
     pub grid_size: u32,
     pub cell_size: f32,
     pub percept: PerceptionGpu,
@@ -792,6 +799,11 @@ impl GpuCtx {
             chain_n_waypoints: 0,
             chain_n_portals: 0,
             chain_start_progress: 0.0,
+            path_fused: 0,
+            path_chain: 0,
+            path_old: 0,
+            path_denormal: 0,
+            shadow_tick: 0,
             brain_skip: 1,
             brain_control_direct: false,
             modular: None,
@@ -1201,6 +1213,45 @@ impl GpuCtx {
         if self.replay_capture {
             self.replay_raw_motor = race[..n].iter().map(|r| [r.raw0, r.raw1, r.raw2]).collect();
         }
+        // gputick S4b (review L1): a corrected division/sqrt left its proven range.
+        for (i, b) in body_out.iter().enumerate().take(n) {
+            if b.flags & universe::gpu::race_action::BODY_EDGE != 0 {
+                eprintln!(
+                    "[gputick] numeric edge in the GPU chain (division/sqrt outside the proven range) car {i} tick {}; aborting",
+                    self.shadow_tick
+                );
+                std::process::exit(1);
+            }
+        }
+        // gputick S4b (review M1): host life loop on copies, compared bit for bit.
+        let shadow = shadow_host_check();
+        let mut shadow_life: Vec<LifeView> = Vec::new();
+        if shadow {
+            use universe::gpu::race_action::{F64_HEAD, F64_STRIDE, LIFE_DRY, LIFE_TICK, LIFE_WALL, f64slot};
+            for i in 0..n {
+                let fb = F64_HEAD + i * F64_STRIDE;
+                let mut v = LifeView::of(&states[i]);
+                let dry = self.life_tick(
+                    i,
+                    digest[i * EXTRA_OUT_STRIDE] < WALL_NEAR_M,
+                    states[i].stagnation_ticks,
+                    &states[i].phys,
+                    &mut v,
+                );
+                let bits = life_bits[i];
+                let t = self.shadow_tick;
+                shadow_eq(t, i, "life_after_loop", f64s[fb + f64slot::LIFE_AFTER_LOOP].to_bits(), v.life_left.to_bits());
+                shadow_eq(t, i, "fuel_after_loop", f64s[fb + f64slot::FUEL_AFTER_LOOP].to_bits(), v.fuel.to_bits());
+                shadow_eq(t, i, "wall_tick", (bits & LIFE_WALL != 0) as u64, (v.wall_ticks != states[i].wall_ticks) as u64);
+                shadow_eq(t, i, "ticks_alive", (bits & LIFE_TICK != 0) as u64, (v.ticks_alive != states[i].ticks_alive) as u64);
+                shadow_eq(t, i, "dry", (bits & LIFE_DRY != 0) as u64, dry as u64);
+                let alive = !(v.life_left <= 0.0);
+                shadow_eq(t, i, "alive_gate", (race[i].flags & RACE_OUT_ALIVE != 0) as u64, alive as u64);
+                let d4 = alive && DANO_ESCALA.load(Ordering::Relaxed) > 0.0 && v.life_left > 0.0;
+                shadow_eq(t, i, "damage_gate", (race[i].flags & 2 != 0) as u64, d4 as u64);
+                shadow_life.push(v);
+            }
+        }
         // 3. Life loop ran on the GPU (`race_life`): counters and the tank-empty event.
         //    life/fuel themselves are committed after the impact pass (step 6).
         use universe::gpu::race_action::{F64_HEAD, F64_STRIDE, LIFE_DRY, LIFE_TICK, LIFE_WALL, f64slot};
@@ -1275,6 +1326,36 @@ impl GpuCtx {
         // gputick S4: impact damage, life and fuel as the GPU left them after physics
         // (before the post-tick chain, which `main` applies at its own place).
         let contact = self.collect_contact_metrics;
+        if shadow {
+            // Host impact block (`apply_physics_results`) on copies.
+            for i in 0..n {
+                let fb = F64_HEAD + i * F64_STRIDE;
+                let b = &body_out[i];
+                let t = self.shadow_tick;
+                let mut life = shadow_life[i].life_left;
+                let mut dano = b.dano_d4;
+                let mut lapd = b.lap_damage_d4;
+                if contact && self.organism.is_none() {
+                    let e = outs[i]._pad_eng;
+                    let coll = states[i].collision_energy_j + f64::from(e.max(0.0));
+                    shadow_eq(t, i, "collision_energy", f64s[fb + f64slot::COLLISION].to_bits(), coll.to_bits());
+                    shadow_eq(t, i, "impact_flag", (b.flags & universe::gpu::race_action::BODY_IMPACT != 0) as u64, (outs[i]._pad_lat > 0.0) as u64);
+                    let inc = crate::survival::impact_damage(e, DANO_ESCALA.load(Ordering::Relaxed));
+                    if inc > 0.0 {
+                        let before = dano;
+                        dano = (before + inc).min(1.0);
+                        lapd += dano - before;
+                        if dano >= 1.0 {
+                            life = 0.0;
+                        }
+                    }
+                }
+                shadow_eq(t, i, "dano", u64::from(race[i].dano.to_bits()), u64::from(dano.to_bits()));
+                shadow_eq(t, i, "lap_damage", u64::from(race[i].lap_damage.to_bits()), u64::from(lapd.to_bits()));
+                shadow_eq(t, i, "life_after_tick", f64s[fb + f64slot::LIFE_AFTER_TICK].to_bits(), life.to_bits());
+                shadow_eq(t, i, "fuel_after_tick", f64s[fb + f64slot::FUEL_AFTER_TICK].to_bits(), shadow_life[i].fuel.to_bits());
+            }
+        }
         for i in 0..n {
             let fb = F64_HEAD + i * F64_STRIDE;
             let r = &race[i];
@@ -1297,6 +1378,7 @@ impl GpuCtx {
             );
         }
         if let Some(req) = self.chain_active.take() {
+            self.path_chain += 1;
             let pick = |slot: usize| -> Vec<f64> {
                 (0..n).map(|i| f64s[F64_HEAD + i * F64_STRIDE + slot]).collect()
             };
@@ -1534,9 +1616,19 @@ impl GpuCtx {
         // host keeps them. A tick whose host-side action inputs contain one runs on the
         // two-submission path, which is the host arithmetic itself, so the guard can only
         // select the reference path and never changes a result.
-        let fused = self.fused_tick_eligible()
-            && self.f64_ok
-            && action_inputs_are_normal(&states[..n], kan_knots, &self.per_being_heads, dt);
+        let base_ok = self.fused_tick_eligible() && self.f64_ok;
+        let normal = !base_ok || action_inputs_are_normal(&states[..n], kan_knots, &self.per_being_heads, dt);
+        let fused = base_ok && normal;
+        // gputick S4b: path counters (warm-up tick 0 included).
+        if fused {
+            self.path_fused += 1;
+        } else {
+            self.path_old += 1;
+            if base_ok && !normal {
+                self.path_denormal += 1;
+            }
+        }
+        self.shadow_tick = tick_idx;
         // gputick S4: a chain request is only honoured by a fused tick; otherwise `main`
         // runs its host chain (it sees `chain_out == None`).
         self.chain_out = None;
@@ -4641,5 +4733,26 @@ impl GpuCtx {
         self.chain_n_waypoints = world.waypoints_world.len() as u32;
         self.chain_n_portals = portals.len() as u32;
         self.chain_start_progress = world.start_progress;
+    }
+}
+
+/// gputick S4b shadow check: a GPU value that differs from the host recomputation in any bit
+/// ends the run, naming tick, car and quantity.
+pub(crate) fn shadow_eq(tick: usize, car: usize, what: &str, gpu: u64, host: u64) {
+    if gpu != host {
+        eprintln!(
+            "[shadow] MISMATCH tick {tick} car {car} {what}: gpu bits {gpu:#x} host bits {host:#x}"
+        );
+        std::process::exit(1);
+    }
+}
+
+impl GpuCtx {
+    /// gputick S4b (review M2/L3): one-line proof of which path the ticks took.
+    pub fn path_line(&self) -> String {
+        format!(
+            "fused_ticks={} gpu_chain_ticks={} old_path_ticks={} denormal_fallbacks={} f64_ok={}",
+            self.path_fused, self.path_chain, self.path_old, self.path_denormal, self.f64_ok
+        )
     }
 }

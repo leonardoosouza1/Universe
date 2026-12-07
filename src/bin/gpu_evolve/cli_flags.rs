@@ -81,6 +81,7 @@ pub const FLAGS: &[Flag] = &[
     flag("--silence-channels", &[], VALUE, "sensory channels read as 0 by the brain, up to two lo-hi ranges (end exclusive), e.g. 0-16,128-160 = retina pools + HD retina"),
     flag("--school-retain-skills", &[], VALUE, "reserve 1..16 offspring slots for proven archived skills; fresh school bench only"),
     flag("--driving-diagnostics", &[], SWITCH, "record contacts and selected sensory/brain snapshots"),
+    flag("--shadow-host-check", &[], SWITCH, "gputick: recompute life, impact and the post-tick chain on the host and exit on any bit difference"),
     flag("--slow-kinematics", &[], VALUE, "slow-brain input mapping: canonical (default) | legacy"),
     flag("--wall-probes", &[], VALUE, "CPU wall-distance sampling: continuous (default) | legacy"),
     flag("--vision-being", &[], VALUE, "being index for sensory/brain snapshots (default 0)"),

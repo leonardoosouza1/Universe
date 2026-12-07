@@ -75,11 +75,11 @@ struct BodyOut {
     hole_cooldown: u32,
     cur: f32,
     avanco: f32,
+    dano_d4: f32,             // dano before the impact pass (shadow check)
+    lap_damage_d4: f32,       // lap damage before the impact pass (shadow check)
     _p0: u32,
     _p1: u32,
     _p2: u32,
-    _p3: u32,
-    _p4: u32,
 }
 
 // Mirrors of race_action.wgsl structs (same layout, read/written here).
@@ -111,11 +111,13 @@ const BODY_CHAIN: u32 = 2u;      // alive at the chain (life > 0 after impact)
 const BODY_HOLE: u32 = 4u;       // hole contact applied
 const BODY_SECTOR: u32 = 8u;     // entered the expected sector
 const BODY_LAP: u32 = 16u;       // closed a lap
+const BODY_EDGE: u32 = 32u;      // a corrected division/sqrt left its proven range (L1)
 
 // f64 per being: stride F64_STRIDE, after F64_HEAD constants.
 const F64_HEAD: u32 = 8u;        // [wall_drain, stag_drain, life_cap, hole_drain, ganho, 0, 0, 0]
-const F64_STRIDE: u32 = 12u;     // [life, fuel, ec, prog_acum, best, collision_energy,
-                                 //  life_after_tick, fuel_after_tick, fuel_capacity, 0, 0, 0]
+const F64_STRIDE: u32 = 16u;     // [life, fuel, ec, prog_acum, best, collision_energy,
+                                 //  life_after_tick, fuel_after_tick, fuel_capacity, (9-11 S5),
+                                 //  life_after_loop, fuel_after_loop, 0, 0]
 
 @group(0) @binding(0) var<uniform> p: BodyParams;
 @group(0) @binding(1) var<storage, read> race_in: array<RaceIn>;
@@ -180,22 +182,32 @@ fn down32(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) - 1u); }
 fn even32(x: f32) -> bool { return (bitcast<u32>(x) & 1u) == 0u; }
 
 // Correctly rounded |a| / b for finite a, finite b > 0 (round to nearest, ties to even).
+// gputick S4b (review L1): set when a corrected division/sqrt leaves the range where the
+// correction is proven (f64 estimate below 2^-126 or above f32::MAX, or the loop did not
+// settle). `race_post` reports it per car; the host aborts the run.
+var<private> numeric_edge: bool = false;
+
 fn div_pos(a: f32, b: f32) -> f32 {
     let A = f64(a);
     let B = f64(b);
-    var q = f32(A / B);
+    let qd = A / B;
+    if (qd < 1.1754943508222875e-38lf || qd > 3.4028234663852886e38lf) { numeric_edge = true; }
+    var q = f32(qd);
     if (q == 0.0) { return q; }
+    var settled = false;
     for (var k = 0u; k < 4u; k = k + 1u) {
         let mh = (f64(q) + f64(up32(q))) * 0.5lf;     // exact: two adjacent f32
         let ph = mh * B;                               // exact: 25 × 24 bits
         if (A > ph) { q = up32(q); continue; }
-        if (A == ph) { if (!even32(q)) { q = up32(q); } break; }
+        if (A == ph) { if (!even32(q)) { q = up32(q); } settled = true; break; }
         let ml = (f64(q) + f64(down32(q))) * 0.5lf;
         let pl = ml * B;
         if (A < pl) { q = down32(q); continue; }
-        if (A == pl) { if (!even32(q)) { q = down32(q); } break; }
+        if (A == pl) { if (!even32(q)) { q = down32(q); } settled = true; break; }
+        settled = true;
         break;
     }
+    if (!settled) { numeric_edge = true; }
     return q;
 }
 // Rust `a / b` for finite a, finite b > 0.
@@ -208,18 +220,23 @@ fn div_rn(a: f32, b: f32) -> f32 {
 fn sqrt_rn(x: f32) -> f32 {
     if (x == 0.0) { return x; }
     let X = f64(x);
-    var s = f32(sqrt(X));
+    let sd = sqrt(X);
+    if (sd < 1.1754943508222875e-38lf || sd > 3.4028234663852886e38lf) { numeric_edge = true; }
+    var s = f32(sd);
+    var settled = false;
     for (var k = 0u; k < 4u; k = k + 1u) {
         let mh = (f64(s) + f64(up32(s))) * 0.5lf;     // 25 bits: square exact in f64
         let ph = mh * mh;
         if (X > ph) { s = up32(s); continue; }
-        if (X == ph) { if (!even32(s)) { s = up32(s); } break; }
+        if (X == ph) { if (!even32(s)) { s = up32(s); } settled = true; break; }
         let ml = (f64(s) + f64(down32(s))) * 0.5lf;
         let pl = ml * ml;
         if (X < pl) { s = down32(s); continue; }
-        if (X == pl) { if (!even32(s)) { s = down32(s); } break; }
+        if (X == pl) { if (!even32(s)) { s = down32(s); } settled = true; break; }
+        settled = true;
         break;
     }
+    if (!settled) { numeric_edge = true; }
     return s;
 }
 // Rust `f32::round`: half away from zero.
@@ -315,7 +332,7 @@ fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.fuel_on != 0u && fuel > 0.0lf) {
         let thr = f64(abs(bitcast<f32>(phys_in[i * p.phys_stride_words + p.off_throttle])));
         let ec = f64s[fb + 2u];
-        fuel = fuel - (0.002lf + nf64(nf64(thr * thr) * 0.004lf * ec)) / 64.0lf;
+        fuel = fuel - (0.002lf + nf64(nf64(thr * thr) * 0.004lf * ec)) * 0.015625lf;
         if (fuel <= 0.0lf) {
             life = 0.0lf;
             bits = bits | LIFE_DRY;
@@ -331,6 +348,8 @@ fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
     race_state[i] = rs;
     f64s[fb] = life;
     f64s[fb + 1u] = fuel;
+    f64s[fb + 12u] = life;
+    f64s[fb + 13u] = fuel;
 }
 
 // Rust `survival::impact_damage`.
@@ -348,6 +367,8 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= p.n_beings) { return; }
     let bi = body_in[i];
     var o = race_out[i];
+    let dano_d4 = o.dano;
+    let lapd_d4 = o.lap_damage;
     let fb = F64_HEAD + i * F64_STRIDE;
     var life = f64s[fb];
     var fuel = f64s[fb + 1u];
@@ -370,6 +391,8 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     f64s[fb + 6u] = life;
     f64s[fb + 7u] = fuel;
     var bo: BodyOut;
+    bo.dano_d4 = dano_d4;
+    bo.lap_damage_d4 = lapd_d4;
     bo.setor = 0u;
     bo.checkpoint = bi.checkpoint;
     bo.voltas = bi.voltas;
@@ -422,9 +445,8 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
             cp = cp + 1u;
             flags = flags | BODY_SECTOR;
             bo.setor = setor;
-            if (p.fuel_on != 0u && p.setor_paga != 0u) {
-                fuel = f64s[fb + 8u];
-            }
+            // Sector-pays refuel is unreachable in this tree (`setor_paga` is always false
+            // in main.rs); the host asserts it before requesting the chain (S4b).
             if (cp % tot1 == 0u) {
                 bo.voltas = bo.voltas + 1u;
                 flags = flags | BODY_LAP;
@@ -452,6 +474,7 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
             life = rmin64(life + nf64(earned), f64s[2]);
         }
     }
+    if (numeric_edge) { flags = flags | BODY_EDGE; }
     bo.flags = flags;
     body_out[i] = bo;
     race_out[i] = o;

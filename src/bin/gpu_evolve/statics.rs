@@ -670,3 +670,12 @@ pub fn fly_reflex_throttle_is_none() -> bool {
 pub fn sector_of(progress_m: f32, lap_dist_m: f32) -> u32 {
     ((progress_m / lap_dist_m.max(1.0)) * N_CHECKPOINTS as f32) as u32
 }
+
+/// gputick S4b (review M1): `--shadow-host-check` also runs the host life loop, impact block
+/// and post-tick chain on copies during fused ticks and compares bit for bit with the GPU;
+/// any mismatch exits(1) naming car, tick and quantity. Off by default (no behaviour change).
+pub static SHADOW_HOST_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub fn shadow_host_check() -> bool {
+    SHADOW_HOST_CHECK.load(Ordering::Relaxed)
+}
