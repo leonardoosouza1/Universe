@@ -1,0 +1,72 @@
+/* User-facing text of the visor panel, in Portuguese by the owner's request (he reads the
+   replay pages; code, identifiers and logs stay English). Every string the panel shows
+   lives here so observation.js carries no prose. */
+/* check-language: off */
+(function (root) {
+  "use strict";
+  const T = {
+    material: { 0: "grama", 1: "asfalto", 2: "parede", 3: "buraco", 4: "outro carro" },
+    materialUnknown: (m) => `material ${m}`,
+    pixel: (row, col, name, metres, angle) => `linha ${row} · coluna ${col} · ${name} a ${metres} m${angle === null ? "" : ` · ${angle}°`}`,
+    nothingWithin60: "nada até 60 m", yes: "sim", no: "não",
+    panelLabel: "Visão, sensores e cérebro do carro observado",
+    title: (being) => `Visor do carro ${being}`,
+    legendButton: "Legenda",
+    legend: [
+      ["O que a visão vê", "a imagem que o olho do carro capta: cada quadradinho é um raio; a cor diz no que ele bateu e o brilho diz quão perto está (mais claro = mais perto)."],
+      ["Leque no mapa", "os mesmos raios desenhados na pista a partir do carro, para ver até onde o olho alcança; os três tracejados são as sondas de parede com a distância em metros."],
+      ["Sensores", "os 192 números que entram no cérebro, agrupados por tipo; laranja = positivo, azul = negativo, mais forte = maior; passe o mouse para ver o nome e o valor."],
+      ["Cérebro", "o caminho da informação: sensores → camadas internas → os três comandos; cada faixa é uma camada e cada célula é um neurônio."],
+      ["Comandos", "o que o cérebro pediu e o que sobrou depois de cada ajuste do carro (teto da saída, modulação, alisamento do volante) até o que foi aplicado nas rodas."],
+      ["Faixa do tempo", "velocidade, parede à frente e freio ao longo da corrida; marcas vermelhas = encostou na parede; clique para pular para aquele momento."],
+    ],
+    cadence: (being, every, ms) => `Os dados detalhados são do carro ${being}, gravados a cada ${every} ticks (${ms} ms). Entre duas gravações o painel mostra a última, com a idade indicada no topo — nada é interpolado.`,
+    visionTitle: "O que a visão vê",
+    visionSub: "Olho a 0,4 m acima do corpo · 120° de abertura · 14 linhas × 126 colunas. Linha de cima = mais longe; linha de baixo = mais perto do carro.",
+    axis: ["← esquerda no mapa (−60°)", "frente (0°)", "direita no mapa (+60°) →"],
+    retinaHoverIdle: "Passe o mouse sobre a imagem para ver distância e material de cada raio.",
+    retinaOutside: "Ângulo fora do que o olho cobre.",
+    fovea: "A linha de cima é o olho central (mais detalhe no meio); aqui ela é redesenhada no mesmo ângulo das outras linhas usando o raio gravado mais próximo.",
+    distLabel: (m) => (m === 80 ? "80 m ou mais" : `${m} m`),
+    sensorsTitle: "Sensores — os 192 números que o cérebro recebe",
+    sensorsHoverIdle: "Passe o mouse sobre uma célula para ver o nome do sensor e o valor.",
+    sensorsNote: "Sensores cujo significado não foi conferido no código aparecem só como “canal N”. Esquerda/direita são como aparecem no mapa.",
+    sensorHover: (i, t) => `canal ${i} · ${t.name} · código ${t.code}${t.real ? ` → ${t.real}` : ""}${t.hint ? ` · ${t.hint}` : ""}`,
+    brainTitle: "Cérebro — da entrada aos comandos",
+    brainHoverIdle: "Passe o mouse sobre uma faixa para ver cada neurônio.",
+    brainHover: (label, i, approx, value, note) => `${label} · neurônio ${i} · ${approx ? "≈ " : ""}${value}${note}`,
+    motorTitle: "Comandos: o que o cérebro pediu → o que chegou às rodas",
+    stripLegend: { speed: "velocidade", front: "parede à frente (0–50 m)", brake: "freio", contact: "encostou na parede" },
+    stripHover: (t, kmh, front, brake) => `tick ${t} · ${kmh} km/h · parede à frente ${front} m · freio ${brake} — clique para ir`,
+    stage: {
+      wave: "sensores (entrada)", cfc_state: "memória sensorial (antes da camada 1)", l1_matmul: "camada 1 — soma das entradas",
+      l1_effective: "camada 1 — depois de memória e limiar", l1_to_l2: "camada 1 → camada 2 (código)",
+      l2_matmul: "camada 2 — soma", l2_effective: "camada 2 — efetiva", l2_adapted: "camada 2 — normalizada",
+      bypass_adapted: "atalho (metade da camada 1 direto à saída)", final_intent: "saída do cérebro (0–2 = acelerador, volante, freio)",
+      final3: "saída do cérebro (acelerador, volante, freio)", l2_std: "espalhamento da camada 2",
+    },
+    waveNote: " (código/127)", scaleNote: (s) => ` (escala da faixa ±${s})`,
+    notRecorded: "não gravado", alwaysZero: "gravado, mas sempre zero nesta corrida",
+    layerLiquid: (lo, hi) => `camada líquida (τ ${lo}–${hi} ticks)`, layerStatic: "camada fixa",
+    layerMissing: "atividade NÃO gravada nesta corrida — o gravador só copia as camadas do cérebro antigo",
+    modularKind: (inputs, chain, genome) => `Cérebro modular (${inputs} entradas → ${chain} → 3 comandos), lido do genoma ${genome}.`,
+    modularLiquid: (w, lo, hi) => `camada líquida de ${w} neurônios, memória de ${lo}–${hi} ticks`,
+    modularStatic: (w) => `camada fixa de ${w}`, modularDirect: "direto",
+    modularQuiet: (n) => ` As ${n} camadas do cérebro antigo aparecem na gravação mas valem sempre zero (este cérebro não as usa); por isso não são desenhadas.`,
+    nativeKind: (genome) => `Cérebro antigo (memória sensorial → camada 1 → camada 2 → saída), genoma ${genome}.`,
+    unknownKind: (why) => `Tipo de cérebro não identificado: ${why || "sem genoma"}.`,
+    motorNames: ["acelerador", "volante", "freio"],
+    steps: ["o cérebro pediu", "depois do teto (curva de saída)", "depois da modulação lenta", "depois do alisamento", "aplicado nas rodas"],
+    override: { none: "nenhum", damage: "dano reduz os comandos", reverse: "ré automática", post_reverse_lockout: "trava após a ré", phantom_pilot: "piloto fantasma", sensor_pilot: "piloto de sensores", steer_scale: "escala do volante", fixed_steer: "volante fixo", fixed_throttle: "acelerador fixo", dead_body: "carro morto" },
+    brake: { none: "freio passou", nonpositive_after_modulation: "freio zerado: pedido ≤ 0 depois da modulação", low_speed_gate: "freio cortado: velocidade baixa", throttle_cancellation: "freio cancelado pelo acelerador", reverse_override: "freio trocado pela ré" },
+    motorNote: (override, brake, head) => `Ajuste final: ${override}. Freio: ${brake}. Curva de saída: ${head === "spline" ? "curva herdada (pode limitar o máximo)" : head}. Volante: + vira para a direita no mapa. Só o volante tem alisamento (—).`,
+    motorFinal: (values) => ` Comando final antes da física: ${values}.`,
+    motorMissing: "Rastro dos comandos não gravado nesta amostra.",
+    probes: ["parede à frente (sonda)", "parede à esquerda no mapa", "parede à direita no mapa", "parede à frente (o que o cérebro recebe, canal 82, até 30 m)"],
+    probeTag: { front: "frente", left: "dir.", right: "esq." },
+    stampNone: (tick, first) => `tick ${tick}: ainda sem gravação (a primeira é no tick ${first})`,
+    stamp: (sampleTick, age, ms, other, being) => `mostrando a gravação do tick ${sampleTick} · ${age === 0 ? "agora" : `${age} ticks atrás (${ms} ms)`}${other ? ` · atenção: o carro selecionado no mapa não é o ${being}` : ""}`,
+  };
+  root.VISOR_TEXT = T;
+})(typeof window !== "undefined" ? window : globalThis);
+/* check-language: on */
