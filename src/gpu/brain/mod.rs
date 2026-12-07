@@ -170,7 +170,7 @@ pub const NEURON_MEM_PER_BEING: usize = L1_NEURONS + L2_NEURONS; // 144
 const FATIGUE_PER_BEING: usize = L1_NEURONS * 2; // 192
 
 /// Width of `final_intent` (96 slots, `engine.rs:472`).
-const INTENT_DIM: usize = L1_NEURONS; // 96
+pub const INTENT_DIM: usize = L1_NEURONS; // 96
 
 // ── #[repr(C)] STRUCT FOR THE UNIFORM ────────────────────────────────────────
 

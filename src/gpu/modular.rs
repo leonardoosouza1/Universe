@@ -829,6 +829,11 @@ impl ModularGpu {
         enc.copy_buffer_to_buffer(&self.buf_out, 0, &self.buf_readback, 0, (n * 16) as u64);
     }
 
+    /// gputick S3: resident motor output (4 f32 per car, `[throttle, steer, brake, _]`).
+    pub fn out_buffer(&self) -> &wgpu::Buffer {
+        &self.buf_out
+    }
+
     pub fn request_read(&self, n: usize) -> Option<crate::gpu::readback::ReadbackTicket> {
         let n = n.min(self.capacity);
         (n > 0).then(|| crate::gpu::readback::ReadbackTicket::request(&self.buf_readback, (n * 16) as u64))

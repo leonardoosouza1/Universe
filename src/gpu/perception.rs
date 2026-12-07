@@ -1310,6 +1310,11 @@ impl PerceptionGpu {
 
     /// Enables/disables the wave copy into `buf_readback` at the end of the chain.
     /// Only `read_after_submit` maps that buffer.
+    /// gputick S3: the slot-7 mirror (`memory0`), written by the race action pass.
+    pub fn mem0_buffer(&self) -> &wgpu::Buffer {
+        &self.buf_mem0
+    }
+
     pub fn set_wave_readback(&self, on: bool) {
         self.wave_readback
             .store(on, std::sync::atomic::Ordering::Relaxed);

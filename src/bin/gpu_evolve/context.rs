@@ -85,6 +85,8 @@ pub struct GpuCtx {
     pub buf_retina_out: wgpu::Buffer,
     /// gputick S1: (retina params bytes, bind group) reused while the params repeat.
     pub retina_bg_cache: Option<(Vec<u8>, wgpu::BindGroup)>,
+    /// gputick S3: GPU action stage of the fused legacy tick (created on first use).
+    pub race: Option<universe::gpu::race_action::RaceActionGpu>,
     pub grid_size: u32,
     pub cell_size: f32,
     pub percept: PerceptionGpu,
@@ -756,6 +758,7 @@ impl GpuCtx {
             slow_samples: Vec::new(),
             last_intents: Vec::new(),
             retina_bg_cache: None,
+            race: None,
             brain_skip: 1,
             brain_control_direct: false,
             modular: None,
@@ -931,6 +934,442 @@ impl GpuCtx {
         b
     }
 
+    /// gputick S3: records the action stage and the physics into the tick encoder,
+    /// submits ONCE, maps ONE buffer and applies the results on the host in the same
+    /// order as the two-submission path (reverse → life loop → command side effects →
+    /// prev_steer/stagnation → physics commit → yaw).
+    #[allow(clippy::too_many_arguments)]
+    fn finish_fused_tick(
+        &mut self,
+        mut enc: wgpu::CommandEncoder,
+        states: &mut Vec<BeingState>,
+        mut phys_states: Vec<PhysicsStateGpu>,
+        n: usize,
+        dt: f32,
+        prints_this_tick: bool,
+        tick_t0: Option<std::time::Instant>,
+        t_rec_gpu: Option<std::time::Instant>,
+        mut cpu_phases: Vec<(&'static str, f32)>,
+    ) -> bool {
+        use universe::gpu::physics::PhysicsOutputGpu;
+        use universe::gpu::race_action::{RACE_OUT_ALIVE, RACE_OUT_DAMAGE, RaceBindings, RaceOut};
+        use universe::gpu::retina_digest::EXTRA_OUT_STRIDE;
+        let legacy_slow = self.modular.is_none();
+
+        // ── action stage (after brain/slow/digest, before physics kernel A) ──
+        let t_act = if prints_this_tick {
+            self.timer
+                .as_mut()
+                .and_then(|t| t.mark_begin(&mut enc, "race.action"))
+        } else {
+            None
+        };
+        {
+            let bindings = RaceBindings {
+                intents: if let Some(m) = self.modular.as_ref() {
+                    m.out_buffer()
+                } else {
+                    self.brain.buf_intent()
+                },
+                slow_out: self.slow.output_buffer(),
+                digest: self.retina_digest.extra_out_buffer(),
+                phys_in: self.phys_gpu.input_buffer(),
+                mem0: self.percept.mem0_buffer(),
+                temporal: self.percept.temporal_buffer(),
+            };
+            self.race
+                .as_mut()
+                .unwrap()
+                .encode_action(&mut enc, n, &bindings);
+        }
+        if let Some(t) = self.timer.as_mut() {
+            t.mark_end(&mut enc, t_act);
+        }
+        // ── physics A/B/C in the same encoder ──
+        let t_phys = if prints_this_tick {
+            self.timer
+                .as_mut()
+                .and_then(|t| t.mark_begin(&mut enc, "physics"))
+        } else {
+            None
+        };
+        if self
+            .phys_gpu
+            .encode_step(&mut enc, self.phys_gpu.input_buffer(), n)
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(t) = self.timer.as_mut() {
+            t.mark_end(&mut enc, t_phys);
+        }
+        if prints_this_tick {
+            if let Some(t) = self.timer.as_mut() {
+                t.resolve(&mut enc);
+            }
+        }
+        // ── ONE readback: physics output | digest | action results | slow output ──
+        let sz_phys = (n * std::mem::size_of::<PhysicsOutputGpu>()) as u64;
+        let sz_dig = (n * EXTRA_OUT_STRIDE * 4) as u64;
+        let sz_out = (n * std::mem::size_of::<RaceOut>()) as u64;
+        let sz_slow = if legacy_slow { (n * 3 * 4) as u64 } else { 0 };
+        let (o_dig, o_out, o_slow) = (sz_phys, sz_phys + sz_dig, sz_phys + sz_dig + sz_out);
+        let total = o_slow + sz_slow;
+        {
+            let race = self.race.as_ref().unwrap();
+            let rb = &race.buf_readback;
+            enc.copy_buffer_to_buffer(self.phys_gpu.output_buffer(), 0, rb, 0, sz_phys);
+            enc.copy_buffer_to_buffer(self.retina_digest.extra_out_buffer(), 0, rb, o_dig, sz_dig);
+            enc.copy_buffer_to_buffer(race.out_buffer(), 0, rb, o_out, sz_out);
+            if sz_slow > 0 {
+                enc.copy_buffer_to_buffer(self.slow.output_buffer(), 0, rb, o_slow, sz_slow);
+            }
+        }
+        if let Some(t) = t_rec_gpu {
+            cpu_phases.push(("rec.gpu_record", t.elapsed().as_secs_f32() * 1000.0));
+        }
+        if let (Some(t0), true) = (tick_t0, prints_this_tick) {
+            cpu_phases.push(("cpu.record", t0.elapsed().as_secs_f32() * 1000.0));
+        }
+        self.queue.submit(Some(enc.finish()));
+        let words: Vec<u32> = {
+            let rb = &self.race.as_ref().unwrap().buf_readback;
+            let ticket = universe::gpu::readback::ReadbackTicket::request(rb, total);
+            let t_poll = prints_this_tick.then(std::time::Instant::now);
+            self.device.poll(wgpu::Maintain::Wait);
+            if let Some(t) = t_poll {
+                cpu_phases.push(("cpu.poll", t.elapsed().as_secs_f32() * 1000.0));
+            }
+            if !ticket.is_ready() {
+                eprintln!("[race-fused] readback mapping failed; invalidating the run");
+                return false;
+            }
+            let slice = rb.slice(0..total);
+            let data = slice.get_mapped_range();
+            let v: Vec<u32> = bytemuck::pod_collect_to_vec(&data[..]);
+            drop(data);
+            rb.unmap();
+            v
+        };
+        let mut total_gpu_ms: f32 = 0.0;
+        if prints_this_tick && self.timer.is_none() {
+            println!("  [perfil] no GpuTimer on this device (TIMESTAMP_QUERY not granted)");
+        }
+        if let Some(t) = self.timer.as_ref() {
+            if prints_this_tick {
+                let period = self.queue.get_timestamp_period();
+                let rows = t.read_ms(&self.device, period);
+                if rows.is_empty() {
+                    println!("  [perfil] no GPU-timed labels this tick (see stderr for why)");
+                } else {
+                    let soma: f32 = rows.iter().map(|(_, ms)| ms).sum();
+                    for (label, ms) in &rows {
+                        println!("  [perfil] {label:<22} {ms:8.4} ms");
+                    }
+                    println!(
+                        "  [perfil] {:<22} {soma:8.4} ms (sum of GPU kernels)",
+                        "TOTAL"
+                    );
+                    total_gpu_ms = soma;
+                }
+            }
+        }
+        let t_host = prints_this_tick.then(std::time::Instant::now);
+        let w = |b: u64| (b / 4) as usize;
+        let outs: &[PhysicsOutputGpu] = bytemuck::cast_slice(&words[..w(o_dig)]);
+        let digest: &[f32] = bytemuck::cast_slice(&words[w(o_dig)..w(o_out)]);
+        let race: &[RaceOut] = bytemuck::cast_slice(&words[w(o_out)..w(o_slow)]);
+        let slow_raw: &[f32] = bytemuck::cast_slice(&words[w(o_slow)..w(total)]);
+
+        // 1. Reverse state machine results (ran before the life loop on the host path).
+        for i in 0..n {
+            let r = &race[i];
+            states[i].reverse_timer = r.rev_remaining;
+            states[i].post_reverse_lockout = r.rev_lockout;
+            states[i].re_falhas = r.rev_failures.min(u8::MAX as u32) as u8;
+            states[i].re_desde_saida = r.rev_since;
+            if r.rev_reset != 0 {
+                states[i].stagnation_ticks = 0;
+            }
+        }
+        // 2. Slow samples and raw motor for the replay (same sources as before).
+        if legacy_slow && self.slow_samples.len() < 20_000 {
+            for i in 0..n.min(8) {
+                self.slow_samples
+                    .push(vec![slow_raw[i * 3], slow_raw[i * 3 + 1], slow_raw[i * 3 + 2]]);
+            }
+        }
+        if self.replay_capture {
+            self.replay_raw_motor = race[..n].iter().map(|r| [r.raw0, r.raw1, r.raw2]).collect();
+        }
+        // 3. Life loop (same function as the host path) + edge rows.
+        for i in 0..n {
+            let row = &digest[i * EXTRA_OUT_STRIDE..(i + 1) * EXTRA_OUT_STRIDE];
+            let mut v = LifeView::of(&states[i]);
+            let dry = self.life_tick(
+                i,
+                row[0] < WALL_NEAR_M,
+                states[i].stagnation_ticks,
+                &states[i].phys,
+                &mut v,
+            );
+            v.store(&mut states[i]);
+            if dry {
+                self.tel_dry_beings += 1;
+                self.lap_dry[i] = true;
+            }
+            states[i].edge_row6 = row[1];
+            states[i].edge_row7 = row[2];
+        }
+        // 4. Command side effects; the alive gate used on the GPU must equal the real one.
+        for i in 0..n {
+            let r = &race[i];
+            let alive = states[i].life_left > 0.0;
+            if alive != (r.flags & RACE_OUT_ALIVE != 0) {
+                eprintln!(
+                    "[race-fused] alive gate mismatch for being {i} (host {alive}); invalidating the run"
+                );
+                return false;
+            }
+            let s = &mut phys_states[i];
+            s.throttle = r.throttle;
+            s.steer = r.steer;
+            s.brake_cmd = r.brake;
+            s.current_gear = r.gear;
+            if let Err(error) = s.validate_contract() {
+                eprintln!("[physics] rejected input slot {i}: {error}");
+                return false;
+            }
+            if alive {
+                if r.flags & RACE_OUT_DAMAGE != 0 {
+                    states[i].dano = r.dano;
+                    self.lap_damage[i] = r.lap_damage;
+                }
+                states[i].shift_cooldown = r.shift_cooldown;
+                states[i].shift_up_prev = r.shift_up_prev;
+                states[i].shift_down_prev = r.shift_down_prev;
+                let speed_now = (s.vel[0].powi(2) + s.vel[2].powi(2)).sqrt();
+                if speed_now > VEL_PICO.load(Ordering::Relaxed) {
+                    VEL_PICO.store(speed_now, Ordering::Relaxed);
+                }
+                if s.current_gear > MARCHA_PICO.load(Ordering::Relaxed) {
+                    MARCHA_PICO.store(s.current_gear, Ordering::Relaxed);
+                }
+            }
+        }
+        // 5. prev_steer and stagnation (pre-physics velocity), as on the host path.
+        for i in 0..n {
+            if states[i].reverse_timer > 0.0 {
+                states[i].prev_steer = 0.0;
+            } else {
+                states[i].prev_steer = phys_states[i].steer;
+            }
+            let speed = (phys_states[i].vel[0].powi(2) + phys_states[i].vel[2].powi(2)).sqrt();
+            if speed < 1.5 {
+                states[i].stagnation_ticks += 1;
+            } else {
+                states[i].stagnation_ticks = 0;
+            }
+        }
+        // 6. Physics output: validate all, then apply (PhysicsGpu::step contract).
+        if let Some((slot, error)) = outs[..n]
+            .iter()
+            .enumerate()
+            .find_map(|(slot, o)| o.validate_contract().err().map(|e| (slot, e)))
+        {
+            eprintln!("[physics] rejected output slot {slot}: {error}");
+            return false;
+        }
+        for i in 0..n {
+            universe::gpu::physics::apply_output(&mut phys_states[i], &outs[i]);
+        }
+        self.apply_physics_results(states, &phys_states, n, dt);
+        // memory0 was written into the slot-7 mirror by the action pass.
+        if let Some(t) = t_host {
+            cpu_phases.push(("cpu.host_after_readback", t.elapsed().as_secs_f32() * 1000.0));
+        }
+        if let Some(t0) = tick_t0 {
+            let tick_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            println!(
+                "  [perfil] {:<22} {:8.4} ms (tick wall {tick_ms:.4} - TOTAL; physics is inside TOTAL, one submit)",
+                "gaps",
+                tick_ms - total_gpu_ms
+            );
+            let somado: f32 = cpu_phases
+                .iter()
+                .filter(|(l, _)| *l != "cpu.record" && *l != "rec.cpu_prep")
+                .map(|(_, ms)| ms)
+                .sum();
+            for (label, ms) in &cpu_phases {
+                let marca = if *label == "cpu.record" {
+                    " (= rec.* above)"
+                } else if *label == "rec.cpu_prep" {
+                    " (= prep.* above)"
+                } else {
+                    ""
+                };
+                println!("  [perfil]   {label:<20} {ms:8.4} ms{marca}");
+            }
+            println!(
+                "  [perfil]   {:<20} {:8.4} ms (wall {tick_ms:.4} - phases; kernels run INSIDE cpu.poll)",
+                "cpu.unaccounted",
+                tick_ms - somado
+            );
+        }
+        true
+    }
+
+    /// Post-physics host step (moved verbatim out of `tick`, gputick S3): contact metrics
+    /// and impact damage, commit of the physics state, yaw rotation.
+    fn apply_physics_results(
+        &mut self,
+        states: &mut [BeingState],
+        phys_states: &[PhysicsStateGpu],
+        n: usize,
+        dt: f32,
+    ) {
+        for i in 0..n {
+            if self.collect_contact_metrics && self.organism.is_none() {
+                let contact = phys_states[i].contact_diagnostics();
+                states[i].collision_energy_j += f64::from(contact.energy_loss_j.max(0.0));
+                states[i].impact_count = states[i]
+                    .impact_count
+                    .saturating_add(u32::from(contact.impulse_ns > 0.0));
+
+                let damage_inc = crate::survival::impact_damage(
+                    contact.energy_loss_j,
+                    DANO_ESCALA.load(Ordering::Relaxed),
+                );
+                if damage_inc > 0.0 {
+                    let before = states[i].dano;
+                    states[i].dano = (before + damage_inc).min(1.0);
+                    self.lap_damage[i] += states[i].dano - before;
+                    if states[i].dano >= 1.0 {
+                        states[i].life_left = 0.0;
+                    }
+                }
+            }
+            states[i].phys = phys_states[i];
+            // ── Rotação de yaw: aplica av_y * dt à orientação do ser ─────────
+            // O kernel de física escreve `out.fwd = fwd` (sem rotacionar — esse
+            // passo ficava no ECS Bevy). No modo headless fazemos manualmente:
+            //   rotate_y(θ): x' = x·cos(θ) - z·sin(θ),  z' = x·sin(θ) + z·cos(θ)
+            // Convenção: av_y > 0 = rotação anti-horária vista de cima (+Y) —
+            // igual à CPU (physics.rs:760: transform.rotate_y(body.angular_velocity.y * dt)).
+            if self.organism.is_none() {
+                let theta = states[i].phys.av_y * dt;
+                let (sin_t, cos_t) = theta.sin_cos();
+                let fwd = states[i].phys.fwd;
+                let lat = states[i].phys.lat;
+                states[i].phys.fwd[0] = fwd[0] * cos_t - fwd[2] * sin_t;
+                states[i].phys.fwd[2] = fwd[0] * sin_t + fwd[2] * cos_t;
+                states[i].phys.lat[0] = lat[0] * cos_t - lat[2] * sin_t;
+                states[i].phys.lat[2] = lat[0] * sin_t + lat[2] * cos_t;
+                // Normalize to avoid accumulated numerical drift.
+                let fn_ = (states[i].phys.fwd[0].powi(2) + states[i].phys.fwd[2].powi(2))
+                    .sqrt()
+                    .max(1e-6);
+                let ln_ = (states[i].phys.lat[0].powi(2) + states[i].phys.lat[2].powi(2))
+                    .sqrt()
+                    .max(1e-6);
+                states[i].phys.fwd[0] /= fn_;
+                states[i].phys.fwd[2] /= fn_;
+                states[i].phys.lat[0] /= ln_;
+                states[i].phys.lat[2] /= ln_;
+            }
+        }
+    }
+
+    /// gputick S3: true when this tick can run as ONE submission (action stage and
+    /// physics on the GPU). Every feature that reads or overrides the command between
+    /// the brain and the physics on the host keeps the original two-submission path,
+    /// which is the same arithmetic on the CPU (no third variant exists).
+    fn fused_tick_eligible(&self) -> bool {
+        self.organism.is_none()
+            && !self.brain_control_direct
+            && self.fly.is_none()
+            && self.fly_spiking.is_none()
+            && self.driving_diagnostics.is_none()
+            && self.visual_telemetry.is_none()
+            && !AUDITAR.load(Ordering::Relaxed)
+            && self.piloto_forja.is_none()
+            && self.piloto_formula.is_none()
+            && self.mod_intent_dump.is_none()
+            && self.obs_writer.is_none()
+            && self.hip_writer.is_none()
+            && !hippocampus_active()
+            && self.wave_writer.is_none()
+            && !ATIVACAO_ON.load(Ordering::Relaxed)
+            && !(NEUROMOD_REGIOES.load(Ordering::Relaxed) && !self.gates_w.is_empty())
+            && self.brain_skip <= 1
+            && PILOTO_SENSOR.load(Ordering::Relaxed) == 0.0
+            && PILOTO_GANHO.load(Ordering::Relaxed) == 0.0
+            && !(STEER_ESCALA.load(Ordering::Relaxed) > 0.0)
+            && STEER_FIXO.load(Ordering::Relaxed) == 0.0
+            && THR_FIXO.load(Ordering::Relaxed) == 0.0
+            && self.taxi.is_none()
+    }
+
+    /// One tick of the race-v1 life loop for being `i` (organism off): wall drain,
+    /// high-RPM cost, wiring cost, sensor cost, stagnation drain, fuel, `life -= 1`.
+    ///
+    /// Moved verbatim out of `tick` (gputick S3) so the same arithmetic serves both the
+    /// real update after the readback and the speculative alive gate uploaded to the
+    /// GPU action pass. Returns true on a tank-empty crossing (caller does telemetry).
+    fn life_tick(
+        &self,
+        i: usize,
+        wall_near: bool,
+        stagnation_ticks: u32,
+        phys: &PhysicsStateGpu,
+        v: &mut LifeView,
+    ) -> bool {
+        let mut dry = false;
+        if wall_near && v.life_left > 0.0 {
+            v.wall_ticks += 1;
+            // Cost in TIME: each stuck tick consumes extra life. Avoiding the
+            // wall buys the opportunity to move, instead of fighting it.
+            v.life_left -= WALL_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
+        }
+        // PHYSICS 1 — high-RPM cost (see CUSTO_RPM doc in statics.rs).
+        let custo_rpm = CUSTO_RPM.load(Ordering::Relaxed);
+        if custo_rpm > 0.0 && v.life_left > 0.0 {
+            let rpm_frac = phys.current_rpm / phys.max_rpm.max(1.0);
+            if rpm_frac > 0.9 {
+                let excesso = ((rpm_frac - 0.9) / 0.1).min(1.5);
+                v.life_left -= (custo_rpm * excesso) as f64;
+            }
+        }
+        // E-REG1 — wiring cost (see CUSTO_FIACAO in statics.rs).
+        if !self.fiacao_custo.is_empty() && v.life_left > 0.0 {
+            v.life_left -= self.fiacao_custo[i.min(self.fiacao_custo.len() - 1)] as f64;
+        }
+        // D8 — sensory subscription (`--sensor-cost`, see statics.rs).
+        if !self.sensor_cost.is_empty() && v.life_left > 0.0 {
+            v.life_left -= self.sensor_cost[i.min(self.sensor_cost.len() - 1)] as f64;
+        }
+        // Stagnation cost (Fix 1, 2026-08-12): threshold 128 ticks = 2 s.
+        if stagnation_ticks > 128 && v.life_left > 0.0 {
+            v.life_left -= STAG_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
+        }
+        // Fuel: consumption proportional to the throttle squared (`--fuel`).
+        if FUEL_ON.load(Ordering::Relaxed) && v.fuel > 0.0 {
+            let thr = phys.throttle.abs() as f64;
+            let engine_cost = universe::gpu::body::fuel_load_scale(phys);
+            v.fuel -= (0.002 + thr * thr * 0.004 * engine_cost) / 64.0;
+            if v.fuel <= 0.0 {
+                v.life_left = 0.0;
+                // Tank-empty CROSSING (the `fuel > 0.0` guard above makes it one).
+                dry = true;
+            }
+        }
+        if v.life_left > 0.0 {
+            v.life_left -= 1.0;
+            v.ticks_alive += 1;
+        }
+        dry
+    }
+
     /// Executa um tick do laço GPU.
     /// SEM muletas: sem escape_ticks, sem throttle forçado, sem curvature governor.
     /// O cérebro decide tudo.
@@ -951,6 +1390,10 @@ impl GpuCtx {
                 .map_err(|error| eprintln!("resident tick {tick_idx}: {error}"))
                 .is_ok();
         }
+
+        // gputick S3: one submission + one readback when nothing on the host needs the
+        // command between the brain and the physics (see `fused_tick_eligible`).
+        let fused = self.fused_tick_eligible();
 
         let diagnostic_alive: Vec<bool> = if self.driving_diagnostics.is_some() {
             states.iter().map(|state| state.life_left > 0.0).collect()
@@ -1233,6 +1676,9 @@ impl GpuCtx {
         // `buf_temporal` by the scatter pass at the top of the encoder — the same bytes
         // the per-being `update_*_temporal` calls used to write.
         let mut host_slots = universe::gpu::perception::HostSlotRows::new(n);
+        // gputick S3: inputs of the GPU reverse step (the probe itself stays on the host).
+        let mut race_fwd_dist: Vec<f32> = Vec::with_capacity(n);
+        let mut race_speed: Vec<f32> = Vec::with_capacity(n);
         let tick_dists: Vec<[f32; 3]> = {
             let gs = self.grid_size_cpu as usize;
             let cs = self.cell_size_cpu;
@@ -1623,7 +2069,13 @@ impl GpuCtx {
                         crate::pilots::fan_ray_d_min(px, pz, fx, fz, &voxel_at);
                 }
 
-                if reverse_controller_v2() {
+                race_fwd_dist.push(fwd_dist);
+                race_speed.push(speed);
+                if fused {
+                    // gputick S3: the reverse state machine runs on the GPU (`race_reverse`),
+                    // which also writes temporal slot 32; the host state is updated from
+                    // the readback before the life loop, as before.
+                } else if reverse_controller_v2() {
                     let step = step_v2(
                         ReverseState {
                             remaining_s: states[i].reverse_timer,
@@ -1822,6 +2274,134 @@ impl GpuCtx {
         let t_prep_encoder_setup = prints_this_tick.then(std::time::Instant::now);
         self.percept.stage_host_slots(&self.queue, &host_slots);
         drop(host_slots);
+        // ── gputick S3: host inputs of the GPU action stage + physics records ─────
+        let mut fused_phys: Vec<PhysicsStateGpu> = Vec::new();
+        if fused {
+            use universe::gpu::race_action::{KNOTS_PER_BEING, RaceActionGpu, RaceIn, RaceParams};
+            use universe::config::iara::reverse_maneuver as revcfg;
+            if self.race.is_none() {
+                let cap = self.capacity;
+                let bytes = (cap
+                    * (std::mem::size_of::<universe::gpu::physics::PhysicsOutputGpu>()
+                        + universe::gpu::retina_digest::EXTRA_OUT_STRIDE * 4
+                        + std::mem::size_of::<universe::gpu::race_action::RaceOut>()
+                        + 3 * 4)) as u64;
+                self.race = Some(RaceActionGpu::new(
+                    self.device.clone(),
+                    self.queue.clone(),
+                    cap,
+                    bytes,
+                ));
+            }
+            let contact = self.driving_diagnostics.is_some()
+                || self.collect_contact_metrics
+                || self.brain.lifetime_enabled();
+            let mut inputs: Vec<RaceIn> = Vec::with_capacity(n);
+            let mut knots: Vec<f32> = Vec::with_capacity(n * KNOTS_PER_BEING);
+            fused_phys.reserve(n);
+            for i in 0..n {
+                let st = &states[i];
+                // Alive gate after this tick's life loop, for each value of the two GPU
+                // facts it depends on: digest wall flag and reverse stagnation reset.
+                let mut alive_mask = 0u32;
+                for near in [false, true] {
+                    for reset in [false, true] {
+                        let mut v = LifeView::of(st);
+                        let stag = if reset { 0 } else { st.stagnation_ticks };
+                        self.life_tick(i, near, stag, &st.phys, &mut v);
+                        if v.life_left > 0.0 {
+                            alive_mask |= 1u32 << ((near as u32) * 2 + reset as u32);
+                        }
+                    }
+                }
+                let rpm_frac = st.phys.current_rpm / st.phys.max_rpm.max(1.0);
+                let rpm_high = rpm_frac > 0.9;
+                let rpm_excess = if rpm_high {
+                    ((rpm_frac - 0.9) / 0.1).min(1.5)
+                } else {
+                    0.0
+                };
+                inputs.push(RaceIn {
+                    alive_mask,
+                    prev_steer: st.prev_steer,
+                    speed: race_speed[i],
+                    rpm_excess,
+                    rpm_high: rpm_high as u32,
+                    wall_close: (st.dist_wall_f.min(st.dist_wall_l.min(st.dist_wall_r)) < 3.0)
+                        as u32,
+                    dano: st.dano,
+                    shift_cooldown: st.shift_cooldown,
+                    shift_up_prev: st.shift_up_prev,
+                    shift_down_prev: st.shift_down_prev,
+                    rpm: st.phys.current_rpm,
+                    max_rpm1: st.phys.max_rpm.max(1.0),
+                    rev_remaining: st.reverse_timer,
+                    rev_lockout: st.post_reverse_lockout,
+                    rev_failures: st.re_falhas as u32,
+                    rev_since: st.re_desde_saida,
+                    fwd_dist: race_fwd_dist[i],
+                    stagnation: st.stagnation_ticks,
+                    _p0: 0,
+                    _p1: 0,
+                });
+                let head = self.per_being_heads.get(i).unwrap_or(kan_knots);
+                for row in head.iter() {
+                    knots.extend_from_slice(row);
+                }
+                let mut s = st.phys;
+                s.dt = dt;
+                if contact {
+                    s.config_flags |= universe::gpu::physics::CONTACT_DIAGNOSTICS_FLAG;
+                }
+                fused_phys.push(s);
+            }
+            let off = |field: usize| (field / 4) as u32;
+            let params = RaceParams {
+                n_beings: n as u32,
+                zero_bits: 0,
+                intent_stride: if self.modular.is_some() {
+                    4
+                } else {
+                    universe::gpu::brain::INTENT_DIM as u32
+                },
+                intent_has_shift: self.modular.is_none() as u32,
+                slow_on: (self.modular.is_none() && !slow_ablated()) as u32,
+                head_linear: motor_head_linear() as u32,
+                arb_signed: throttle_arbitration_signed() as u32,
+                reverse_v2: reverse_controller_v2() as u32,
+                gearbox_mode: CAMBIO_MODO.load(Ordering::Relaxed),
+                gear_ceiling: CAMBIO_TETO.load(Ordering::Relaxed),
+                phys_stride_words: (universe::gpu::physics::INPUT_WGSL_STRIDE / 4) as u32,
+                off_throttle: off(std::mem::offset_of!(PhysicsStateGpu, throttle)),
+                off_brake: off(std::mem::offset_of!(PhysicsStateGpu, brake_cmd)),
+                off_steer: off(std::mem::offset_of!(PhysicsStateGpu, steer)),
+                off_gear: off(std::mem::offset_of!(PhysicsStateGpu, current_gear)),
+                temporal_stride: universe::gpu::perception::TEMPORAL_STRIDE as u32,
+                dt,
+                steer_alpha: STEER_ALPHA.load(Ordering::Relaxed),
+                slow_steer_auth: SLOW_STEER_AUTH.load(Ordering::Relaxed),
+                damage_scale: DANO_ESCALA.load(Ordering::Relaxed),
+                hip_zero: 0.0,
+                wall_near_m: WALL_NEAR_M,
+                rev_trigger_dist: revcfg::TRIGGER_DIST_M,
+                rev_trigger_speed: revcfg::TRIGGER_SPEED_MAX_MS,
+                rev_min_duration: revcfg::MIN_DURATION_S,
+                rev_max_duration: revcfg::MAX_DURATION_S,
+                rev_exit_clear: revcfg::EXIT_CLEAR_M,
+                rev_post_lockout: revcfg::POST_LOCKOUT_S,
+                rev_pedal: revcfg::PEDAL,
+                rev_stag_ticks: revcfg::STAGNATION_TICKS,
+                digest_stride: universe::gpu::retina_digest::EXTRA_OUT_STRIDE as u32,
+                _pad0: 0,
+            };
+            self.race
+                .as_mut()
+                .unwrap()
+                .upload(&params, &inputs, &knots);
+            if !self.phys_gpu.write_input(&fused_phys) {
+                return false;
+            }
+        }
         // gputick S1: the wave copy into the perception staging buffer is only
         // needed on ticks where `read_after_submit` maps it.
         self.percept
@@ -1838,6 +2418,26 @@ impl GpuCtx {
         }
         // Host slots → buf_temporal, before any pass that reads the temporal state.
         self.percept.encode_host_scatter(&mut enc, &self.device, n);
+        if fused {
+            // Reverse state machine: after the scatter (it overwrites slot 32), before
+            // the temporal perception pass that reads it.
+            let bindings = universe::gpu::race_action::RaceBindings {
+                intents: if let Some(m) = self.modular.as_ref() {
+                    m.out_buffer()
+                } else {
+                    self.brain.buf_intent()
+                },
+                slow_out: self.slow.output_buffer(),
+                digest: self.retina_digest.extra_out_buffer(),
+                phys_in: self.phys_gpu.input_buffer(),
+                mem0: self.percept.mem0_buffer(),
+                temporal: self.percept.temporal_buffer(),
+            };
+            self.race
+                .as_mut()
+                .unwrap()
+                .encode_reverse(&mut enc, n, &bindings);
+        }
 
         // Retina.
         let mut pitches_arr = [[0.0f32; 4]; 4];
@@ -2186,6 +2786,20 @@ impl GpuCtx {
             t.mark_end(&mut enc, t_slow);
         }
 
+        if fused {
+            return self.finish_fused_tick(
+                enc,
+                states,
+                fused_phys,
+                n,
+                dt,
+                prints_this_tick,
+                tick_t0,
+                t_rec_gpu,
+                cpu_phases,
+            );
+        }
+
         // Resolve must be on the same encoder as the marks above (`timing.rs`), so it
         // happens right before this encoder's own submit -- gated on `prints_this_tick`
         // like every other instrumentation call above, so a non-printing tick neither
@@ -2515,76 +3129,21 @@ impl GpuCtx {
                 // em vez do comportamento. Foi o que inverteu o sinal na primeira medição
                 // (dreno maior aparecia com MAIS tempo colado).
                 if self.organism.is_none() {
-                    if min_wall_ahead < WALL_NEAR_M && states[i].life_left > 0.0 {
-                        states[i].wall_ticks += 1;
-                        // Cost in TIME: each stuck tick consumes extra life. Avoiding the
-                        // wall buys the opportunity to move, instead of fighting it.
-                        states[i].life_left -= WALL_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
-                    }
-                    // PHYSICS 1 — high-RPM cost (see CUSTO_RPM doc in statics.rs): above
-                    // 90% of the rev range, each tick burns life proportional to the excess.
-                    // Gives the gear a REASON beyond speed: revving less = living longer.
-                    let custo_rpm = CUSTO_RPM.load(Ordering::Relaxed);
-                    if custo_rpm > 0.0 && states[i].life_left > 0.0 {
-                        let rpm_frac = states[i].phys.current_rpm / states[i].phys.max_rpm.max(1.0);
-                        if rpm_frac > 0.9 {
-                            let excesso = ((rpm_frac - 0.9) / 0.1).min(1.5);
-                            states[i].life_left -= (custo_rpm * excesso) as f64;
-                        }
-                    }
-                    // E-REG1 — wiring cost (see CUSTO_FIACAO in statics.rs): constant
-                    // drain per tick proportional to the being's genome "long" wire.
-                    if !self.fiacao_custo.is_empty() && states[i].life_left > 0.0 {
-                        states[i].life_left -=
-                            self.fiacao_custo[i.min(self.fiacao_custo.len() - 1)] as f64;
-                    }
-                    // D8 — sensory subscription (`--sensor-cost`, see statics.rs).
-                    //
-                    // Same shape and same site as the wiring cost above, and deliberately
-                    // so: both are per-being constants for the whole generation because the
-                    // weights are, both are paid in LIFE (crossed currency — perception
-                    // protects the fitness, so it must not be charged in fitness), and both
-                    // are recomputed by `main()` where the genomes live. What differs is the
-                    // statistic: this one is a per-FAMILY sum, so pruning one family removes
-                    // a whole term instead of nudging a mean over 18 432 weights whose
-                    // inter-individual variance the CLT drives to zero (E-REG1's negative).
-                    if !self.sensor_cost.is_empty() && states[i].life_left > 0.0 {
-                        states[i].life_left -=
-                            self.sensor_cost[i.min(self.sensor_cost.len() - 1)] as f64;
-                    }
-                    // Stagnation cost: stopping without advancing BURNS LIFE (Fix 1, 2026-08-12).
-                    // Measured symptom: being stops at 272 m with life=3010 ticks and stays STATIC
-                    // until hp=0 (tick 4020), without trying to get out. With life-earn, stopping
-                    // is free because the life accumulated while moving is spent only 1/tick — the
-                    // being has 47 s of "slack". This drain makes paralysis fatal and forces the
-                    // brain to keep trying. Threshold 128 ticks = 2 s: avoids penalizing whoever
-                    // merely reduces speed in a curve (those have stagnation=0 since speed≥1.5
-                    // m/s). Analogous to wall_drain.
-                    if states[i].stagnation_ticks > 128 && states[i].life_left > 0.0 {
-                        states[i].life_left -= STAG_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
-                    }
-                    // Fuel: consumption proportional to the throttle squared, like in the
-                    // branches that did laps. Only bites when enabled (`--fuel`).
-                    if FUEL_ON.load(Ordering::Relaxed) && states[i].fuel > 0.0 {
-                        let thr = states[i].phys.throttle.abs() as f64;
-                        let engine_cost = universe::gpu::body::fuel_load_scale(&states[i].phys);
-                        states[i].fuel -= (0.002 + thr * thr * 0.004 * engine_cost) / 64.0;
-                        if states[i].fuel <= 0.0 {
-                            states[i].life_left = 0.0;
-                            // `[recurso]` telemetry: tank-empty CROSSINGS, not ticks spent
-                            // empty (the `fuel > 0.0` guard above is what makes it a
-                            // crossing). In practice that is once per being per generation,
-                            // because running dry sets `life_left = 0` and a dead being
-                            // neither reaches a checkpoint (sector refill) nor drains a
-                            // station (`alive: false` in the `BeingFuel` built above). If a
-                            // future refill path breaks that, the label has to change too.
-                            self.tel_dry_beings += 1;
-                            self.lap_dry[i] = true; // C0: same crossing, per lap
-                        }
-                    }
-                    if states[i].life_left > 0.0 {
-                        states[i].life_left -= 1.0;
-                        states[i].ticks_alive += 1;
+                    // Body moved verbatim into `life_tick` (gputick S3 uses the same
+                    // function to precompute the alive gate for the GPU action pass).
+                    let mut v = LifeView::of(&states[i]);
+                    let dry = self.life_tick(
+                        i,
+                        min_wall_ahead < WALL_NEAR_M,
+                        states[i].stagnation_ticks,
+                        &states[i].phys,
+                        &mut v,
+                    );
+                    v.store(&mut states[i]);
+                    if dry {
+                        // `[recurso]` telemetry: tank-empty CROSSINGS (see `life_tick`).
+                        self.tel_dry_beings += 1;
+                        self.lap_dry[i] = true; // C0: same crossing, per lap
                     }
                 } else if states[i].life_left > 0.0 {
                     states[i].ticks_alive += 1;
@@ -3292,56 +3851,8 @@ impl GpuCtx {
         if !ok {
             return false;
         }
-        for i in 0..n {
-            if self.collect_contact_metrics && self.organism.is_none() {
-                let contact = phys_states[i].contact_diagnostics();
-                states[i].collision_energy_j += f64::from(contact.energy_loss_j.max(0.0));
-                states[i].impact_count = states[i]
-                    .impact_count
-                    .saturating_add(u32::from(contact.impulse_ns > 0.0));
-
-                let damage_inc = crate::survival::impact_damage(
-                    contact.energy_loss_j,
-                    DANO_ESCALA.load(Ordering::Relaxed),
-                );
-                if damage_inc > 0.0 {
-                    let before = states[i].dano;
-                    states[i].dano = (before + damage_inc).min(1.0);
-                    self.lap_damage[i] += states[i].dano - before;
-                    if states[i].dano >= 1.0 {
-                        states[i].life_left = 0.0;
-                    }
-                }
-            }
-            states[i].phys = phys_states[i];
-            // ── Rotação de yaw: aplica av_y * dt à orientação do ser ─────────
-            // O kernel de física escreve `out.fwd = fwd` (sem rotacionar — esse
-            // passo ficava no ECS Bevy). No modo headless fazemos manualmente:
-            //   rotate_y(θ): x' = x·cos(θ) - z·sin(θ),  z' = x·sin(θ) + z·cos(θ)
-            // Convenção: av_y > 0 = rotação anti-horária vista de cima (+Y) —
-            // igual à CPU (physics.rs:760: transform.rotate_y(body.angular_velocity.y * dt)).
-            if self.organism.is_none() {
-                let theta = states[i].phys.av_y * dt;
-                let (sin_t, cos_t) = theta.sin_cos();
-                let fwd = states[i].phys.fwd;
-                let lat = states[i].phys.lat;
-                states[i].phys.fwd[0] = fwd[0] * cos_t - fwd[2] * sin_t;
-                states[i].phys.fwd[2] = fwd[0] * sin_t + fwd[2] * cos_t;
-                states[i].phys.lat[0] = lat[0] * cos_t - lat[2] * sin_t;
-                states[i].phys.lat[2] = lat[0] * sin_t + lat[2] * cos_t;
-                // Normalize to avoid accumulated numerical drift.
-                let fn_ = (states[i].phys.fwd[0].powi(2) + states[i].phys.fwd[2].powi(2))
-                    .sqrt()
-                    .max(1e-6);
-                let ln_ = (states[i].phys.lat[0].powi(2) + states[i].phys.lat[2].powi(2))
-                    .sqrt()
-                    .max(1e-6);
-                states[i].phys.fwd[0] /= fn_;
-                states[i].phys.fwd[2] /= fn_;
-                states[i].phys.lat[0] /= ln_;
-                states[i].phys.lat[2] /= ln_;
-            }
-        }
+        // Body moved into `apply_physics_results` (gputick S3 calls the same code).
+        self.apply_physics_results(states, &phys_states, n, dt);
 
         if self.organism.is_some() && (diagnostic_sample || tick_idx % 64 == 0) {
             if let Err(error) = self.sample_organism(states) {
@@ -3751,5 +4262,32 @@ mod hostile_world_tests {
             );
             prev = swing;
         }
+    }
+}
+
+/// The four `BeingState` fields the life loop writes (gputick S3: lets the alive gate be
+/// computed speculatively without touching the real state).
+#[derive(Clone, Copy)]
+pub(crate) struct LifeView {
+    life_left: f64,
+    fuel: f64,
+    wall_ticks: u32,
+    ticks_alive: u32,
+}
+
+impl LifeView {
+    fn of(s: &BeingState) -> Self {
+        Self {
+            life_left: s.life_left,
+            fuel: s.fuel,
+            wall_ticks: s.wall_ticks,
+            ticks_alive: s.ticks_alive,
+        }
+    }
+    fn store(self, s: &mut BeingState) {
+        s.life_left = self.life_left;
+        s.fuel = self.fuel;
+        s.wall_ticks = self.wall_ticks;
+        s.ticks_alive = self.ticks_alive;
     }
 }

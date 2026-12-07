@@ -904,6 +904,20 @@ impl PhysicsGpu {
             .write_buffer(&self.buf_hmap, 0, bytemuck::cast_slice(hmap));
     }
 
+    /// gputick S3: uploads the input records with ONE `write_buffer` and no validation;
+    /// the caller validates the final records after the GPU action pass filled the
+    /// command fields (the fused race tick).
+    pub fn write_input(&self, state: &[PhysicsStateGpu]) -> bool {
+        if state.len() > self.capacity {
+            return false;
+        }
+        if !state.is_empty() {
+            self.queue
+                .write_buffer(&self.buf_input, 0, &serialize_input(state));
+        }
+        true
+    }
+
     /// Resident 368-byte-stride input storage. Initialize once with `upload_resident_state`,
     /// then let GPU adapters update this buffer between dispatches.
     pub fn input_buffer(&self) -> &wgpu::Buffer {
@@ -1425,7 +1439,7 @@ impl PhysicsGpu {
 }
 
 /// Applies the Kernel B output back onto the PhysicsStateGpu.
-fn apply_output(e: &mut PhysicsStateGpu, s: &PhysicsOutputGpu) {
+pub fn apply_output(e: &mut PhysicsStateGpu, s: &PhysicsOutputGpu) {
     e.vel = s.vel;
     e.av_y = s.av_y;
     e.pos = s.pos;

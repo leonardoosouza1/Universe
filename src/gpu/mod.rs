@@ -63,6 +63,7 @@ pub mod modular;
 pub mod hippocampus;
 pub mod perception;
 pub mod physics;
+pub mod race_action;
 pub mod readback;
 pub mod retina_digest;
 pub mod retina_metrics;

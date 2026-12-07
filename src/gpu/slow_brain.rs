@@ -477,6 +477,11 @@ impl SlowBrainGpu {
     // ── OUTPUT READ ────────────────────────────────────────────────────────────
 
     /// Starts mapping the slow-brain staging buffer.
+    /// gputick S3: resident slow output (`OUTPUT_DIM` f32 per being).
+    pub fn output_buffer(&self) -> &wgpu::Buffer {
+        &self.buf_output
+    }
+
     pub fn request_output_read(
         &self,
         n_beings: usize,

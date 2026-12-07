@@ -290,6 +290,11 @@ impl RetinaDigestGpu {
     }
 
     /// Starts mapping the compact retina digest staging buffer.
+    /// gputick S3: resident digest output (`EXTRA_OUT_STRIDE` f32 per being).
+    pub fn extra_out_buffer(&self) -> &wgpu::Buffer {
+        &self.buf_extra_out
+    }
+
     pub fn request_read(
         &self,
         n: usize,
