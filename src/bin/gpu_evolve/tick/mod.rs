@@ -87,7 +87,7 @@ pub(crate) fn tick_once(cli: &mut Cli, su_world: &mut FirstWorld, su_ctx: &mut G
     tick::replay_frame::record(su_ctx, g_replay, g_states, g_acc, tick_i);
     tick::being::all_beings(cli, su_world, su_ctx, su_rec, g_states, g_acc, &mut tk_gpu, tick_i);
     tick::ecology_step::step(cli, su_world, su_ctx, su_pop, su_ident, g_engines, g_states, g_eco, g_acc, tick_i);
-    // ── modsplit: the not-yet-extracted rest of tick_once reads plain locals ──
+    // ── values handed over by the phases above (modsplit) ──
     let Cli { n_seres, organism_taxi, ref out_dir, snapshot_every, .. } = *cli;
     let GpuSetup { ref mut ctx, ref painel, .. } = *su_ctx;
     let Population { ref mut genomes, .. } = *su_pop;

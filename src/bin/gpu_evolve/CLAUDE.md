@@ -8,8 +8,13 @@ generation. Everything else in `src/bin/` is a tool that inspects what this bina
 
 | File | Role |
 |---|---|
-| `main.rs` | CLI parsing, the generation loop, fitness, curriculum, reports (8 887 lines on 2026-09-25 — the biggest file here and the standing refactor target) |
-| `context.rs` | `GpuCtx`: owns the device and every buffer; `tick()` lives here |
+| `main.rs` | `main()` and `run()`: setup calls, the generation loop, the final report (227 lines since the modsplit refactor, 2026-12-07) |
+| `cli/` | `Cli` (every flag value + default) and the argument loop (`arms_1.rs`, `arms_2.rs`) |
+| `setup/` | once per scenario: `checks`, `world`, `gpu`, `population`, `loop_state` |
+| `generation/` | one generation, phase by phase (`run_generation` in `mod.rs` lists them in order) |
+| `tick/` | the host side of the tick loop (`run_ticks`, `tick_once`, `being.rs` per-being tail) |
+| `eval/`, `helpers.rs`, `output/` | held-out / multitrack evaluation, shared helpers, final report |
+| `context/` | `GpuCtx` (`mod.rs`): `new.rs`, `tick.rs` (`tick_body`), `tick_prep.rs`, `tick_encode.rs`, `tick_motor.rs`, `fused.rs`, `sense.rs` |
 | `statics.rs` | Process-global flags read inside the hot loop, with a writer/reader ownership table |
 | `types.rs` | `BeingState` — per-being CPU state. Deliberately **not** the same type as `gpu_loop`'s (20 fields vs 5); do not unify them |
 | `pilots.rs`, `piloto_linear.rs`, `piloto_forja.rs` | Diagnostic drivers that replace the brain behind a flag, to separate "the body cannot" from "the brain cannot" |
@@ -19,7 +24,8 @@ generation. Everything else in `src/bin/` is a tool that inspects what this bina
 
 ## The generation loop
 
-`main.rs` is 8 887 lines (2026-09-25); line anchors rot within days here, so the
+Since the modsplit refactor (2026-12-07) each step below is a function in `generation/` (the
+old line anchors below predate it); line anchors rot within days here, so the
 loop is described by grep-able names. One iteration per generation, in this order:
 
 1. Track rotation (`pistas.rs`) and curriculum advance (`escada.rs`)

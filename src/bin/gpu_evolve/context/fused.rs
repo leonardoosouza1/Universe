@@ -34,7 +34,7 @@ impl GpuCtx {
         let mut cx_fused_record = match self.fused_record(&mut enc, n, prints_this_tick) { Ok(v) => v, Err(r) => return r };
         let cx_fused_read = match self.fused_submit_and_read(&mut cx_fused_record, enc, n, prints_this_tick, tick_t0, t_rec_gpu, &mut cpu_phases, s5) { Ok(v) => v, Err(r) => return r };
         let cx_fused_apply = self.fused_apply_outputs(&mut cx_fused_record, &cx_fused_read, states, n, prints_this_tick, s5, &mut cmp_host);
-        // ── modsplit: the not-yet-extracted rest of finish_fused_tick reads plain locals ──
+        // ── values handed over by the phases above (modsplit) ──
         let FusedRecord { .. } = cx_fused_record;
         let FusedRead { .. } = cx_fused_read;
         let FusedApply { body_out, digest, f64s, life_bits, outs, race, t_host, total_gpu_ms, .. } = cx_fused_apply;

@@ -18,7 +18,7 @@ impl GpuCtx {
         self.fly_override(&mut cx_intents_and_commands, &mut cx_life_data_and_pilots, &mut cpu_phases, n);
         let mut cx_assemble_phys_states = self.assemble_phys_states(&mut cx_intents_and_commands, prints_this_tick, diagnostic_sample, states, n, dt, kan_knots);
         self.recorders_and_activation(&mut cx_intents_and_commands, &mut cx_assemble_phys_states, brain_fires, states, n, tick_idx);
-        // ── modsplit: the not-yet-extracted rest of two_pass_tail reads plain locals ──
+        // ── values handed over by the phases above (modsplit) ──
         let SubmitRead { .. } = cx_submit_and_read;
         let IntentsCommands { intents, slow_out, .. } = cx_intents_and_commands;
         let LifePilots { .. } = cx_life_data_and_pilots;

@@ -59,7 +59,7 @@ impl GpuCtx {
         let mut cx_reverse_and_cfc = self.reverse_and_cfc(&mut cx_start, &mut cx_poses_and_distances, states, n, dt);
         let mut cx_encode_vision = match self.encode_vision(&mut cx_start, &mut cx_poses_and_distances, &mut cx_reverse_and_cfc, states, n, dt, kan_knots) { Ok(v) => v, Err(r) => return r };
         let cx_encode_brain = self.encode_brain(&mut cx_start, &mut cx_encode_vision, states, n, dt, tick_idx);
-        // ── modsplit: the not-yet-extracted rest of tick_body reads plain locals ──
+        // ── values handed over by the phases above (modsplit) ──
         let TickStart { cpu_phases, diagnostic_alive, fused, physics_ms, prints_this_tick, s5, tick_t0, total_gpu_ms, trace_sample, .. } = cx_start;
         let BodyChannels { .. } = cx_body_channels;
         let PosesDistances { pose_raw, race_fwd_dist, .. } = cx_poses_and_distances;

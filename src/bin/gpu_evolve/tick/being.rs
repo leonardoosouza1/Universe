@@ -58,7 +58,7 @@ pub(crate) fn being_step(cli: &mut Cli, su_world: &mut FirstWorld, su_ctx: &mut 
 /// GPU chain result was consumed (the caller then skips the host tail, as the former `continue`).
 pub(crate) fn alive_step(cli: &mut Cli, su_world: &mut FirstWorld, su_ctx: &mut GpuSetup, su_rec: &mut LadderAndRecorders, g_states: &mut StatesOfGen, g_acc: &mut Accumulators, tk_gpu: &mut GpuTick, tick_i: usize, i: usize, p1: [f32; 3], dx: f64, dz: f64) -> bool {
     let tk_prog = tick::being::progress(cli, su_world, su_ctx, g_states, g_acc, tk_gpu, tick_i, i, p1, dx, dz);
-    // ── modsplit: the not-yet-extracted rest of alive_step reads plain locals ──
+    // ── values handed over by the phases above (modsplit) ──
     let Cli { ref mut fantasma_on, organism_taxi, .. } = *cli;
     let GpuSetup { ref mut ctx, .. } = *su_ctx;
     let LadderAndRecorders { ref mut fantasma_atual, .. } = *su_rec;
