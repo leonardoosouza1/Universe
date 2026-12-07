@@ -11,3 +11,9 @@ pub(crate) use checks::*;
 pub(crate) use gpu::*;
 #[allow(unused_imports)]
 pub(crate) use world::*;
+pub(crate) mod loop_state;
+pub(crate) mod population;
+#[allow(unused_imports)]
+pub(crate) use loop_state::*;
+#[allow(unused_imports)]
+pub(crate) use population::*;
