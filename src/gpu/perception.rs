@@ -1099,8 +1099,8 @@ impl PerceptionGpu {
             });
             passe.set_pipeline(&self.pipeline_temporal);
             passe.set_bind_group(0, &bg_temporal, &[]);
-            // workgroup_size=1: 1 thread por ser → 60 workgroups em paralelo na CU.
-            passe.dispatch_workgroups(n as u32, 1, 1);
+            // gputick S2: workgroup_size(64), one invocation per being.
+            passe.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
         }
         enc.copy_buffer_to_buffer(&self.buf_output, 0, &self.buf_readback, 0, bytes_out);
         queue.submit(Some(enc.finish()));
@@ -1822,8 +1822,8 @@ impl PerceptionGpu {
             });
             passe.set_pipeline(&self.pipeline_temporal);
             passe.set_bind_group(0, bg_temporal, &[]);
-            // workgroup_size=1: 1 thread por ser, 60 workgroups em paralelo.
-            passe.dispatch_workgroups(n as u32, 1, 1);
+            // gputick S2: workgroup_size(64), one invocation per being.
+            passe.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
         }
 
         {

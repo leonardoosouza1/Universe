@@ -156,9 +156,11 @@ fn write_channel(being: u32, ch: u32, val: i32) {
 // Não há loops de grade — apenas leituras de temporal[] e aritmética.
 // O compilador ACO do RADV não trava com este padrão (travava com loops sobre storage).
 
-@compute @workgroup_size(1)
-fn main(@builtin(workgroup_id) wgid: vec3<u32>) {
-    let being = wgid.x;
+// gputick S2: 64 lanes, one being per invocation (was workgroup_size(1) with one
+// workgroup per being). The per-being arithmetic is unchanged.
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let being = gid.x;
     if being >= params.n_beings { return; }
 
     let tb = being * TEMPORAL_STRIDE;

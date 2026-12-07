@@ -198,9 +198,11 @@ fn sigmoid_(x: f32) -> f32 {
     return 1.0 / (1.0 + exp(-x));
 }
 
-@compute @workgroup_size(1)
-fn main(@builtin(workgroup_id) wgid: vec3<u32>) {
-    let being = wgid.x;
+// gputick S2: 64 lanes, one being per invocation (was workgroup_size(1) with one
+// workgroup per being). The per-being arithmetic is unchanged.
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let being = gid.x;
     if being >= params.n_beings { return; }
 
     // ── 1) ch192-207 uses the OLD STATE (h from before this tick) ─────────────────

@@ -273,8 +273,8 @@ impl RetinaDigestGpu {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bg, &[]);
-            // workgroup_size(1): 1 thread per being — same pattern as perception_temporal.wgsl.
-            pass.dispatch_workgroups(n as u32, 1, 1);
+            // gputick S2: workgroup_size(64), one invocation per being.
+            pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
         }
 
         let bytes_extra = (n * EXTRA_OUT_STRIDE * std::mem::size_of::<f32>()) as u64;
