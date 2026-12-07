@@ -7461,6 +7461,12 @@ fn main() {
         // ── N ticks de simulação ───────────────────────────────────────────────
         let dt = 1.0_f32 / 64.0;
         let mut executed_ticks = first_tick;
+        // gputick S4: the post-tick chain (progress, hole contact, sectors, laps, refuel,
+        // life gain) runs on the GPU when nothing host-only takes part in it.
+        let gpu_chain_ok = !organism_taxi && !fantasma_on && !hippocampus_on();
+        if gpu_chain_ok {
+            ctx.set_chain_track(&world, &portais);
+        }
         let mut episode_end_reason = "horizon";
         for tick_i in first_tick..n_ticks {
             ctx.force_organism_sample =
@@ -7474,7 +7480,32 @@ fn main() {
                     ctx.brain.lifetime_flags()
                 );
             }
+            if gpu_chain_ok {
+                let life_capacity = if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
+                    life_cap().max(1) as f64
+                } else {
+                    n_ticks.max(1) as f64
+                };
+                ctx.chain_request = Some(context::ChainRequest {
+                    prog_prev: prog_prev[..n_seres].to_vec(),
+                    prog_acum: prog_acum[..n_seres].to_vec(),
+                    best: life_progress_max[..n_seres].to_vec(),
+                    checkpoint: checkpoint[..n_seres].to_vec(),
+                    voltas: voltas_reais[..n_seres].to_vec(),
+                    lap_dist: lap_dist as f32,
+                    portal_mode: PORTAL_CURVA.load(Ordering::Relaxed),
+                    life_cap: life_cap() as f64,
+                    hole_drain: life_capacity.max(1.0) * survival::HOLE_DAMAGE_FRACTION,
+                    ganho: LIFE_EARN.load(Ordering::Relaxed) as f64,
+                    tick_token: tick_i as u64,
+                });
+            }
             let ok = ctx.tick(&mut states, n_seres, dt, tick_i + 1, &kan_knots_global);
+            ctx.chain_request = None;
+            let chain = ctx.chain_out.take();
+            if let Some(c) = chain.as_ref() {
+                assert_eq!(c.tick_token, tick_i as u64, "GPU chain result of another tick");
+            }
             if !ok {
                 eprintln!(
                     "[gen {:4}] ERROR at tick {}; invalidating the run.",
@@ -7586,16 +7617,30 @@ fn main() {
                     // Avanço na pista desde o tick anterior, com o salto da linha de
                     // chegada tratado nos dois sentidos. O clamp a 10% da volta descarta
                     // teleporte numérico sem descartar avanço legítimo.
-                    let cur = world.get_track_progress(p1[0], p1[2]);
-                    let ld = lap_dist as f32;
-                    let mut d = cur - prog_prev[i];
-                    if d < -ld * 0.5 {
-                        d += ld;
-                    } else if d > ld * 0.5 {
-                        d -= ld;
+                    // gputick S4: with `chain` the progress ran on the GPU (`race_post`).
+                    let gpu = chain.as_ref().map(|c| (c, c.body[i]));
+                    if let Some((_, b)) = gpu {
+                        if b.flags & universe::gpu::race_action::BODY_CHAIN == 0 {
+                            eprintln!("[race-chain] being {i} alive on the host but not on the GPU");
+                            std::process::exit(1);
+                        }
                     }
-                    let avanco = d.clamp(-ld * 0.1, ld * 0.1) as f64;
-                    prog_acum[i] += avanco;
+                    let ld = lap_dist as f32;
+                    let (cur, avanco) = if let Some((c, b)) = gpu {
+                        prog_acum[i] = c.prog_acum[i];
+                        (b.cur, b.avanco as f64)
+                    } else {
+                        let cur = world.get_track_progress(p1[0], p1[2]);
+                        let mut d = cur - prog_prev[i];
+                        if d < -ld * 0.5 {
+                            d += ld;
+                        } else if d > ld * 0.5 {
+                            d -= ld;
+                        }
+                        let avanco = d.clamp(-ld * 0.1, ld * 0.1) as f64;
+                        prog_acum[i] += avanco;
+                        (cur, avanco)
+                    };
                     states[i].learning_reward = (avanco * 64.0 / 30.0).clamp(-1.0, 1.0) as f32;
                     prog_prev[i] = cur;
                     if let Some(ps) = piece_stats.as_mut() {
@@ -7619,14 +7664,20 @@ fn main() {
                             n_ticks.max(1) as f64
                         };
                         let state = &mut states[i];
-                        if !organism_taxi
-                            && survival::apply_hole_contact(
-                                &mut state.life_left,
-                                &mut state.hole_cooldown_ticks,
-                                vox == 3,
-                                life_capacity,
-                            )
-                        {
+                        // gputick S4: with `chain` the contact itself ran on the GPU; life and
+                        // cooldown are committed at the end of this being's chain.
+                        let hole_hit = if let Some((_, b)) = gpu {
+                            b.flags & universe::gpu::race_action::BODY_HOLE != 0
+                        } else {
+                            !organism_taxi
+                                && survival::apply_hole_contact(
+                                    &mut state.life_left,
+                                    &mut state.hole_cooldown_ticks,
+                                    vox == 3,
+                                    life_capacity,
+                                )
+                        };
+                        if hole_hit {
                             state.hole_hits = state.hole_hits.saturating_add(1);
                             state.joy_streak = 0.0;
                         }
@@ -7689,6 +7740,31 @@ fn main() {
                         states[i].center_prog += avanco * prox;
                     }
 
+                    if let Some((c, b)) = gpu {
+                        // gputick S4: sector, checkpoint ratchet, laps, refuel and life gain
+                        // ran on the GPU; the host keeps the ledgers and the ghost record.
+                        use universe::gpu::race_action::{BODY_LAP, BODY_SECTOR};
+                        if b.flags & BODY_SECTOR != 0 {
+                            checkpoint[i] = b.checkpoint;
+                            cruzamentos[i].push((checkpoint[i] % N_CHECKPOINTS.max(1), tick_i as u32));
+                            lap_tracker.on_sector(i, b.setor, tick_i as u32);
+                            if b.flags & BODY_LAP != 0 {
+                                voltas_reais[i] = b.voltas;
+                                if let Some(ps) = piece_stats.as_mut() {
+                                    ps.on_lap(i, tick_i as u32, voltas_reais[i]);
+                                }
+                                lap_tracker.on_lap(i, tick_i as u32, dist_acum[i] as f32);
+                            }
+                        }
+                        debug_assert_eq!(checkpoint[i], b.checkpoint);
+                        debug_assert_eq!(voltas_reais[i], b.voltas);
+                        life_progress_max[i] = c.best[i];
+                        states[i].life_left = c.life[i];
+                        states[i].fuel = c.fuel[i];
+                        states[i].hole_cooldown_ticks = b.hole_cooldown;
+                        pos_prev[i] = p1;
+                        continue;
+                    }
                     // Setor atual no circuito, 0..N_CHECKPOINTS-1.
                     // Índice do portal atual: quantos portais já ficaram para trás.
                     let n_port = portais.len() as u32;

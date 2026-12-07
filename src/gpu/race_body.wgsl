@@ -1,0 +1,460 @@
+// Race-v1 body bookkeeping on the GPU (gputick S4): life loop and fuel (f64), impact
+// damage, track progress, hole contact, sector/checkpoint/lap counting, refuel and life
+// gain. Each function is a line-by-line port of the host code it replaces:
+//   race_life : `GpuCtx::life_tick` (context.rs)                 — before `race_action`
+//   race_post : impact damage of `GpuCtx::apply_physics_results` — after physics kernel C
+//               + main.rs per-being post-tick chain (progress, `survival::apply_hole_contact`,
+//                 `statics::sector_of` / portals, checkpoint ratchet, refuel,
+//                 `survival::life_gain_from_new_progress`) when the host requests it.
+//
+// Bit identity with the host (Rust, no FMA, correctly rounded f32/f64):
+// * f64 add/sub/mul run natively (IEEE, correctly rounded); every product that feeds an
+//   addition goes through `nf64` / `nf`, an XOR with a runtime zero (no contraction);
+// * f32 division and sqrt are computed approximately and then corrected to the correctly
+//   rounded result by comparing the operand with the two neighbouring midpoints; the
+//   midpoint (25 significant bits) times a f32 (24 bits) is exact in f64 (49 < 53 bits);
+// * Rust `f32::round` (half away from zero), `min`/`max`/`clamp` written explicitly.
+
+struct BodyParams {
+    n_beings: u32,
+    zero_bits: u32,
+    phys_stride_words: u32,
+    off_throttle: u32,
+    out_stride_words: u32,    // PhysicsOutputGpu stride (56)
+    off_out_pos_x: u32,
+    off_out_pos_z: u32,
+    off_out_impulse: u32,     // _pad_lat
+    off_out_energy: u32,      // _pad_eng
+    digest_stride: u32,
+    fuel_on: u32,
+    contact_metrics: u32,
+    chain_on: u32,
+    portal_mode: u32,
+    n_portals: u32,
+    n_waypoints: u32,
+    off_arcs: u32,            // track buffer: [x0,z0,x1,z1,...][arcs][portals]
+    off_portals: u32,
+    grid_size: u32,
+    setor_paga: u32,
+    refuel_laps: u32,
+    life_earn_on: u32,        // LIFE_EARN > 0
+    hole_cooldown_ticks: u32,
+    n_checkpoints: u32,
+    custo_rpm: f32,
+    wall_near_m: f32,
+    damage_scale: f32,
+    lap_dist: f32,            // ld
+    start_progress: f32,
+    cell_size: f32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+// Host → GPU, one per being (12 words).
+struct BodyIn {
+    flags: u32,               // bit0 wiring cost present, bit1 sensor cost present
+    fiacao: f32,
+    sensor: f32,
+    prog_prev: f32,
+    checkpoint: u32,
+    voltas: u32,
+    hole_cooldown: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+}
+
+// GPU → host, one per being (12 words).
+struct BodyOut {
+    flags: u32,               // see BODY_* below
+    setor: u32,
+    checkpoint: u32,
+    voltas: u32,
+    hole_cooldown: u32,
+    cur: f32,
+    avanco: f32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+}
+
+// Mirrors of race_action.wgsl structs (same layout, read/written here).
+struct RaceIn {
+    alive_mask: u32, prev_steer: f32, speed: f32, rpm_excess: f32, rpm_high: u32,
+    wall_close: u32, dano: f32, shift_cooldown: f32, shift_up_prev: f32,
+    shift_down_prev: f32, rpm: f32, max_rpm1: f32, rev_remaining: f32, rev_lockout: f32,
+    rev_failures: u32, rev_since: f32, fwd_dist: f32, stagnation: u32, _p0: u32, _p1: u32,
+}
+struct RaceState {
+    remaining: f32, lockout: f32, failures: u32, since: f32, reset: u32,
+    life_bits: u32, _p1: u32, _p2: u32,
+}
+struct RaceOut {
+    throttle: f32, steer: f32, brake: f32, gear: u32, dano: f32, shift_cooldown: f32,
+    shift_up_prev: f32, shift_down_prev: f32, lap_damage: f32, flags: u32,
+    rev_remaining: f32, rev_lockout: f32, rev_failures: u32, rev_since: f32, rev_reset: u32,
+    raw0: f32, raw1: f32, raw2: f32, mem0: f32, _p0: u32,
+}
+
+const LIFE_ALIVE: u32 = 1u;      // !(life <= 0) after the life loop
+const LIFE_POS: u32 = 2u;        // life > 0 after the life loop (D4 gate)
+const LIFE_WALL: u32 = 4u;       // wall tick counted
+const LIFE_TICK: u32 = 8u;       // ticks_alive += 1
+const LIFE_DRY: u32 = 16u;       // tank-empty crossing
+
+const BODY_IMPACT: u32 = 1u;     // impulse > 0 (impact_count += 1)
+const BODY_CHAIN: u32 = 2u;      // alive at the chain (life > 0 after impact)
+const BODY_HOLE: u32 = 4u;       // hole contact applied
+const BODY_SECTOR: u32 = 8u;     // entered the expected sector
+const BODY_LAP: u32 = 16u;       // closed a lap
+
+// f64 per being: stride F64_STRIDE, after F64_HEAD constants.
+const F64_HEAD: u32 = 8u;        // [wall_drain, stag_drain, life_cap, hole_drain, ganho, 0, 0, 0]
+const F64_STRIDE: u32 = 12u;     // [life, fuel, ec, prog_acum, best, collision_energy,
+                                 //  life_after_tick, fuel_after_tick, fuel_capacity, 0, 0, 0]
+
+@group(0) @binding(0) var<uniform> p: BodyParams;
+@group(0) @binding(1) var<storage, read> race_in: array<RaceIn>;
+@group(0) @binding(2) var<storage, read> body_in: array<BodyIn>;
+@group(0) @binding(3) var<storage, read> digest: array<f32>;
+@group(0) @binding(4) var<storage, read> phys_in: array<u32>;
+@group(0) @binding(5) var<storage, read> phys_out: array<u32>;
+@group(0) @binding(6) var<storage, read> track: array<f32>;
+@group(0) @binding(7) var<storage, read> grid: array<u32>;
+@group(0) @binding(8) var<storage, read_write> race_state: array<RaceState>;
+@group(0) @binding(9) var<storage, read_write> race_out: array<RaceOut>;
+@group(0) @binding(10) var<storage, read_write> body_out: array<BodyOut>;
+@group(0) @binding(11) var<storage, read_write> f64s: array<f64>;
+
+// ── exactness helpers ────────────────────────────────────────────────────────
+
+fn nf(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ p.zero_bits);
+}
+fn nf64(x: f64) -> f64 {
+    return bitcast<f64>(bitcast<u64>(x) ^ u64(p.zero_bits));
+}
+fn is_nan32(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
+fn is_finite32(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }
+fn is_finite64(x: f64) -> bool {
+    return (bitcast<u64>(x) & 0x7ff0000000000000lu) != 0x7ff0000000000000lu;
+}
+fn is_nan64(x: f64) -> bool {
+    return (bitcast<u64>(x) & 0x7ffffffffffffffflu) > 0x7ff0000000000000lu;
+}
+// Rust f32/f64 `max`/`min` (a NaN operand is dropped) and `clamp`.
+fn rmax(a: f32, b: f32) -> f32 {
+    if (is_nan32(a)) { return b; }
+    if (is_nan32(b)) { return a; }
+    return select(a, b, b > a);
+}
+fn rmin(a: f32, b: f32) -> f32 {
+    if (is_nan32(a)) { return b; }
+    if (is_nan32(b)) { return a; }
+    return select(a, b, b < a);
+}
+fn rclamp(x: f32, lo: f32, hi: f32) -> f32 {
+    var y = x;
+    if (y < lo) { y = lo; }
+    if (y > hi) { y = hi; }
+    return y;
+}
+fn rmax64(a: f64, b: f64) -> f64 {
+    if (is_nan64(a)) { return b; }
+    if (is_nan64(b)) { return a; }
+    return select(a, b, b > a);
+}
+fn rmin64(a: f64, b: f64) -> f64 {
+    if (is_nan64(a)) { return b; }
+    if (is_nan64(b)) { return a; }
+    return select(a, b, b < a);
+}
+
+// Next / previous representable f32 for a positive finite x.
+fn up32(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) + 1u); }
+fn down32(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) - 1u); }
+fn even32(x: f32) -> bool { return (bitcast<u32>(x) & 1u) == 0u; }
+
+// Correctly rounded |a| / b for finite a, finite b > 0 (round to nearest, ties to even).
+fn div_pos(a: f32, b: f32) -> f32 {
+    let A = f64(a);
+    let B = f64(b);
+    var q = f32(A / B);
+    if (q == 0.0) { return q; }
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let mh = (f64(q) + f64(up32(q))) * 0.5lf;     // exact: two adjacent f32
+        let ph = mh * B;                               // exact: 25 × 24 bits
+        if (A > ph) { q = up32(q); continue; }
+        if (A == ph) { if (!even32(q)) { q = up32(q); } break; }
+        let ml = (f64(q) + f64(down32(q))) * 0.5lf;
+        let pl = ml * B;
+        if (A < pl) { q = down32(q); continue; }
+        if (A == pl) { if (!even32(q)) { q = down32(q); } break; }
+        break;
+    }
+    return q;
+}
+// Rust `a / b` for finite a, finite b > 0.
+fn div_rn(a: f32, b: f32) -> f32 {
+    if (a == 0.0) { return a / b; }
+    let q = div_pos(abs(a), b);
+    return select(q, -q, a < 0.0);
+}
+// Rust `x.sqrt()` for finite x >= 0.
+fn sqrt_rn(x: f32) -> f32 {
+    if (x == 0.0) { return x; }
+    let X = f64(x);
+    var s = f32(sqrt(X));
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let mh = (f64(s) + f64(up32(s))) * 0.5lf;     // 25 bits: square exact in f64
+        let ph = mh * mh;
+        if (X > ph) { s = up32(s); continue; }
+        if (X == ph) { if (!even32(s)) { s = up32(s); } break; }
+        let ml = (f64(s) + f64(down32(s))) * 0.5lf;
+        let pl = ml * ml;
+        if (X < pl) { s = down32(s); continue; }
+        if (X == pl) { if (!even32(s)) { s = down32(s); } break; }
+        break;
+    }
+    return s;
+}
+// Rust `f32::round`: half away from zero.
+fn round_away(x: f32) -> f32 {
+    let t = trunc(x);
+    let frac = abs(x - t);   // exact for |x| < 2^23
+    if (frac >= 0.5) {
+        return t + select(1.0, -1.0, x < 0.0);
+    }
+    return t;
+}
+
+// glam `Vec2::distance(a, b)` = sqrt((a-b)·(a-b)), dot = (x*x) + (y*y).
+fn dist2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = ax - bx;
+    let dy = ay - by;
+    return sqrt_rn(nf(dx * dx) + nf(dy * dy));
+}
+
+// `VoxelWorld::get_track_progress`.
+fn track_progress(wx: f32, wz: f32) -> f32 {
+    var min_dist = 3.40282347e38;
+    var best = 0.0;
+    let nw = p.n_waypoints;
+    for (var i = 0u; i + 1u < nw; i = i + 1u) {
+        let p1x = track[2u * i];
+        let p1y = track[2u * i + 1u];
+        let p2x = track[2u * i + 2u];
+        let p2y = track[2u * i + 3u];
+        let seg_len = dist2(p1x, p1y, p2x, p2y);
+        var dirx = p2x - p1x;
+        var diry = p2y - p1y;
+        if (seg_len > 0.0) {
+            dirx = div_rn(dirx, seg_len);
+            diry = div_rn(diry, seg_len);
+        }
+        let vx = wx - p1x;
+        let vy = wz - p1y;
+        let t = rclamp(nf(vx * dirx) + nf(vy * diry), 0.0, seg_len);
+        let projx = p1x + nf(dirx * t);
+        let projy = p1y + nf(diry * t);
+        let d = dist2(wx, wz, projx, projy);
+        if (d < min_dist) {
+            min_dist = d;
+            best = track[p.off_arcs + i] + t;
+        }
+    }
+    return rmax(best - p.start_progress, 0.0);
+}
+
+fn voxel_at(wx: f32, wz: f32) -> u32 {
+    let xi = i32(round_away(div_rn(wx, p.cell_size)));
+    let zi = i32(round_away(div_rn(wz, p.cell_size)));
+    let ng = i32(p.grid_size);
+    if (xi >= 0 && xi < ng && zi >= 0 && zi < ng) {
+        return grid[u32(zi) * p.grid_size + u32(xi)];
+    }
+    return 2u;
+}
+
+// ── race_life: `GpuCtx::life_tick` ───────────────────────────────────────────
+@compute @workgroup_size(64)
+fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n_beings) { return; }
+    let r = race_in[i];
+    let bi = body_in[i];
+    var rs = race_state[i];
+    let fb = F64_HEAD + i * F64_STRIDE;
+    var life = f64s[fb];
+    var fuel = f64s[fb + 1u];
+    var bits = 0u;
+    let near = digest[i * p.digest_stride] < p.wall_near_m;
+    let stag = select(r.stagnation, 0u, rs.reset != 0u);
+    if (near && life > 0.0lf) {
+        bits = bits | LIFE_WALL;
+        life = life - f64s[0];
+    }
+    if (p.custo_rpm > 0.0 && life > 0.0lf) {
+        if (r.rpm_high != 0u) {
+            life = life - f64(p.custo_rpm * r.rpm_excess);
+        }
+    }
+    if ((bi.flags & 1u) != 0u && life > 0.0lf) {
+        life = life - f64(bi.fiacao);
+    }
+    if ((bi.flags & 2u) != 0u && life > 0.0lf) {
+        life = life - f64(bi.sensor);
+    }
+    if (stag > 128u && life > 0.0lf) {
+        life = life - f64s[1];
+    }
+    if (p.fuel_on != 0u && fuel > 0.0lf) {
+        let thr = f64(abs(bitcast<f32>(phys_in[i * p.phys_stride_words + p.off_throttle])));
+        let ec = f64s[fb + 2u];
+        fuel = fuel - (0.002lf + nf64(nf64(thr * thr) * 0.004lf * ec)) / 64.0lf;
+        if (fuel <= 0.0lf) {
+            life = 0.0lf;
+            bits = bits | LIFE_DRY;
+        }
+    }
+    if (life > 0.0lf) {
+        life = life - 1.0lf;
+        bits = bits | LIFE_TICK;
+    }
+    if (!(life <= 0.0lf)) { bits = bits | LIFE_ALIVE; }
+    if (life > 0.0lf) { bits = bits | LIFE_POS; }
+    rs.life_bits = bits;
+    race_state[i] = rs;
+    f64s[fb] = life;
+    f64s[fb + 1u] = fuel;
+}
+
+// Rust `survival::impact_damage`.
+fn impact_damage(e: f32, scale: f32) -> f32 {
+    if (!is_finite32(e) || !is_finite32(scale) || e <= 0.0 || scale <= 0.0) {
+        return 0.0;
+    }
+    return rclamp(div_pos(e, 1000000.0) * scale, 0.0, 1.0);
+}
+
+// ── race_post: impact damage + post-tick chain ───────────────────────────────
+@compute @workgroup_size(64)
+fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n_beings) { return; }
+    let bi = body_in[i];
+    var o = race_out[i];
+    let fb = F64_HEAD + i * F64_STRIDE;
+    var life = f64s[fb];
+    var fuel = f64s[fb + 1u];
+    var flags = 0u;
+    let ob = i * p.out_stride_words;
+    // Impact damage (context.rs `apply_physics_results`).
+    if (p.contact_metrics != 0u) {
+        let e = bitcast<f32>(phys_out[ob + p.off_out_energy]);
+        let j = bitcast<f32>(phys_out[ob + p.off_out_impulse]);
+        f64s[fb + 5u] = f64s[fb + 5u] + f64(rmax(e, 0.0));
+        if (j > 0.0) { flags = flags | BODY_IMPACT; }
+        let inc = impact_damage(e, p.damage_scale);
+        if (inc > 0.0) {
+            let before = o.dano;
+            o.dano = rmin(before + inc, 1.0);
+            o.lap_damage = o.lap_damage + (o.dano - before);
+            if (o.dano >= 1.0) { life = 0.0lf; }
+        }
+    }
+    f64s[fb + 6u] = life;
+    f64s[fb + 7u] = fuel;
+    var bo: BodyOut;
+    bo.setor = 0u;
+    bo.checkpoint = bi.checkpoint;
+    bo.voltas = bi.voltas;
+    bo.hole_cooldown = bi.hole_cooldown;
+    bo.cur = 0.0;
+    bo.avanco = 0.0;
+    if (p.chain_on != 0u && life > 0.0lf) {
+        flags = flags | BODY_CHAIN;
+        let wx = bitcast<f32>(phys_out[ob + p.off_out_pos_x]);
+        let wz = bitcast<f32>(phys_out[ob + p.off_out_pos_z]);
+        // Progress since the previous tick, the finish-line jump handled both ways.
+        let cur = track_progress(wx, wz);
+        let ld = p.lap_dist;
+        var d = cur - bi.prog_prev;
+        if (d < -ld * 0.5) {
+            d = d + ld;
+        } else if (d > ld * 0.5) {
+            d = d - ld;
+        }
+        let avanco = rclamp(d, -ld * 0.1, ld * 0.1);
+        f64s[fb + 3u] = f64s[fb + 3u] + f64(avanco);
+        bo.cur = cur;
+        bo.avanco = avanco;
+        // Hole contact (`survival::apply_hole_contact`).
+        var cd = bi.hole_cooldown;
+        if (cd > 0u) { cd = cd - 1u; }
+        if (voxel_at(wx, wz) == 3u && cd == 0u && life > 0.0lf) {
+            life = rmax64(life - f64s[3], 0.0lf);
+            cd = p.hole_cooldown_ticks;
+            flags = flags | BODY_HOLE;
+        }
+        bo.hole_cooldown = cd;
+        // Sector / checkpoint ratchet / laps.
+        var setor: u32;
+        var total: u32;
+        if (p.portal_mode != 0u) {
+            var c = 0u;
+            for (var k = 0u; k < p.n_portals; k = k + 1u) {
+                if (cur >= track[p.off_portals + k]) { c = c + 1u; }
+            }
+            setor = select(0u, c - 1u, c > 0u);
+            total = p.n_portals;
+        } else {
+            setor = u32(div_rn(cur, rmax(ld, 1.0)) * f32(p.n_checkpoints));
+            total = p.n_checkpoints;
+        }
+        let tot1 = max(total, 1u);
+        var cp = bi.checkpoint;
+        if (setor == cp % tot1) {
+            cp = cp + 1u;
+            flags = flags | BODY_SECTOR;
+            bo.setor = setor;
+            if (p.fuel_on != 0u && p.setor_paga != 0u) {
+                fuel = f64s[fb + 8u];
+            }
+            if (cp % tot1 == 0u) {
+                bo.voltas = bo.voltas + 1u;
+                flags = flags | BODY_LAP;
+                if (bo.voltas % p.refuel_laps == 0u) {
+                    fuel = f64s[fb + 8u];
+                }
+            }
+        }
+        bo.checkpoint = cp;
+        // Life gain from new progress.
+        if (p.life_earn_on != 0u) {
+            let prog = f64s[fb + 3u];
+            var best = f64s[fb + 4u];
+            let ganho = f64s[4];
+            var earned = 0.0lf;
+            if (is_finite64(prog) && is_finite64(best) && is_finite64(ganho) && ganho > 0.0lf) {
+                let frontier = rmax64(prog, 0.0lf);
+                if (frontier > best) {
+                    let delta = frontier - best;
+                    best = frontier;
+                    earned = delta * ganho;
+                }
+            }
+            f64s[fb + 4u] = best;
+            life = rmin64(life + nf64(earned), f64s[2]);
+        }
+    }
+    bo.flags = flags;
+    body_out[i] = bo;
+    race_out[i] = o;
+    f64s[fb] = life;
+    f64s[fb + 1u] = fuel;
+}

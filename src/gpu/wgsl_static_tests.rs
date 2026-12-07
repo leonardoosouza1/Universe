@@ -71,6 +71,7 @@ fn runtime_shader_modules() -> Vec<(&'static str, &'static str)> {
             include_str!("perception_host_slots.wgsl"),
         ),
         ("race_action.wgsl", include_str!("race_action.wgsl")),
+        ("race_body.wgsl", include_str!("race_body.wgsl")),
         (
             "perception_temporal.wgsl",
             include_str!("perception_temporal.wgsl"),

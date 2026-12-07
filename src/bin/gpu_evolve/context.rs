@@ -88,6 +88,19 @@ pub struct GpuCtx {
     pub retina_bg_cache: Option<(Vec<u8>, [wgpu::Buffer; 3], wgpu::BindGroup)>,
     /// gputick S3: GPU action stage of the fused legacy tick (created on first use).
     pub race: Option<universe::gpu::race_action::RaceActionGpu>,
+    /// gputick S4: life loop, impact damage and post-tick chain (needs SHADER_F64+INT64).
+    pub race_body: Option<universe::gpu::race_action::RaceBodyGpu>,
+    pub f64_ok: bool,
+    /// Set by `main` right before a training tick to run its post-tick chain on the GPU.
+    pub chain_request: Option<ChainRequest>,
+    chain_active: Option<ChainRequest>,
+    /// Results of the GPU post-tick chain of the last tick (consumed by `main`).
+    pub chain_out: Option<ChainOut>,
+    /// Track data of the chain: waypoints (x,z pairs), arcs, portals (set per world).
+    pub chain_track: Vec<f32>,
+    pub chain_n_waypoints: u32,
+    pub chain_n_portals: u32,
+    pub chain_start_progress: f32,
     pub grid_size: u32,
     pub cell_size: f32,
     pub percept: PerceptionGpu,
@@ -606,9 +619,13 @@ impl GpuCtx {
                 // set in `adapter.features()`. This is the device `gpu_evolve` actually runs
                 // the tick on; `src/gpu/mod.rs`'s `RetinaGpu` is a separate device used by the
                 // Bevy/`gpu_validate` path only.
+                // gputick S4: SHADER_F64 + SHADER_INT64 (life/fuel f64 and the f64 FMA barrier)
+                // when the adapter offers them; without them the fused tick is not used.
                 required_features: adapter.features()
                     & (wgpu::Features::TIMESTAMP_QUERY
-                        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+                        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                        | wgpu::Features::SHADER_F64
+                        | wgpu::Features::SHADER_INT64),
                 required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
@@ -616,6 +633,12 @@ impl GpuCtx {
         ))
         .ok()?;
         let device = Arc::new(raw_device);
+        let f64_ok = device
+            .features()
+            .contains(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64);
+        if !f64_ok {
+            eprintln!("[gputick] SHADER_F64/SHADER_INT64 not granted: every tick uses the two-submission path");
+        }
         let queue = Arc::new(raw_queue);
         // 16 label slots: `tick()` uses at most 7 this session (retina, perception,
         // retina_digest, fly, brain, slow.gather, slow) plus headroom for the next kernel
@@ -760,6 +783,15 @@ impl GpuCtx {
             last_intents: Vec::new(),
             retina_bg_cache: None,
             race: None,
+            race_body: None,
+            f64_ok,
+            chain_request: None,
+            chain_active: None,
+            chain_out: None,
+            chain_track: Vec::new(),
+            chain_n_waypoints: 0,
+            chain_n_portals: 0,
+            chain_start_progress: 0.0,
             brain_skip: 1,
             brain_control_direct: false,
             modular: None,
@@ -953,10 +985,35 @@ impl GpuCtx {
         mut cpu_phases: Vec<(&'static str, f32)>,
     ) -> bool {
         use universe::gpu::physics::PhysicsOutputGpu;
-        use universe::gpu::race_action::{RACE_OUT_ALIVE, RACE_OUT_DAMAGE, RaceBindings, RaceOut};
+        use universe::gpu::race_action::{RACE_OUT_ALIVE, RaceBindings, RaceOut};
         use universe::gpu::retina_digest::EXTRA_OUT_STRIDE;
         let legacy_slow = self.modular.is_none();
 
+        // ── gputick S4: life loop (f64) on the GPU, before the action stage ──
+        let t_life = if prints_this_tick {
+            self.timer
+                .as_mut()
+                .and_then(|t| t.mark_begin(&mut enc, "race.life"))
+        } else {
+            None
+        };
+        {
+            let bb = universe::gpu::race_action::BodyBindings {
+                digest: self.retina_digest.extra_out_buffer(),
+                phys_in: self.phys_gpu.input_buffer(),
+                phys_out: self.phys_gpu.output_buffer(),
+                grid: &self.buf_grid,
+            };
+            self.race_body.as_mut().unwrap().encode_life(
+                &mut enc,
+                n,
+                self.race.as_ref().unwrap(),
+                &bb,
+            );
+        }
+        if let Some(t) = self.timer.as_mut() {
+            t.mark_end(&mut enc, t_life);
+        }
         // ── action stage (after brain/slow/digest, before physics kernel A) ──
         let t_act = if prints_this_tick {
             self.timer
@@ -1004,6 +1061,31 @@ impl GpuCtx {
         if let Some(t) = self.timer.as_mut() {
             t.mark_end(&mut enc, t_phys);
         }
+        // ── gputick S4: impact damage + post-tick chain, after physics kernel C ──
+        let t_post = if prints_this_tick {
+            self.timer
+                .as_mut()
+                .and_then(|t| t.mark_begin(&mut enc, "race.post"))
+        } else {
+            None
+        };
+        {
+            let bb = universe::gpu::race_action::BodyBindings {
+                digest: self.retina_digest.extra_out_buffer(),
+                phys_in: self.phys_gpu.input_buffer(),
+                phys_out: self.phys_gpu.output_buffer(),
+                grid: &self.buf_grid,
+            };
+            self.race_body.as_mut().unwrap().encode_post(
+                &mut enc,
+                n,
+                self.race.as_ref().unwrap(),
+                &bb,
+            );
+        }
+        if let Some(t) = self.timer.as_mut() {
+            t.mark_end(&mut enc, t_post);
+        }
         if prints_this_tick {
             if let Some(t) = self.timer.as_mut() {
                 t.resolve(&mut enc);
@@ -1015,7 +1097,14 @@ impl GpuCtx {
         let sz_out = (n * std::mem::size_of::<RaceOut>()) as u64;
         let sz_slow = if legacy_slow { (n * 3 * 4) as u64 } else { 0 };
         let (o_dig, o_out, o_slow) = (sz_phys, sz_phys + sz_dig, sz_phys + sz_dig + sz_out);
-        let total = o_slow + sz_slow;
+        // gputick S4: reverse/life state, body results and the f64 block (8-aligned).
+        let o_state = o_slow + sz_slow;
+        let sz_state = (n * 32) as u64;
+        let o_body = o_state + sz_state;
+        let sz_body = (n * std::mem::size_of::<universe::gpu::race_action::BodyOut>()) as u64;
+        let o_f64 = (o_body + sz_body).div_ceil(8) * 8;
+        let sz_f64 = self.race_body.as_ref().unwrap().f64_bytes(n);
+        let total = o_f64 + sz_f64;
         {
             let race = self.race.as_ref().unwrap();
             let rb = &race.buf_readback;
@@ -1025,6 +1114,10 @@ impl GpuCtx {
             if sz_slow > 0 {
                 enc.copy_buffer_to_buffer(self.slow.output_buffer(), 0, rb, o_slow, sz_slow);
             }
+            let body = self.race_body.as_ref().unwrap();
+            enc.copy_buffer_to_buffer(race.state_buffer(), 0, rb, o_state, sz_state);
+            enc.copy_buffer_to_buffer(&body.buf_out, 0, rb, o_body, sz_body);
+            enc.copy_buffer_to_buffer(&body.buf_f64, 0, rb, o_f64, sz_f64);
         }
         if let Some(t) = t_rec_gpu {
             cpu_phases.push(("rec.gpu_record", t.elapsed().as_secs_f32() * 1000.0));
@@ -1080,7 +1173,12 @@ impl GpuCtx {
         let outs: &[PhysicsOutputGpu] = bytemuck::cast_slice(&words[..w(o_dig)]);
         let digest: &[f32] = bytemuck::cast_slice(&words[w(o_dig)..w(o_out)]);
         let race: &[RaceOut] = bytemuck::cast_slice(&words[w(o_out)..w(o_slow)]);
-        let slow_raw: &[f32] = bytemuck::cast_slice(&words[w(o_slow)..w(total)]);
+        let slow_raw: &[f32] = bytemuck::cast_slice(&words[w(o_slow)..w(o_state)]);
+        let life_bits: Vec<u32> = (0..n).map(|i| words[w(o_state) + i * 8 + 5]).collect();
+        let body_out: Vec<universe::gpu::race_action::BodyOut> =
+            bytemuck::pod_collect_to_vec(bytemuck::cast_slice::<u32, u8>(&words[w(o_body)..w(o_body + sz_body)]));
+        let f64s: Vec<f64> =
+            bytemuck::pod_collect_to_vec(bytemuck::cast_slice::<u32, u8>(&words[w(o_f64)..w(total)]));
 
         // 1. Reverse state machine results (ran before the life loop on the host path).
         for i in 0..n {
@@ -1103,45 +1201,29 @@ impl GpuCtx {
         if self.replay_capture {
             self.replay_raw_motor = race[..n].iter().map(|r| [r.raw0, r.raw1, r.raw2]).collect();
         }
-        // 3. Life loop (same function as the host path) + edge rows.
+        // 3. Life loop ran on the GPU (`race_life`): counters and the tank-empty event.
+        //    life/fuel themselves are committed after the impact pass (step 6).
+        use universe::gpu::race_action::{F64_HEAD, F64_STRIDE, LIFE_DRY, LIFE_TICK, LIFE_WALL, f64slot};
         for i in 0..n {
             let row = &digest[i * EXTRA_OUT_STRIDE..(i + 1) * EXTRA_OUT_STRIDE];
-            let mut v = LifeView::of(&states[i]);
-            let dry = self.life_tick(
-                i,
-                row[0] < WALL_NEAR_M,
-                states[i].stagnation_ticks,
-                &states[i].phys,
-                &mut v,
-            );
-            v.store(&mut states[i]);
-            if dry {
+            let bits = life_bits[i];
+            if bits & LIFE_WALL != 0 {
+                states[i].wall_ticks += 1;
+            }
+            if bits & LIFE_TICK != 0 {
+                states[i].ticks_alive += 1;
+            }
+            if bits & LIFE_DRY != 0 {
                 self.tel_dry_beings += 1;
                 self.lap_dry[i] = true;
             }
             states[i].edge_row6 = row[1];
             states[i].edge_row7 = row[2];
         }
-        // 4. Command side effects; the alive gate used on the GPU must equal the real one.
+        // 4. Command side effects (the GPU alive gate is the life loop's own result).
         for i in 0..n {
             let r = &race[i];
-            // Same predicate as the host mapping (`life_left <= 0.0` means dead).
-            let alive = !(states[i].life_left <= 0.0);
-            if alive != (r.flags & RACE_OUT_ALIVE != 0) {
-                eprintln!(
-                    "[race-fused] alive gate mismatch for being {i} (host {alive}); invalidating the run"
-                );
-                return false;
-            }
-            let damage_expected = alive
-                && DANO_ESCALA.load(Ordering::Relaxed) > 0.0
-                && states[i].life_left > 0.0;
-            if damage_expected != (r.flags & RACE_OUT_DAMAGE != 0) {
-                eprintln!(
-                    "[race-fused] damage gate mismatch for being {i}; invalidating the run"
-                );
-                return false;
-            }
+            let alive = r.flags & RACE_OUT_ALIVE != 0;
             let s = &mut phys_states[i];
             s.throttle = r.throttle;
             s.steer = r.steer;
@@ -1152,10 +1234,6 @@ impl GpuCtx {
                 return false;
             }
             if alive {
-                if r.flags & RACE_OUT_DAMAGE != 0 {
-                    states[i].dano = r.dano;
-                    self.lap_damage[i] = r.lap_damage;
-                }
                 states[i].shift_cooldown = r.shift_cooldown;
                 states[i].shift_up_prev = r.shift_up_prev;
                 states[i].shift_down_prev = r.shift_down_prev;
@@ -1194,7 +1272,43 @@ impl GpuCtx {
         for i in 0..n {
             universe::gpu::physics::apply_output(&mut phys_states[i], &outs[i]);
         }
-        self.apply_physics_results(states, &phys_states, n, dt);
+        // gputick S4: impact damage, life and fuel as the GPU left them after physics
+        // (before the post-tick chain, which `main` applies at its own place).
+        let contact = self.collect_contact_metrics;
+        for i in 0..n {
+            let fb = F64_HEAD + i * F64_STRIDE;
+            let r = &race[i];
+            if contact {
+                states[i].collision_energy_j = f64s[fb + f64slot::COLLISION];
+                states[i].impact_count = states[i].impact_count.saturating_add(u32::from(
+                    body_out[i].flags & universe::gpu::race_action::BODY_IMPACT != 0,
+                ));
+            }
+            states[i].dano = r.dano;
+            self.lap_damage[i] = r.lap_damage;
+            states[i].life_left = f64s[fb + f64slot::LIFE_AFTER_TICK];
+            states[i].fuel = f64s[fb + f64slot::FUEL_AFTER_TICK];
+        }
+        self.apply_physics_results_inner(states, &phys_states, n, dt, false);
+        if prints_this_tick {
+            println!(
+                "  [perfil] post-tick chain on the GPU this tick: {}",
+                self.chain_active.is_some()
+            );
+        }
+        if let Some(req) = self.chain_active.take() {
+            let pick = |slot: usize| -> Vec<f64> {
+                (0..n).map(|i| f64s[F64_HEAD + i * F64_STRIDE + slot]).collect()
+            };
+            self.chain_out = Some(ChainOut {
+                body: body_out,
+                life: pick(f64slot::LIFE),
+                fuel: pick(f64slot::FUEL),
+                prog_acum: pick(f64slot::PROG_ACUM),
+                best: pick(f64slot::BEST),
+                tick_token: req.tick_token,
+            });
+        }
         // memory0 was written into the slot-7 mirror by the action pass.
         if let Some(t) = t_host {
             cpu_phases.push(("cpu.host_after_readback", t.elapsed().as_secs_f32() * 1000.0));
@@ -1239,8 +1353,20 @@ impl GpuCtx {
         n: usize,
         dt: f32,
     ) {
+        self.apply_physics_results_inner(states, phys_states, n, dt, true);
+    }
+
+    /// `host_impact = false`: the impact damage already ran on the GPU (gputick S4).
+    fn apply_physics_results_inner(
+        &mut self,
+        states: &mut [BeingState],
+        phys_states: &[PhysicsStateGpu],
+        n: usize,
+        dt: f32,
+        host_impact: bool,
+    ) {
         for i in 0..n {
-            if self.collect_contact_metrics && self.organism.is_none() {
+            if host_impact && self.collect_contact_metrics && self.organism.is_none() {
                 let contact = phys_states[i].contact_diagnostics();
                 states[i].collision_energy_j += f64::from(contact.energy_loss_j.max(0.0));
                 states[i].impact_count = states[i]
@@ -1409,7 +1535,14 @@ impl GpuCtx {
         // two-submission path, which is the host arithmetic itself, so the guard can only
         // select the reference path and never changes a result.
         let fused = self.fused_tick_eligible()
+            && self.f64_ok
             && action_inputs_are_normal(&states[..n], kan_knots, &self.per_being_heads, dt);
+        // gputick S4: a chain request is only honoured by a fused tick; otherwise `main`
+        // runs its host chain (it sees `chain_out == None`).
+        self.chain_out = None;
+        if !fused {
+            self.chain_request = None;
+        }
 
         let diagnostic_alive: Vec<bool> = if self.driving_diagnostics.is_some() {
             states.iter().map(|state| state.life_left > 0.0).collect()
@@ -2301,7 +2434,12 @@ impl GpuCtx {
                     * (std::mem::size_of::<universe::gpu::physics::PhysicsOutputGpu>()
                         + universe::gpu::retina_digest::EXTRA_OUT_STRIDE * 4
                         + std::mem::size_of::<universe::gpu::race_action::RaceOut>()
-                        + 3 * 4)) as u64;
+                        + 3 * 4
+                        + 32
+                        + std::mem::size_of::<universe::gpu::race_action::BodyOut>()
+                        + universe::gpu::race_action::F64_STRIDE * 8)
+                    + 8
+                    + universe::gpu::race_action::F64_HEAD * 8) as u64;
                 self.race = Some(RaceActionGpu::new(
                     self.device.clone(),
                     self.queue.clone(),
@@ -2317,25 +2455,9 @@ impl GpuCtx {
             fused_phys.reserve(n);
             for i in 0..n {
                 let st = &states[i];
-                // Alive gate after this tick's life loop, for each value of the two GPU
-                // facts it depends on: digest wall flag and reverse stagnation reset.
-                let mut alive_mask = 0u32;
-                for near in [false, true] {
-                    for reset in [false, true] {
-                        let mut v = LifeView::of(st);
-                        let stag = if reset { 0 } else { st.stagnation_ticks };
-                        self.life_tick(i, near, stag, &st.phys, &mut v);
-                        let k = (near as u32) * 2 + reset as u32;
-                        // Mapping gate of the host path: dead iff `life_left <= 0.0`.
-                        if !(v.life_left <= 0.0) {
-                            alive_mask |= 1u32 << k;
-                        }
-                        // D4 damage gate of the host path: `life_left > 0.0`.
-                        if v.life_left > 0.0 {
-                            alive_mask |= 1u32 << (4 + k);
-                        }
-                    }
-                }
+                // gputick S4: the life loop runs on the GPU (`race_body.wgsl` `race_life`);
+                // no speculative alive gate any more.
+                let alive_mask = 0u32;
                 let rpm_frac = st.phys.current_rpm / st.phys.max_rpm.max(1.0);
                 let rpm_high = rpm_frac > 0.9;
                 let rpm_excess = if rpm_high {
@@ -2423,6 +2545,105 @@ impl GpuCtx {
             if !self.phys_gpu.write_input(&fused_phys) {
                 return false;
             }
+            // ── gputick S4: life loop, impact damage and the post-tick chain ──────
+            use universe::gpu::race_action::{
+                BodyIn, BodyParams, F64_HEAD, F64_STRIDE, RaceBodyGpu, f64head, f64slot,
+            };
+            if self.race_body.is_none() {
+                self.race_body = Some(RaceBodyGpu::new(
+                    self.device.clone(),
+                    self.queue.clone(),
+                    self.capacity,
+                ));
+            }
+            let chain = self.chain_request.take();
+            let mut body_in: Vec<BodyIn> = Vec::with_capacity(n);
+            let mut f64s: Vec<f64> = vec![0.0; F64_HEAD + n * F64_STRIDE];
+            f64s[f64head::WALL_DRAIN] = WALL_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
+            f64s[f64head::STAG_DRAIN] = STAG_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
+            if let Some(c) = chain.as_ref() {
+                f64s[f64head::LIFE_CAP] = c.life_cap;
+                f64s[f64head::HOLE_DRAIN] = c.hole_drain;
+                f64s[f64head::GANHO] = c.ganho;
+            }
+            for i in 0..n {
+                let st = &states[i];
+                let fiacao = self.fiacao_custo.get(i.min(self.fiacao_custo.len().max(1) - 1));
+                let sensor = self.sensor_cost.get(i.min(self.sensor_cost.len().max(1) - 1));
+                let mut b = BodyIn {
+                    flags: (fiacao.is_some() as u32) | ((sensor.is_some() as u32) << 1),
+                    fiacao: fiacao.copied().unwrap_or(0.0),
+                    sensor: sensor.copied().unwrap_or(0.0),
+                    hole_cooldown: st.hole_cooldown_ticks,
+                    ..Default::default()
+                };
+                let fb = F64_HEAD + i * F64_STRIDE;
+                f64s[fb + f64slot::LIFE] = st.life_left;
+                f64s[fb + f64slot::FUEL] = st.fuel;
+                f64s[fb + f64slot::ENGINE_COST] = universe::gpu::body::fuel_load_scale(&st.phys);
+                f64s[fb + f64slot::COLLISION] = st.collision_energy_j;
+                f64s[fb + f64slot::FUEL_CAPACITY] = st.fuel_capacity;
+                if let Some(c) = chain.as_ref() {
+                    b.prog_prev = c.prog_prev[i];
+                    b.checkpoint = c.checkpoint[i];
+                    b.voltas = c.voltas[i];
+                    f64s[fb + f64slot::PROG_ACUM] = c.prog_acum[i];
+                    f64s[fb + f64slot::BEST] = c.best[i];
+                }
+                body_in.push(b);
+            }
+            let out_off = |field: usize| (field / 4) as u32;
+            use universe::gpu::physics::PhysicsOutputGpu as Po;
+            let (track, nwp, npor, ld, start, portal) = match chain.as_ref() {
+                Some(c) => (
+                    self.chain_track.clone(),
+                    self.chain_n_waypoints,
+                    self.chain_n_portals,
+                    c.lap_dist,
+                    self.chain_start_progress,
+                    c.portal_mode,
+                ),
+                None => (Vec::new(), 0, 0, 1.0, 0.0, false),
+            };
+            let bparams = BodyParams {
+                n_beings: n as u32,
+                zero_bits: 0,
+                phys_stride_words: (universe::gpu::physics::INPUT_WGSL_STRIDE / 4) as u32,
+                off_throttle: off(std::mem::offset_of!(PhysicsStateGpu, throttle)),
+                out_stride_words: (std::mem::size_of::<Po>() / 4) as u32,
+                off_out_pos_x: out_off(std::mem::offset_of!(Po, pos)),
+                off_out_pos_z: out_off(std::mem::offset_of!(Po, pos)) + 2,
+                off_out_impulse: out_off(std::mem::offset_of!(Po, _pad_lat)),
+                off_out_energy: out_off(std::mem::offset_of!(Po, _pad_eng)),
+                digest_stride: universe::gpu::retina_digest::EXTRA_OUT_STRIDE as u32,
+                fuel_on: FUEL_ON.load(Ordering::Relaxed) as u32,
+                contact_metrics: self.collect_contact_metrics as u32,
+                chain_on: chain.is_some() as u32,
+                portal_mode: portal as u32,
+                n_portals: npor,
+                n_waypoints: nwp,
+                off_arcs: 2 * nwp,
+                off_portals: 3 * nwp,
+                grid_size: self.grid_size_cpu,
+                setor_paga: SETOR_PAGA.load(Ordering::Relaxed) as u32,
+                refuel_laps: REFUEL_LAPS.load(Ordering::Relaxed),
+                life_earn_on: (LIFE_EARN.load(Ordering::Relaxed) > 0.0) as u32,
+                hole_cooldown_ticks: crate::survival::HOLE_DAMAGE_COOLDOWN_TICKS,
+                n_checkpoints: N_CHECKPOINTS,
+                custo_rpm: CUSTO_RPM.load(Ordering::Relaxed),
+                wall_near_m: WALL_NEAR_M,
+                damage_scale: DANO_ESCALA.load(Ordering::Relaxed),
+                lap_dist: ld,
+                start_progress: start,
+                cell_size: self.cell_size_cpu,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            self.race_body
+                .as_mut()
+                .unwrap()
+                .upload(&bparams, &body_in, &f64s, &track);
+            self.chain_active = chain;
         }
         // gputick S1: the wave copy into the perception staging buffer is only
         // needed on ticks where `read_after_submit` maps it.
@@ -4374,4 +4595,51 @@ fn action_inputs_are_normal(
         .iter()
         .all(|&x| !is_subnormal(x))
     })
+}
+
+/// gputick S4: per-tick state of `main`'s post-tick chain, handed to the GPU.
+pub struct ChainRequest {
+    pub prog_prev: Vec<f32>,
+    pub prog_acum: Vec<f64>,
+    pub best: Vec<f64>,
+    pub checkpoint: Vec<u32>,
+    pub voltas: Vec<u32>,
+    pub lap_dist: f32,
+    pub portal_mode: bool,
+    /// `life_cap() as f64`.
+    pub life_cap: f64,
+    /// `life_capacity.max(1.0) * HOLE_DAMAGE_FRACTION`, exactly as `apply_hole_contact`.
+    pub hole_drain: f64,
+    /// `LIFE_EARN as f64`.
+    pub ganho: f64,
+    /// Identifies the tick the request belongs to (checked by `main`).
+    pub tick_token: u64,
+}
+
+/// gputick S4: GPU results of the post-tick chain for every being of one tick.
+pub struct ChainOut {
+    pub body: Vec<universe::gpu::race_action::BodyOut>,
+    pub life: Vec<f64>,
+    pub fuel: Vec<f64>,
+    pub prog_acum: Vec<f64>,
+    pub best: Vec<f64>,
+    pub tick_token: u64,
+}
+
+impl GpuCtx {
+    /// gputick S4: track data the GPU chain needs (call when the world changes).
+    pub fn set_chain_track(&mut self, world: &VoxelWorld, portals: &[f32]) {
+        let mut t: Vec<f32> = Vec::with_capacity(world.waypoints_world.len() * 3 + portals.len());
+        for w in &world.waypoints_world {
+            t.push(w.x);
+            t.push(w.y);
+        }
+        t.extend_from_slice(&world.waypoint_arcs);
+        t.extend_from_slice(portals);
+        assert_eq!(world.waypoint_arcs.len(), world.waypoints_world.len());
+        self.chain_track = t;
+        self.chain_n_waypoints = world.waypoints_world.len() as u32;
+        self.chain_n_portals = portals.len() as u32;
+        self.chain_start_progress = world.start_progress;
+    }
 }

@@ -54,8 +54,7 @@ struct RaceParams {
 
 // Host → GPU, one per being (20 words).
 struct RaceIn {
-    alive_mask: u32,       // bit k=(near*2+reset): !(life_left <= 0) after the life loop in that case;
-                           // bit 4+k: life_left > 0 (the D4 damage gate), same case
+    alive_mask: u32,       // unused since gputick S4 (the life loop runs on the GPU)
     prev_steer: f32,
     speed: f32,            // |vel| of the pre-physics state, computed on the host
     rpm_excess: f32,       // ((rpm/max(max_rpm,1) - 0.9)/0.1).min(1.5), host
@@ -84,7 +83,7 @@ struct RaceState {
     failures: u32,
     since: f32,
     reset: u32,
-    _p0: u32,
+    life_bits: u32,        // written by race_body.wgsl `race_life` (gputick S4)
     _p1: u32,
     _p2: u32,
 }
@@ -292,11 +291,10 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pb = i * p.phys_stride_words;
     var gear = phys_in[pb + p.off_gear];
 
-    let near = select(0u, 1u, digest[i * p.digest_stride] < p.wall_near_m);
-    let case_bit = near * 2u + rs.reset;
-    let alive = ((r.alive_mask >> case_bit) & 1u) != 0u;
-    // Host D4 gate is `life_left > 0.0` (differs from `!(life_left <= 0.0)` only for NaN).
-    let life_pos = ((r.alive_mask >> (4u + case_bit)) & 1u) != 0u;
+    // gputick S4: the life loop ran on the GPU (`race_body.wgsl` `race_life`) just before
+    // this pass. bit0: !(life_left <= 0) (mapping gate); bit1: life_left > 0 (D4 gate).
+    let alive = (rs.life_bits & 1u) != 0u;
+    let life_pos = (rs.life_bits & 2u) != 0u;
 
     var thr: f32;
     var steer: f32;

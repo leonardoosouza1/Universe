@@ -197,7 +197,7 @@ impl RaceActionGpu {
         });
         let buf_in = mk("race-in", cap * std::mem::size_of::<RaceIn>(), U::STORAGE | U::COPY_DST);
         let buf_knots = mk("race-knots", cap * KNOTS_PER_BEING * 4, U::STORAGE | U::COPY_DST);
-        let buf_state = mk("race-state", cap * 32, U::STORAGE);
+        let buf_state = mk("race-state", cap * 32, U::STORAGE | U::COPY_SRC);
         let buf_out = mk(
             "race-out",
             cap * std::mem::size_of::<RaceOut>(),
@@ -229,6 +229,11 @@ impl RaceActionGpu {
 
     pub fn out_buffer(&self) -> &wgpu::Buffer {
         &self.buf_out
+    }
+
+    /// Reverse + life state (32 B per being).
+    pub fn state_buffer(&self) -> &wgpu::Buffer {
+        &self.buf_state
     }
 
     /// Uploads params (only when changed), per-being inputs and knots (only when changed).
@@ -320,5 +325,324 @@ impl RaceActionGpu {
     /// Action stage: after brain/slow/digest, before physics kernel A.
     pub fn encode_action(&mut self, enc: &mut wgpu::CommandEncoder, n: usize, b: &RaceBindings<'_>) {
         self.dispatch(enc, n, b, false);
+    }
+}
+
+// ── gputick S4: race body (life loop, impact damage, post-tick chain) ─────────
+
+/// f64 slots: constants first, then `F64_STRIDE` per being (see `race_body.wgsl`).
+pub const F64_HEAD: usize = 8;
+pub const F64_STRIDE: usize = 12;
+pub mod f64slot {
+    pub const LIFE: usize = 0;
+    pub const FUEL: usize = 1;
+    pub const ENGINE_COST: usize = 2;
+    pub const PROG_ACUM: usize = 3;
+    pub const BEST: usize = 4;
+    pub const COLLISION: usize = 5;
+    pub const LIFE_AFTER_TICK: usize = 6;
+    pub const FUEL_AFTER_TICK: usize = 7;
+    pub const FUEL_CAPACITY: usize = 8;
+}
+pub mod f64head {
+    pub const WALL_DRAIN: usize = 0;
+    pub const STAG_DRAIN: usize = 1;
+    pub const LIFE_CAP: usize = 2;
+    pub const HOLE_DRAIN: usize = 3;
+    pub const GANHO: usize = 4;
+}
+
+pub const LIFE_ALIVE: u32 = 1;
+pub const LIFE_POS: u32 = 2;
+pub const LIFE_WALL: u32 = 4;
+pub const LIFE_TICK: u32 = 8;
+pub const LIFE_DRY: u32 = 16;
+pub const BODY_IMPACT: u32 = 1;
+pub const BODY_CHAIN: u32 = 2;
+pub const BODY_HOLE: u32 = 4;
+pub const BODY_SECTOR: u32 = 8;
+pub const BODY_LAP: u32 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct BodyParams {
+    pub n_beings: u32,
+    pub zero_bits: u32,
+    pub phys_stride_words: u32,
+    pub off_throttle: u32,
+    pub out_stride_words: u32,
+    pub off_out_pos_x: u32,
+    pub off_out_pos_z: u32,
+    pub off_out_impulse: u32,
+    pub off_out_energy: u32,
+    pub digest_stride: u32,
+    pub fuel_on: u32,
+    pub contact_metrics: u32,
+    pub chain_on: u32,
+    pub portal_mode: u32,
+    pub n_portals: u32,
+    pub n_waypoints: u32,
+    pub off_arcs: u32,
+    pub off_portals: u32,
+    pub grid_size: u32,
+    pub setor_paga: u32,
+    pub refuel_laps: u32,
+    pub life_earn_on: u32,
+    pub hole_cooldown_ticks: u32,
+    pub n_checkpoints: u32,
+    pub custo_rpm: f32,
+    pub wall_near_m: f32,
+    pub damage_scale: f32,
+    pub lap_dist: f32,
+    pub start_progress: f32,
+    pub cell_size: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct BodyIn {
+    pub flags: u32,
+    pub fiacao: f32,
+    pub sensor: f32,
+    pub prog_prev: f32,
+    pub checkpoint: u32,
+    pub voltas: u32,
+    pub hole_cooldown: u32,
+    pub _p: [u32; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct BodyOut {
+    pub flags: u32,
+    pub setor: u32,
+    pub checkpoint: u32,
+    pub voltas: u32,
+    pub hole_cooldown: u32,
+    pub cur: f32,
+    pub avanco: f32,
+    pub _p: [u32; 5],
+}
+
+/// Extra bindings of the body passes that belong to other subsystems.
+pub struct BodyBindings<'a> {
+    pub digest: &'a wgpu::Buffer,
+    pub phys_in: &'a wgpu::Buffer,
+    pub phys_out: &'a wgpu::Buffer,
+    pub grid: &'a wgpu::Buffer,
+}
+
+pub struct RaceBodyGpu {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    capacity: usize,
+    pipeline_life: wgpu::ComputePipeline,
+    pipeline_post: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    buf_params: wgpu::Buffer,
+    buf_in: wgpu::Buffer,
+    pub buf_out: wgpu::Buffer,
+    pub buf_f64: wgpu::Buffer,
+    buf_track: wgpu::Buffer,
+    track_len: usize,
+    last_params: Option<BodyParams>,
+    last_track: Vec<f32>,
+    group: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>,
+}
+
+impl RaceBodyGpu {
+    /// Requires a device created with `SHADER_F64 | SHADER_INT64`.
+    pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>, capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("race-body"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("race_body.wgsl"))),
+        });
+        let mut entries = vec![uniform_entry(0)];
+        for b in 1..=7u32 {
+            entries.push(storage_entry(b, true));
+        }
+        for b in 8..=11u32 {
+            entries.push(storage_entry(b, false));
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("race-body-layout"),
+            entries: &entries,
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("race-body-pl"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let mk_pipe = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipeline_life = mk_pipe("race_life");
+        let pipeline_post = mk_pipe("race_post");
+        use wgpu::BufferUsages as U;
+        let mk = |label: &str, bytes: usize, usage: U| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.max(16) as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let buf_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("race-body-params"),
+            contents: bytemuck::bytes_of(&BodyParams::zeroed()),
+            usage: U::UNIFORM | U::COPY_DST,
+        });
+        let buf_in = mk("race-body-in", cap * std::mem::size_of::<BodyIn>(), U::STORAGE | U::COPY_DST);
+        let buf_out = mk("race-body-out", cap * std::mem::size_of::<BodyOut>(), U::STORAGE | U::COPY_SRC);
+        let buf_f64 = mk(
+            "race-body-f64",
+            (F64_HEAD + cap * F64_STRIDE) * 8,
+            U::STORAGE | U::COPY_DST | U::COPY_SRC,
+        );
+        let buf_track = mk("race-body-track", 16, U::STORAGE | U::COPY_DST);
+        Self {
+            device,
+            queue,
+            capacity: cap,
+            pipeline_life,
+            pipeline_post,
+            layout,
+            buf_params,
+            buf_in,
+            buf_out,
+            buf_f64,
+            buf_track,
+            track_len: 4,
+            last_params: None,
+            last_track: Vec::new(),
+            group: None,
+        }
+    }
+
+    pub fn f64_bytes(&self, n: usize) -> u64 {
+        ((F64_HEAD + n * F64_STRIDE) * 8) as u64
+    }
+
+    /// Uploads params (when changed), per-being inputs, the f64 block and the track data
+    /// (when changed). One call per submission.
+    pub fn upload(&mut self, params: &BodyParams, inputs: &[BodyIn], f64s: &[f64], track: &[f32]) {
+        assert!(inputs.len() <= self.capacity);
+        assert_eq!(f64s.len(), F64_HEAD + inputs.len() * F64_STRIDE);
+        if self.last_params.as_ref() != Some(params) {
+            self.queue
+                .write_buffer(&self.buf_params, 0, bytemuck::bytes_of(params));
+            self.last_params = Some(*params);
+        }
+        if !inputs.is_empty() {
+            self.queue
+                .write_buffer(&self.buf_in, 0, bytemuck::cast_slice(inputs));
+        }
+        self.queue
+            .write_buffer(&self.buf_f64, 0, bytemuck::cast_slice(f64s));
+        let same = self.last_track.len() == track.len()
+            && self
+                .last_track
+                .iter()
+                .zip(track)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        if !same && !track.is_empty() {
+            if track.len() > self.track_len {
+                self.buf_track = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("race-body-track"),
+                    size: (track.len() * 4).max(16) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.track_len = track.len();
+                self.group = None;
+            }
+            self.queue
+                .write_buffer(&self.buf_track, 0, bytemuck::cast_slice(track));
+            self.last_track = track.to_vec();
+        }
+    }
+
+    fn ensure_group(&mut self, race: &RaceActionGpu, b: &BodyBindings<'_>) {
+        let key = vec![
+            b.digest.clone(),
+            b.phys_in.clone(),
+            b.phys_out.clone(),
+            b.grid.clone(),
+            race.buf_in.clone(),
+            race.buf_state.clone(),
+            race.buf_out.clone(),
+            self.buf_track.clone(),
+        ];
+        if matches!(&self.group, Some((k, _)) if *k == key) {
+            return;
+        }
+        fn e(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: buf.as_entire_binding(),
+            }
+        }
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("race-body-bg"),
+            layout: &self.layout,
+            entries: &[
+                e(0, &self.buf_params),
+                e(1, &race.buf_in),
+                e(2, &self.buf_in),
+                e(3, b.digest),
+                e(4, b.phys_in),
+                e(5, b.phys_out),
+                e(6, &self.buf_track),
+                e(7, b.grid),
+                e(8, &race.buf_state),
+                e(9, &race.buf_out),
+                e(10, &self.buf_out),
+                e(11, &self.buf_f64),
+            ],
+        });
+        self.group = Some((key, group));
+    }
+
+    fn dispatch(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        n: usize,
+        race: &RaceActionGpu,
+        b: &BodyBindings<'_>,
+        post: bool,
+    ) {
+        self.ensure_group(race, b);
+        let group = &self.group.as_ref().unwrap().1;
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(if post { "pass-race-post" } else { "pass-race-life" }),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(if post {
+            &self.pipeline_post
+        } else {
+            &self.pipeline_life
+        });
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+    }
+
+    /// Life loop: after the digest, before `race_action`.
+    pub fn encode_life(&mut self, enc: &mut wgpu::CommandEncoder, n: usize, race: &RaceActionGpu, b: &BodyBindings<'_>) {
+        self.dispatch(enc, n, race, b, false);
+    }
+
+    /// Impact damage + post-tick chain: after physics kernel C.
+    pub fn encode_post(&mut self, enc: &mut wgpu::CommandEncoder, n: usize, race: &RaceActionGpu, b: &BodyBindings<'_>) {
+        self.dispatch(enc, n, race, b, true);
     }
 }
