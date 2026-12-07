@@ -282,6 +282,7 @@ pub const FLAGS: &[Flag] = &[
     flag("--obstacle-size",               &[],                             VALUE,  "visao step B: box side in grid cells, 1..=4 (default 2 = 6 m)"),
     flag("--obstacle-blind",              &[],                             SWITCH, "visao step B test control: the box collides but no sensor or retina sees it"),
     flag("--vision-dump",                 &[],                             VALUE,  "visao: write {out}/vision_dump.csv every N ticks (host vision rows of every car: 21 ray distances, log codes, signed speed, gear); host-only"),
+    flag("--reverse-shift-time",          &[],                             VALUE,  "visao: with --manual-reverse, seconds a change of direction spends in neutral (no drive), default 0.3"),
     flag("--manual-reverse",              &[],                             SWITCH, "visao: no automatic reverse; the reverse gear is a brain output (brain A intent[5], modular 4th motor row); senses ch89 reverse engaged, ch91 signed speed, ch61-63 rear rays"),
     flag("--neuromod-regions",            &["--neuromod-regioes"],         SWITCH, "M4 region conductor: the slow brain gates regions"),
     flag("--no-neuromod-regions",         &[],                             SWITCH, "disable the slow-brain region conductor (default)"),

@@ -153,7 +153,11 @@ pub fn vision_row(
         *slot = distance_box(grid, size, cell_size_m, position, dir, v::ray_horizon(k), true, bx).0;
     }
     row[v::VLONG_SLOT] = velocity[0] * forward[0] + velocity[1] * forward[1];
-    row[v::DIR_SLOT] = if gear == 0 { 1.0 } else { 0.0 };
+    row[v::DIR_SLOT] = match gear {
+        0 => 1.0,
+        1 => 0.5,
+        _ => 0.0,
+    };
     row
 }
 

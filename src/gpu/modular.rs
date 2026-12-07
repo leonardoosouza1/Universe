@@ -153,7 +153,7 @@ pub const INPUT_PRESETS: &[(&str, &[u16])] = &[
     ("approach", &[102, 103, 104, 105]),
     // visao --forward-fan: 16 fan rays ±45° to 150 m, side rays ±67.5°, rear rays
     // (back, back-left, back-right) — `gpu::vision`
-    ("fan", &[144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 92, 93, 61, 62, 63]),
+    ("fan", &[144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 125, 92, 93, 61, 62, 63]),
     // visao --manual-reverse: reverse engaged (89), signed longitudinal speed (91), rear rays
     ("reverse", &[89, 91, 61, 62, 63]),
 ];
@@ -293,6 +293,18 @@ impl ModularBrain {
     /// recurrent ~ N(0, 0.5/sqrt(W)) (spectral radius near 0.5), biases 0,
     /// tau log-uniform in the layer range.
     pub fn random(inputs: &[u16], specs: &[LayerSpec], seed: u64) -> Result<Self, String> {
+        Self::random_with(inputs, specs, seed, false)
+    }
+
+    /// visao A2: `random`, plus (when `reverse_row`) a reverse motor row drawn like the
+    /// other motor rows (N(0, 1/sqrt(motor_in)), bias 0) AFTER every other number, so
+    /// the rest of the brain is the same as `random` with the same seed.
+    pub fn random_with(
+        inputs: &[u16],
+        specs: &[LayerSpec],
+        seed: u64,
+        reverse_row: bool,
+    ) -> Result<Self, String> {
         let mut b = Self {
             inputs: inputs.to_vec(),
             layers: Vec::new(),
@@ -308,6 +320,11 @@ impl ModularBrain {
         }
         let mi = b.motor_in();
         b.motor = gauss_vec(&mut rng, N_MOTOR * mi, 1.0 / (mi as f32).sqrt());
+        if reverse_row {
+            let mut r = gauss_vec(&mut rng, mi, 1.0 / (mi as f32).sqrt());
+            r.push(0.0);
+            b.rev = Some(r);
+        }
         b.plugged_at = b.layers.len() as u32;
         b.validate()?;
         Ok(b)
@@ -1016,7 +1033,15 @@ mod tests {
         assert!(c.rev.as_ref().unwrap().iter().any(|&w| w != 0.0));
         let l = GpuLayout::of(&r);
         assert_eq!(l.stride, GpuLayout::of(&b).stride + mi + 1);
-        assert!(parse_inputs("fan").unwrap().len() == 21 && parse_inputs("reverse").unwrap().len() == 5);
+        assert!(parse_inputs("fan").unwrap().len() == 22 && parse_inputs("reverse").unwrap().len() == 5);
+        // A2: a new random brain with the row = the same brain plus a random row.
+        let inp = parse_inputs("walls,speed").unwrap();
+        let sp = LayerSpec::parse_list("liquid:16:1-8").unwrap();
+        let a = ModularBrain::random(&inp, &sp, 7).unwrap();
+        let b = ModularBrain::random_with(&inp, &sp, 7, true).unwrap();
+        assert_eq!((a.layers.clone(), a.motor.clone()), (b.layers.clone(), b.motor.clone()));
+        let row = b.rev.as_ref().unwrap();
+        assert!(row[..row.len() - 1].iter().any(|&w| w != 0.0) && row[row.len() - 1] == 0.0);
     }
 
     #[test]

@@ -96,10 +96,10 @@ fn in_box(cx: i32, cz: i32) -> bool {
     return cx >= b.x && cx <= b.z && cz >= b.y && cz <= b.w;
 }
 
-const VISION_STRIDE: u32 = 24u;
+const VISION_STRIDE: u32 = 28u;
 // (cos, sin) f32 bits of the 21 vision rays (vision.rs RAY_CS_BITS, checked by a test):
-// fan k = -45 + 6k degrees, rear 180/-150/+150, side -67.5/+67.5. right = (-fz, fx).
-const RAY_CS = array<vec2<u32>, 21>(
+// fan k = -45 + 6k degrees, rear 180/-150/+150, side -67.5/+67.5, centre 0. right = (-fz, fx).
+const RAY_CS = array<vec2<u32>, 22>(
     vec2<u32>(0x3f3504f3u, 0xbf3504f3u),
     vec2<u32>(0x3f46f30au, 0xbf211b24u),
     vec2<u32>(0x3f56b31du, 0xbf0b6d77u),
@@ -121,6 +121,7 @@ const RAY_CS = array<vec2<u32>, 21>(
     vec2<u32>(0xbf5db3d7u, 0x3f000000u),
     vec2<u32>(0x3ec3ef15u, 0xbf6c835eu),
     vec2<u32>(0x3ec3ef15u, 0x3f6c835eu),
+    vec2<u32>(0x3f800000u, 0x00000000u),
 );
 
 const F64_HEAD: u32 = 8u;
@@ -515,10 +516,10 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     race_in[i] = ri;
     let grass = select(0u, 1u, voxel_at(px, pz) == 0u);
     if ((p.vision_flags & 3u) != 0u) {
-        // visao: the 21 rays use the exact DDA of the probes above (host:
+        // visao: the 22 rays use the exact DDA of the probes above (host:
         // `wall_probes::vision_row`). dir = fwd*cos + right*sin, right = (-fz, fx).
         let vb = i * VISION_STRIDE;
-        for (var k = 0u; k < 21u; k = k + 1u) {
+        for (var k = 0u; k < 22u; k = k + 1u) {
             let c = bitcast<f32>(RAY_CS[k].x);
             let s = bitcast<f32>(RAY_CS[k].y);
             let dx = nf(nf(fx * c) + nf(-fz * s));
@@ -529,9 +530,9 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let vx = ph(i, p.off_vel);
         let vz = ph(i, p.off_vel + 2u);
-        vision[vb + 21u] = nf(nf(vx * fx) + nf(vz * fz));
-        vision[vb + 22u] = select(0.0, 1.0, phys[i * p.phys_stride_words + p.off_gear] == 0u);
-        vision[vb + 23u] = 0.0;
+        vision[vb + 22u] = nf(nf(vx * fx) + nf(vz * fz));
+        let g = phys[i * p.phys_stride_words + p.off_gear];
+        vision[vb + 23u] = select(select(0.0, 0.5, g == 1u), 1.0, g == 0u);
     }
     sense_out[i] = SenseOut(dist_l, dist_r, dist_f,
         grass | select(0u, 2u, numeric_edge) | select(0u, 4u, box_front));

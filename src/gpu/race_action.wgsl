@@ -72,8 +72,8 @@ struct RaceIn {
     rev_since: f32,
     fwd_dist: f32,
     stagnation: u32,
-    _p0: u32,
-    _p1: u32,
+    shift_timer: f32,      // visao A2 --manual-reverse: remaining shift time (s)
+    shift_target: u32,     // visao A2: 1 = shifting to reverse, 0 = to forward
 }
 
 // Reverse state after this tick's step (8 words).
@@ -298,6 +298,10 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.manual_rev != 0u) {
         raw_rev = intents[ib + p.manual_rev - 1u];
         o.raw_rev_bits = bitcast<u32>(raw_rev);
+        // A2: the shift state travels in rev_lockout/rev_failures in this mode (a dead
+        // car keeps it unchanged).
+        o.rev_lockout = r.shift_timer;
+        o.rev_failures = r.shift_target;
     }
 
     let pb = i * p.phys_stride_words;
@@ -349,23 +353,36 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
         let is_reversing = rs.remaining > 0.0;
         let in_lockout = rs.lockout > 0.0;
         if (p.manual_rev != 0u) {
-            // visao --manual-reverse: every pedal and the wheel are the brain's; the
-            // reverse gear (0) engages when the brain's reverse command is > 0.5 and
-            // leaves when it is <= 0.5, but a change of direction only happens below
-            // MANUAL_REV_ENGAGE_SPEED (a real gearbox cannot swap direction at speed).
+            // visao --manual-reverse (A2): every pedal and the wheel are the brain's.
+            // A change of direction needs |v| < 2 m/s, a command above 0.5 (to reverse) or
+            // below 0.3 (back to forward), and passes through neutral (gear 1, no drive)
+            // for the shift time (p.rev_min_duration in this mode). Host mirror:
+            // statics.rs `manual_reverse_step`.
             thr = m_thr;
             steer = filtered;
             brake = m_brake;
-            let want_rev = raw_rev > 0.5;
             let slow_enough = r.speed < 2.0;
-            if (gear == 0u) {
-                if (!want_rev && slow_enough) { gear = 2u; }
-            } else if (want_rev && slow_enough) {
-                gear = 0u;
+            var timer = r.shift_timer;
+            var shift_to = r.shift_target;
+            if (timer > 0.0) {
+                timer = rmax(timer - p.dt, 0.0);
+                if (timer <= 0.0) { gear = select(2u, 0u, shift_to == 1u); } else { gear = 1u; }
+            } else if (gear == 0u) {
+                if (raw_rev < 0.3 && slow_enough) {
+                    shift_to = 0u;
+                    timer = p.rev_min_duration;
+                    gear = select(2u, 1u, timer > 0.0);
+                }
+            } else if (raw_rev > 0.5 && slow_enough) {
+                shift_to = 1u;
+                timer = p.rev_min_duration;
+                gear = select(0u, 1u, timer > 0.0);
             } else {
                 if (gear <= 1u) { gear = 2u; }
                 if (gear > 2u && r.speed < 3.0) { gear = gear - 1u; }
             }
+            o.rev_lockout = timer;
+            o.rev_failures = shift_to;
         } else if (is_reversing) {
             thr = p.rev_pedal;
             if (rs.failures == 0u) {
@@ -407,7 +424,7 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             steer = steer * (1.0 - nf(0.3 * d));
         }
         // ── gearbox ──
-        if (p.gearbox_mode > 0u && !is_reversing && !(p.manual_rev != 0u && gear == 0u)) {
+        if (p.gearbox_mode > 0u && !is_reversing && !(p.manual_rev != 0u && gear <= 1u)) {
             let engaged = gear >= 2u && r.speed > 3.5;
             var cd = rmax(r.shift_cooldown - p.dt, 0.0);
             if (cd <= 0.0) {

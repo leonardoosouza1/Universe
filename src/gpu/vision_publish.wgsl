@@ -15,6 +15,8 @@ struct VisionParams {
 @group(0) @binding(0) var<uniform> p: VisionParams;
 @group(0) @binding(1) var<storage, read> vision: array<f32>;
 @group(0) @binding(2) var<storage, read_write> wave: array<atomic<u32>>;
+// 127 thresholds for the 150 m horizon, then 127 for 40 m (vision.rs `threshold_tables`).
+@group(0) @binding(3) var<storage, read> thresh: array<f32>;
 
 fn set_channel(being: u32, ch: u32, val: i32) {
     let w = being * p.wave_u32s + ch / 4u;
@@ -24,10 +26,14 @@ fn set_channel(being: u32, ch: u32, val: i32) {
     atomicOr(&wave[w], byte_val << sh);
 }
 
-// 0 = touching, 127 = at the horizon; log scale so that near and far both resolve.
-fn log_code(d: f32, horizon: f32) -> i32 {
-    let v = 127.0 * log(1.0 + max(d, 0.0) * 0.5) / log(1.0 + horizon * 0.5);
-    return clamp(i32(round(v)), 0, 127);
+// 0 = touching, 127 = at the horizon; log-spaced thresholds (exact host mirror:
+// `vision::log_code` counts the same f32 table). `t0` = 0 (150 m) or 127 (40 m).
+fn log_code(d: f32, t0: u32) -> i32 {
+    var c = 0;
+    for (var k = 0u; k < 127u; k = k + 1u) {
+        if (d >= thresh[t0 + k]) { c = c + 1; }
+    }
+    return c;
 }
 
 @compute @workgroup_size(64)
@@ -39,18 +45,20 @@ fn vision_publish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let manual = (p.flags & 2u) != 0u;
     if (fan) {
         for (var k = 0u; k < 16u; k = k + 1u) {
-            set_channel(i, 144u + k, log_code(vision[b + k], 150.0));
+            set_channel(i, 144u + k, log_code(vision[b + k], 0u));
         }
-        set_channel(i, 92u, log_code(vision[b + 19u], 150.0));
-        set_channel(i, 93u, log_code(vision[b + 20u], 150.0));
+        set_channel(i, 92u, log_code(vision[b + 19u], 0u));
+        set_channel(i, 93u, log_code(vision[b + 20u], 0u));
+        set_channel(i, 125u, log_code(vision[b + 21u], 0u));
     }
     if (fan || manual) {
-        set_channel(i, 61u, log_code(vision[b + 16u], 40.0));
-        set_channel(i, 62u, log_code(vision[b + 17u], 40.0));
-        set_channel(i, 63u, log_code(vision[b + 18u], 40.0));
+        set_channel(i, 61u, log_code(vision[b + 16u], 127u));
+        set_channel(i, 62u, log_code(vision[b + 17u], 127u));
+        set_channel(i, 63u, log_code(vision[b + 18u], 127u));
     }
     if (manual) {
-        set_channel(i, 89u, select(0, 127, vision[b + 22u] > 0.5));
-        set_channel(i, 91u, clamp(i32(round(vision[b + 21u] * 4.0)), -127, 127));
+        let dir = vision[b + 23u];
+        set_channel(i, 89u, select(select(0, 64, dir > 0.25), 127, dir > 0.75));
+        set_channel(i, 91u, clamp(i32(floor(vision[b + 22u] * 4.0 + 0.5)), -127, 127));
     }
 }
