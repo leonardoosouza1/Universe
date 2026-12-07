@@ -195,7 +195,11 @@ impl RaceActionGpu {
             contents: bytemuck::bytes_of(&RaceParams::zeroed()),
             usage: U::UNIFORM | U::COPY_DST,
         });
-        let buf_in = mk("race-in", cap * std::mem::size_of::<RaceIn>(), U::STORAGE | U::COPY_DST);
+        let buf_in = mk(
+            "race-in",
+            cap * std::mem::size_of::<RaceIn>(),
+            U::STORAGE | U::COPY_DST | U::COPY_SRC,
+        );
         let buf_knots = mk("race-knots", cap * KNOTS_PER_BEING * 4, U::STORAGE | U::COPY_DST);
         let buf_state = mk("race-state", cap * 32, U::STORAGE | U::COPY_SRC);
         let buf_out = mk(
@@ -343,6 +347,9 @@ pub mod f64slot {
     pub const LIFE_AFTER_TICK: usize = 6;
     pub const FUEL_AFTER_TICK: usize = 7;
     pub const FUEL_CAPACITY: usize = 8;
+    pub const DIST_ACUM: usize = 9;
+    pub const PASSO: usize = 10;
+    pub const CENTER_PROG: usize = 11;
     /// Life and fuel right after `race_life` (S4b shadow check).
     pub const LIFE_AFTER_LOOP: usize = 12;
     pub const FUEL_AFTER_LOOP: usize = 13;
@@ -401,6 +408,14 @@ pub struct BodyParams {
     pub lap_dist: f32,
     pub start_progress: f32,
     pub cell_size: f32,
+    pub s5_yaw: u32,
+    pub s5_chain: u32,
+    pub centro_simetrico: u32,
+    pub off_out_fwd: u32,
+    pub off_out_lat: u32,
+    pub off_out_av_y: u32,
+    pub dt: f32,
+    pub half_track: f32,
     pub _pad0: u32,
     pub _pad1: u32,
 }
@@ -415,7 +430,11 @@ pub struct BodyIn {
     pub checkpoint: u32,
     pub voltas: u32,
     pub hole_cooldown: u32,
-    pub _p: [u32; 5],
+    pub pos_prev_x: f32,
+    pub pos_prev_z: f32,
+    pub wp_near: u32,
+    pub joy_tick: f32,
+    pub joy_streak: f32,
 }
 
 #[repr(C)]
@@ -430,7 +449,9 @@ pub struct BodyOut {
     pub avanco: f32,
     pub dano_d4: f32,
     pub lap_damage_d4: f32,
-    pub _p: [u32; 3],
+    pub wp_near: u32,
+    pub joy_tick: f32,
+    pub joy_streak: f32,
 }
 
 /// Extra bindings of the body passes that belong to other subsystems.
@@ -469,7 +490,8 @@ impl RaceBodyGpu {
         });
         let mut entries = vec![uniform_entry(0)];
         for b in 1..=7u32 {
-            entries.push(storage_entry(b, true));
+            // binding 5 (physics output) is written by the S5 yaw.
+            entries.push(storage_entry(b, b != 5));
         }
         for b in 8..=11u32 {
             entries.push(storage_entry(b, false));
@@ -651,5 +673,249 @@ impl RaceBodyGpu {
     /// Impact damage + post-tick chain: after physics kernel C.
     pub fn encode_post(&mut self, enc: &mut wgpu::CommandEncoder, n: usize, race: &RaceActionGpu, b: &BodyBindings<'_>) {
         self.dispatch(enc, n, race, b, true);
+    }
+}
+
+// ── gputick S5: host sensors on the GPU (`race_sense.wgsl`) ───────────────────
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct SenseParams {
+    pub n_beings: u32,
+    pub phys_stride_words: u32,
+    pub temporal_stride: u32,
+    pub grid_size: u32,
+    pub n_points: u32,
+    pub life_cap: u32,
+    pub body_on: u32,
+    pub fuel_tank_on: u32,
+    pub continuous: u32,
+    pub _q: [u32; 3],
+    pub cell_size: f32,
+    pub half_width: f32,
+    pub total_len: f32,
+    pub line_half_width: f32,
+    pub off_pos: u32,
+    pub off_fwd: u32,
+    pub off_lat: u32,
+    pub off_vel: u32,
+    pub off_av_y: u32,
+    pub off_wheels: u32,
+    pub off_rpm: u32,
+    pub off_max_rpm: u32,
+    pub off_gear: u32,
+    pub off_steer: u32,
+    pub off_brake: u32,
+    pub off_engine_temp: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct SenseIn {
+    pub joy_tick: f32,
+    pub joy_streak: f32,
+    pub edge6: f32,
+    pub edge7: f32,
+    pub h0: f32,
+    pub h1: f32,
+    pub h2: f32,
+    pub _p0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct SenseOut {
+    pub dist_l: f32,
+    pub dist_r: f32,
+    pub dist_f: f32,
+    pub on_grass: u32,
+}
+
+pub struct SenseBindings<'a> {
+    pub phys: &'a wgpu::Buffer,
+    pub grid: &'a wgpu::Buffer,
+    pub f64s: &'a wgpu::Buffer,
+    pub race_in: &'a wgpu::Buffer,
+    pub temporal: &'a wgpu::Buffer,
+    pub poses_retina: &'a wgpu::Buffer,
+    pub poses_percept: &'a wgpu::Buffer,
+}
+
+pub struct RaceSenseGpu {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    capacity: usize,
+    /// Three passes (probes, racing line, proprioception): one big kernel made the
+    /// RADV/ACO compiler crash in `create_compute_pipeline`, the same failure the physics
+    /// and perception kernels hit before they were split.
+    pipelines: [wgpu::ComputePipeline; 3],
+    layout: wgpu::BindGroupLayout,
+    buf_params: wgpu::Buffer,
+    buf_in: wgpu::Buffer,
+    pub buf_out: wgpu::Buffer,
+    buf_line: wgpu::Buffer,
+    line_len: usize,
+    last_params: Option<SenseParams>,
+    last_line: Vec<f32>,
+    group: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>,
+}
+
+impl RaceSenseGpu {
+    pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>, capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("race-sense"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("race_sense.wgsl"))),
+        });
+        let mut entries = vec![uniform_entry(0)];
+        for b in 1..=5u32 {
+            entries.push(storage_entry(b, true));
+        }
+        for b in 6..=10u32 {
+            entries.push(storage_entry(b, false));
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("race-sense-layout"),
+            entries: &entries,
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("race-sense-pl"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let mk_pipe = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipelines = [mk_pipe("sense_probes"), mk_pipe("sense_line"), mk_pipe("sense_prop")];
+        use wgpu::BufferUsages as U;
+        let mk = |label: &str, bytes: usize, usage: U| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.max(16) as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let buf_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("race-sense-params"),
+            contents: bytemuck::bytes_of(&SenseParams::zeroed()),
+            usage: U::UNIFORM | U::COPY_DST,
+        });
+        let buf_in = mk("race-sense-in", cap * std::mem::size_of::<SenseIn>(), U::STORAGE | U::COPY_DST);
+        let buf_out = mk("race-sense-out", cap * std::mem::size_of::<SenseOut>(), U::STORAGE | U::COPY_SRC);
+        let buf_line = mk("race-sense-line", 16, U::STORAGE | U::COPY_DST);
+        Self {
+            device,
+            queue,
+            capacity: cap,
+            pipelines,
+            layout,
+            buf_params,
+            buf_in,
+            buf_out,
+            buf_line,
+            line_len: 4,
+            last_params: None,
+            last_line: Vec::new(),
+            group: None,
+        }
+    }
+
+    /// `line`: points (x,z pairs), tangents (x,z pairs), arc — uploaded when changed.
+    pub fn upload(&mut self, params: &SenseParams, inputs: &[SenseIn], line: &[f32]) {
+        assert!(inputs.len() <= self.capacity);
+        if self.last_params.as_ref() != Some(params) {
+            self.queue
+                .write_buffer(&self.buf_params, 0, bytemuck::bytes_of(params));
+            self.last_params = Some(*params);
+        }
+        if !inputs.is_empty() {
+            self.queue
+                .write_buffer(&self.buf_in, 0, bytemuck::cast_slice(inputs));
+        }
+        let same = self.last_line.len() == line.len()
+            && self
+                .last_line
+                .iter()
+                .zip(line)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        if !same && !line.is_empty() {
+            if line.len() > self.line_len {
+                self.buf_line = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("race-sense-line"),
+                    size: (line.len() * 4).max(16) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.line_len = line.len();
+                self.group = None;
+            }
+            self.queue
+                .write_buffer(&self.buf_line, 0, bytemuck::cast_slice(line));
+            self.last_line = line.to_vec();
+        }
+    }
+
+    pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, n: usize, b: &SenseBindings<'_>) {
+        let key = vec![
+            b.phys.clone(),
+            b.grid.clone(),
+            b.f64s.clone(),
+            b.race_in.clone(),
+            b.temporal.clone(),
+            b.poses_retina.clone(),
+            b.poses_percept.clone(),
+            self.buf_line.clone(),
+        ];
+        if !matches!(&self.group, Some((k, _)) if *k == key) {
+            fn e(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+                wgpu::BindGroupEntry {
+                    binding,
+                    resource: buf.as_entire_binding(),
+                }
+            }
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("race-sense-bg"),
+                layout: &self.layout,
+                entries: &[
+                    e(0, &self.buf_params),
+                    e(1, b.phys),
+                    e(2, &self.buf_in),
+                    e(3, &self.buf_line),
+                    e(4, b.grid),
+                    e(5, b.f64s),
+                    e(6, b.race_in),
+                    e(7, b.temporal),
+                    e(8, b.poses_retina),
+                    e(9, b.poses_percept),
+                    e(10, &self.buf_out),
+                ],
+            });
+            self.group = Some((key, group));
+        }
+        let group = &self.group.as_ref().unwrap().1;
+        for pipe in &self.pipelines {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pass-race-sense"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+        }
+    }
+}
+
+impl RaceActionGpu {
+    /// Per-being inputs buffer (written by `race_sense` in S5).
+    pub fn in_buffer(&self) -> &wgpu::Buffer {
+        &self.buf_in
     }
 }

@@ -1537,6 +1537,12 @@ fn main() {
                 "--shadow-host-check" => {
                     SHADOW_HOST_CHECK.store(true, Ordering::Relaxed);
                 }
+                "--host-sensors" => {
+                    HOST_SENSORS.store(true, Ordering::Relaxed);
+                }
+                "--sense-compare" => {
+                    SENSE_COMPARE.store(true, Ordering::Relaxed);
+                }
                 "--driving-diagnostics" => {
                     driving_diagnostics_on = true;
                 }
@@ -7506,6 +7512,10 @@ fn main() {
                     life_cap: life_cap() as f64,
                     hole_drain: life_capacity.max(1.0) * survival::HOLE_DAMAGE_FRACTION,
                     ganho: LIFE_EARN.load(Ordering::Relaxed) as f64,
+                    pos_prev: pos_prev[..n_seres].iter().map(|p| [p[0], p[2]]).collect(),
+                    dist_acum: dist_acum[..n_seres].to_vec(),
+                    centro_simetrico,
+                    half_track: (track_width * 0.5).max(1.0),
                     tick_token: tick_i as u64,
                 });
             }
@@ -7605,8 +7615,20 @@ fn main() {
                 let dx = (p1[0] - pos_prev[i][0]) as f64;
                 let dz = (p1[2] - pos_prev[i][2]) as f64;
                 if states[i].life_left > 0.0 {
-                    let passo = (dx * dx + dz * dz).sqrt();
-                    dist_acum[i] += passo;
+                    // gputick S5: the odometer ran on the GPU (`race_post`, f64).
+                    let s5c = chain.as_ref().filter(|c| c.s5);
+                    let passo = if let Some(c) = s5c {
+                        if sense_compare() {
+                            let hp = (dx * dx + dz * dz).sqrt();
+                            ctx.sense_compare_add("odometer", c.passo[i] as f32, hp as f32);
+                        }
+                        dist_acum[i] = c.dist_acum[i];
+                        c.passo[i]
+                    } else {
+                        let passo = (dx * dx + dz * dz).sqrt();
+                        dist_acum[i] += passo;
+                        passo
+                    };
                     // C0: one tick charged to the sector this being is in. Inside the
                     // `life_left > 0` guard on purpose — a corpse is pinned to
                     // `throttle=0, brake=1` and its ticks are not lap time. It follows
@@ -7691,7 +7713,21 @@ fn main() {
                     {
                         // #292 review H3: one function for the training pass and the
                         // `--tracks-per-gen` / own-tank held-out evaluator.
-                        let (vox, spd) = joy_update(&ctx, &mut states[i]);
+                        // gputick S5: joy ran on the GPU (after the GPU yaw).
+                        let (vox, spd) = if let Some(c) = s5c {
+                            let b = c.body[i];
+                            if sense_compare() {
+                                let mut probe = states[i].clone();
+                                joy_update(&ctx, &mut probe);
+                                ctx.sense_compare_add("joy_tick", b.joy_tick, probe.joy_tick);
+                                ctx.sense_compare_add("joy_streak", b.joy_streak, probe.joy_streak);
+                            }
+                            states[i].joy_tick = b.joy_tick;
+                            states[i].joy_streak = b.joy_streak;
+                            (0u32, 0.0f32)
+                        } else {
+                            joy_update(&ctx, &mut states[i])
+                        };
                         let life_capacity = if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
                             life_cap().max(1) as f64
                         } else {
@@ -7737,6 +7773,10 @@ fn main() {
                     // CENTRALIZAÇÃO: distância ao eixo pelo waypoint mais próximo,
                     // com busca LOCAL (±4) a partir do índice cacheado — o progresso é
                     // monotônico, então o waypoint mais próximo também avança.
+                    // gputick S5: centering ran on the GPU; host formula only to compare.
+                    let center_before = states[i].center_prog;
+                    let wp_before = states[i].wp_near;
+                    if s5c.is_none() || sense_compare() {
                     let wps = &world.waypoints_world;
                     let nwp = wps.len();
                     let mut melhor = states[i].wp_near;
@@ -7772,6 +7812,17 @@ fn main() {
                         states[i].center_prog += avanco * prox;
                     } else if avanco > 0.0 {
                         states[i].center_prog += avanco * prox;
+                    }
+                    }
+                    if let Some(c) = s5c {
+                        let b = c.body[i];
+                        if sense_compare() {
+                            ctx.sense_compare_add("centering", c.center_prog[i] as f32, states[i].center_prog as f32);
+                            ctx.sense_compare_add("centering_wp", b.wp_near as f32, states[i].wp_near as f32);
+                        }
+                        let _ = (center_before, wp_before);
+                        states[i].wp_near = b.wp_near as usize;
+                        states[i].center_prog = c.center_prog[i];
                     }
 
                     if let Some((c, b)) = gpu {
@@ -8112,6 +8163,9 @@ fn main() {
         }
         let n_ticks = executed_ticks;
         println!("  [gputick] gen {gen_abs} {}", ctx.path_line());
+        if sense_compare() {
+            ctx.sense_compare_report(&format!("gen {gen_abs}"));
+        }
         if organism_taxi {
             std::fs::write(format!("{out_dir}/organism_episode_gen{gen_abs:04}.json"),
                 serde_json::json!({"schema_version":1,"end_reason":episode_end_reason,"ticks_executed":executed_ticks,

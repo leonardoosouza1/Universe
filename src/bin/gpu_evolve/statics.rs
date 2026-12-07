@@ -679,3 +679,15 @@ pub static SHADOW_HOST_CHECK: std::sync::atomic::AtomicBool =
 pub fn shadow_host_check() -> bool {
     SHADOW_HOST_CHECK.load(Ordering::Relaxed)
 }
+/// gputick S5: `--host-sensors` keeps the S4 path (host sensors, host yaw/odometer/joy/
+/// centering), which reproduces the old ruler bit for bit. Off = sensors on the GPU.
+pub static HOST_SENSORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn host_sensors() -> bool {
+    HOST_SENSORS.load(Ordering::Relaxed)
+}
+/// gputick S5 validation: `--sense-compare` also runs the host sensor formulas on the same
+/// state and prints per-family max relative differences (GPU values still drive the car).
+pub static SENSE_COMPARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn sense_compare() -> bool {
+    SENSE_COMPARE.load(Ordering::Relaxed)
+}

@@ -1650,6 +1650,28 @@ impl PerceptionGpu {
         )
     }
 
+    /// gputick S5: same as `bind_and_dispatch` but the poses were already written on the
+    /// GPU (`race_sense`), so no host upload happens.
+    pub fn bind_and_dispatch_gpu_poses(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        n: usize,
+        buf_retina_fisica: &wgpu::Buffer,
+    ) -> u64 {
+        let n = n.min(self.capacity);
+        if n == 0 {
+            return 0;
+        }
+        self.encode_prepared(
+            enc,
+            device,
+            n,
+            buf_retina_fisica,
+            BODY_CHANNELS_ON.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     pub fn poses_buffer(&self) -> &wgpu::Buffer {
         &self.buf_poses
     }

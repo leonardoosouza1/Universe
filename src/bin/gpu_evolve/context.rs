@@ -90,6 +90,11 @@ pub struct GpuCtx {
     pub race: Option<universe::gpu::race_action::RaceActionGpu>,
     /// gputick S4: life loop, impact damage and post-tick chain (needs SHADER_F64+INT64).
     pub race_body: Option<universe::gpu::race_action::RaceBodyGpu>,
+    /// gputick S5: host sensors on the GPU.
+    pub race_sense: Option<universe::gpu::race_action::RaceSenseGpu>,
+    cmp_staging: Option<wgpu::Buffer>,
+    /// gputick S5 `--sense-compare` statistics per sensor family.
+    pub sense_cmp: std::collections::BTreeMap<&'static str, SenseStat>,
     pub f64_ok: bool,
     /// Set by `main` right before a training tick to run its post-tick chain on the GPU.
     pub chain_request: Option<ChainRequest>,
@@ -791,6 +796,9 @@ impl GpuCtx {
             retina_bg_cache: None,
             race: None,
             race_body: None,
+            race_sense: None,
+            cmp_staging: None,
+            sense_cmp: Default::default(),
             f64_ok,
             chain_request: None,
             chain_active: None,
@@ -995,6 +1003,8 @@ impl GpuCtx {
         tick_t0: Option<std::time::Instant>,
         t_rec_gpu: Option<std::time::Instant>,
         mut cpu_phases: Vec<(&'static str, f32)>,
+        s5: bool,
+        cmp_host: (Vec<u32>, Vec<f32>),
     ) -> bool {
         use universe::gpu::physics::PhysicsOutputGpu;
         use universe::gpu::race_action::{RACE_OUT_ALIVE, RaceBindings, RaceOut};
@@ -1114,7 +1124,10 @@ impl GpuCtx {
         let sz_state = (n * 32) as u64;
         let o_body = o_state + sz_state;
         let sz_body = (n * std::mem::size_of::<universe::gpu::race_action::BodyOut>()) as u64;
-        let o_f64 = (o_body + sz_body).div_ceil(8) * 8;
+        // gputick S5: probe distances and grass flag (16 B per being).
+        let o_sense = o_body + sz_body;
+        let sz_sense = if s5 { (n * 16) as u64 } else { 0 };
+        let o_f64 = (o_sense + sz_sense).div_ceil(8) * 8;
         let sz_f64 = self.race_body.as_ref().unwrap().f64_bytes(n);
         let total = o_f64 + sz_f64;
         {
@@ -1130,17 +1143,51 @@ impl GpuCtx {
             enc.copy_buffer_to_buffer(race.state_buffer(), 0, rb, o_state, sz_state);
             enc.copy_buffer_to_buffer(&body.buf_out, 0, rb, o_body, sz_body);
             enc.copy_buffer_to_buffer(&body.buf_f64, 0, rb, o_f64, sz_f64);
+            if s5 {
+                let sense = self.race_sense.as_ref().unwrap();
+                enc.copy_buffer_to_buffer(&sense.buf_out, 0, rb, o_sense, sz_sense);
+            }
         }
         if let Some(t) = t_rec_gpu {
             cpu_phases.push(("rec.gpu_record", t.elapsed().as_secs_f32() * 1000.0));
         }
+        // gputick S5 `--sense-compare`: snapshot of the temporal state and race inputs.
+        let cmp_t = (n * universe::gpu::perception::TEMPORAL_STRIDE * 4) as u64;
+        let cmp_r = (n * std::mem::size_of::<universe::gpu::race_action::RaceIn>()) as u64;
+        let cmp_ticket = if s5 && sense_compare() {
+            if self.cmp_staging.is_none() {
+                let cap = self.capacity;
+                self.cmp_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sense-compare-staging"),
+                    size: (cap
+                        * (universe::gpu::perception::TEMPORAL_STRIDE * 4
+                            + std::mem::size_of::<universe::gpu::race_action::RaceIn>()))
+                        as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            let st = self.cmp_staging.as_ref().unwrap();
+            enc.copy_buffer_to_buffer(self.percept.temporal_buffer(), 0, st, 0, cmp_t);
+            enc.copy_buffer_to_buffer(self.race.as_ref().unwrap().in_buffer(), 0, st, cmp_t, cmp_r);
+            true
+        } else {
+            false
+        };
         if let (Some(t0), true) = (tick_t0, prints_this_tick) {
             cpu_phases.push(("cpu.record", t0.elapsed().as_secs_f32() * 1000.0));
         }
         self.queue.submit(Some(enc.finish()));
+        let mut cmp_words: Vec<u32> = Vec::new();
         let words: Vec<u32> = {
             let rb = &self.race.as_ref().unwrap().buf_readback;
             let ticket = universe::gpu::readback::ReadbackTicket::request(rb, total);
+            let cticket = cmp_ticket.then(|| {
+                universe::gpu::readback::ReadbackTicket::request(
+                    self.cmp_staging.as_ref().unwrap(),
+                    cmp_t + cmp_r,
+                )
+            });
             let t_poll = prints_this_tick.then(std::time::Instant::now);
             self.device.poll(wgpu::Maintain::Wait);
             if let Some(t) = t_poll {
@@ -1155,6 +1202,15 @@ impl GpuCtx {
             let v: Vec<u32> = bytemuck::pod_collect_to_vec(&data[..]);
             drop(data);
             rb.unmap();
+            if let Some(ct) = cticket {
+                if ct.is_ready() {
+                    let st = self.cmp_staging.as_ref().unwrap();
+                    let d = st.slice(0..cmp_t + cmp_r).get_mapped_range();
+                    cmp_words = bytemuck::pod_collect_to_vec(&d[..]);
+                    drop(d);
+                    st.unmap();
+                }
+            }
             v
         };
         let mut total_gpu_ms: f32 = 0.0;
@@ -1191,6 +1247,37 @@ impl GpuCtx {
             bytemuck::pod_collect_to_vec(bytemuck::cast_slice::<u32, u8>(&words[w(o_body)..w(o_body + sz_body)]));
         let f64s: Vec<f64> =
             bytemuck::pod_collect_to_vec(bytemuck::cast_slice::<u32, u8>(&words[w(o_f64)..w(total)]));
+        // gputick S5: probe distances and grass flag from the GPU; compare mode statistics.
+        if s5 {
+            let sense: Vec<universe::gpu::race_action::SenseOut> = bytemuck::pod_collect_to_vec(
+                bytemuck::cast_slice::<u32, u8>(&words[w(o_sense)..w(o_sense + sz_sense)]),
+            );
+            for i in 0..n {
+                states[i].dist_wall_l = sense[i].dist_l;
+                states[i].dist_wall_r = sense[i].dist_r;
+                states[i].dist_wall_f = sense[i].dist_f;
+                self.lap_grass[i] = sense[i].on_grass != 0;
+            }
+            if !cmp_words.is_empty() && cmp_host.0.len() == n * universe::gpu::perception::HOST_SLOT_COUNT {
+                let stride = universe::gpu::perception::TEMPORAL_STRIDE;
+                let hs = universe::gpu::perception::HOST_SLOT_COUNT;
+                for i in 0..n {
+                    for k in 0..hs {
+                        let slot = 10 + k + usize::from(k >= 9);
+                        if slot == 32 {
+                            continue; // reverse timer: GPU reverse step, not a sensor
+                        }
+                        let g = f32::from_bits(cmp_words[i * stride + slot]);
+                        let h = f32::from_bits(cmp_host.0[i * hs + k]);
+                        self.sense_compare_add(slot_family(slot), g, h);
+                    }
+                    let rbase = n * stride + i * 20;
+                    if let Some(&h) = cmp_host.1.get(i) {
+                        self.sense_compare_add("reverse_probe", f32::from_bits(cmp_words[rbase + 16]), h);
+                    }
+                }
+            }
+        }
 
         // 1. Reverse state machine results (ran before the life loop on the host path).
         for i in 0..n {
@@ -1320,6 +1407,30 @@ impl GpuCtx {
             eprintln!("[physics] rejected output slot {slot}: {error}");
             return false;
         }
+        if s5 && sense_compare() {
+            // Host yaw on the same pre-yaw heading vs the GPU yaw already in `outs`.
+            for i in 0..n {
+                let theta = outs[i].av_y * dt;
+                let (s, c) = theta.sin_cos();
+                let (f, l) = (phys_states[i].fwd, phys_states[i].lat);
+                let mut h = [
+                    f[0] * c - f[2] * s,
+                    f[0] * s + f[2] * c,
+                    l[0] * c - l[2] * s,
+                    l[0] * s + l[2] * c,
+                ];
+                let fnn = (h[0].powi(2) + h[1].powi(2)).sqrt().max(1e-6);
+                let lnn = (h[2].powi(2) + h[3].powi(2)).sqrt().max(1e-6);
+                h[0] /= fnn;
+                h[1] /= fnn;
+                h[2] /= lnn;
+                h[3] /= lnn;
+                let g = [outs[i].fwd[0], outs[i].fwd[2], outs[i].lat[0], outs[i].lat[2]];
+                for k in 0..4 {
+                    self.sense_compare_add("yaw", g[k], h[k]);
+                }
+            }
+        }
         for i in 0..n {
             universe::gpu::physics::apply_output(&mut phys_states[i], &outs[i]);
         }
@@ -1370,7 +1481,7 @@ impl GpuCtx {
             states[i].life_left = f64s[fb + f64slot::LIFE_AFTER_TICK];
             states[i].fuel = f64s[fb + f64slot::FUEL_AFTER_TICK];
         }
-        self.apply_physics_results_inner(states, &phys_states, n, dt, false);
+        self.apply_physics_results_inner(states, &phys_states, n, dt, false, !s5);
         if prints_this_tick {
             println!(
                 "  [perfil] post-tick chain on the GPU this tick: {}",
@@ -1388,6 +1499,10 @@ impl GpuCtx {
                 fuel: pick(f64slot::FUEL),
                 prog_acum: pick(f64slot::PROG_ACUM),
                 best: pick(f64slot::BEST),
+                dist_acum: pick(f64slot::DIST_ACUM),
+                passo: pick(f64slot::PASSO),
+                center_prog: pick(f64slot::CENTER_PROG),
+                s5,
                 tick_token: req.tick_token,
             });
         }
@@ -1435,7 +1550,7 @@ impl GpuCtx {
         n: usize,
         dt: f32,
     ) {
-        self.apply_physics_results_inner(states, phys_states, n, dt, true);
+        self.apply_physics_results_inner(states, phys_states, n, dt, true, true);
     }
 
     /// `host_impact = false`: the impact damage already ran on the GPU (gputick S4).
@@ -1446,6 +1561,7 @@ impl GpuCtx {
         n: usize,
         dt: f32,
         host_impact: bool,
+        host_yaw: bool,
     ) {
         for i in 0..n {
             if host_impact && self.collect_contact_metrics && self.organism.is_none() {
@@ -1475,7 +1591,7 @@ impl GpuCtx {
             //   rotate_y(θ): x' = x·cos(θ) - z·sin(θ),  z' = x·sin(θ) + z·cos(θ)
             // Convenção: av_y > 0 = rotação anti-horária vista de cima (+Y) —
             // igual à CPU (physics.rs:760: transform.rotate_y(body.angular_velocity.y * dt)).
-            if self.organism.is_none() {
+            if host_yaw && self.organism.is_none() {
                 let theta = states[i].phys.av_y * dt;
                 let (sin_t, cos_t) = theta.sin_cos();
                 let fwd = states[i].phys.fwd;
@@ -1527,6 +1643,16 @@ impl GpuCtx {
             && STEER_FIXO.load(Ordering::Relaxed) == 0.0
             && THR_FIXO.load(Ordering::Relaxed) == 0.0
             && self.taxi.is_none()
+    }
+
+    /// gputick S5: the GPU sensor port covers the default race-v1 sensors; the hostile
+    /// world (thermal, stations, predator), continuous probes and social sensors stay on
+    /// the host path.
+    fn s5_sensors_eligible(&self) -> bool {
+        self.thermal.is_empty()
+            && self.stations.is_empty()
+            && self.predator.is_none()
+            && !social_sensors_on()
     }
 
     /// One tick of the race-v1 life loop for being `i` (organism off): wall drain,
@@ -1629,6 +1755,11 @@ impl GpuCtx {
             }
         }
         self.shadow_tick = tick_idx;
+        // gputick S5: host sensors, yaw, odometer, joy and centering on the GPU, unless
+        // `--host-sensors` or a host-only sensor feature is on. `n_prep` is the number of
+        // beings the host prep loops still run for (all of them when comparing).
+        let s5 = fused && !host_sensors() && self.s5_sensors_eligible();
+        let n_prep = if !s5 || sense_compare() { n } else { 0 };
         // gputick S4: a chain request is only honoured by a fused tick; otherwise `main`
         // runs its host chain (it sees `chain_out == None`).
         self.chain_out = None;
@@ -1835,7 +1966,7 @@ impl GpuCtx {
                 let cap = self.station_cfg.capacity.max(1e-6);
                 let tank = FUEL_TANK.load(Ordering::Relaxed);
                 let pred_ref = PREDATOR_PERCEPT_M.load(Ordering::Relaxed).max(1e-3);
-                for i in 0..n {
+                for i in 0..n_prep {
                     let p = &states[i].phys;
                     let me = pos2(p);
                     let fwd = Vec2::new(p.fwd[0], p.fwd[2]);
@@ -1875,7 +2006,7 @@ impl GpuCtx {
 
         // ── Poses retina ──────────────────────────────────────────────────────
         let t_prep_retina_view = prints_this_tick.then(std::time::Instant::now);
-        let pose_raw: Vec<PoseRaw> = (0..n)
+        let pose_raw: Vec<PoseRaw> = (0..n_prep)
             .map(|i| {
                 let p = &states[i].phys;
                 PoseRaw {
@@ -1884,11 +2015,13 @@ impl GpuCtx {
                 }
             })
             .collect();
-        self.queue
-            .write_buffer(&self.buf_poses_retina, 0, bytemuck::cast_slice(&pose_raw));
+        if !s5 {
+            self.queue
+                .write_buffer(&self.buf_poses_retina, 0, bytemuck::cast_slice(&pose_raw));
+        }
 
         // ── Perception poses ──────────────────────────────────────────────────
-        let poses_percept: Vec<PosePerception> = (0..n)
+        let poses_percept: Vec<PosePerception> = (0..n_prep)
             .map(|i| {
                 let p = &states[i].phys;
                 PosePerception {
@@ -1916,7 +2049,7 @@ impl GpuCtx {
         // uploaded with ONE `write_buffer` (`stage_host_slots`), then copied into
         // `buf_temporal` by the scatter pass at the top of the encoder — the same bytes
         // the per-being `update_*_temporal` calls used to write.
-        let mut host_slots = universe::gpu::perception::HostSlotRows::new(n);
+        let mut host_slots = universe::gpu::perception::HostSlotRows::new(n_prep);
         // gputick S3: inputs of the GPU reverse step (the probe itself stays on the host).
         let mut race_fwd_dist: Vec<f32> = Vec::with_capacity(n);
         let mut race_speed: Vec<f32> = Vec::with_capacity(n);
@@ -1939,7 +2072,7 @@ impl GpuCtx {
             };
             let mut dists: Vec<[f32; 3]> = Vec::with_capacity(n);
             let continuous = continuous_wall_probes();
-            for i in 0..n {
+            for i in 0..n_prep {
                 let p = &states[i].phys;
                 let (px, pz) = (p.pos[0], p.pos[2]);
                 let (fx, fz) = (p.fwd[0], p.fwd[2]);
@@ -1984,12 +2117,12 @@ impl GpuCtx {
         // Conserto 4 (2026-08-12): os campos dist_wall_l/r/f existiam no ReplayFrame
         // mas chegavam zerados porque a escrita usava ..Default::default(). O diagnóstico
         // de "por que o cérebro não freia" é impossível sem saber o que ele enxergava.
-        for i in 0..n {
+        for i in 0..n_prep {
             states[i].dist_wall_l = tick_dists[i][0];
             states[i].dist_wall_r = tick_dists[i][1];
             states[i].dist_wall_f = tick_dists[i][2];
         }
-        host_slots.put_dist(&tick_dists[..n]);
+        host_slots.put_dist(&tick_dists[..n_prep]);
         if let Some(t) = t_prep_dists {
             cpu_phases.push(("prep.dists", t.elapsed().as_secs_f32() * 1000.0));
         }
@@ -2026,7 +2159,7 @@ impl GpuCtx {
             let hw = self.racing_line.half_width.max(1.0);
             let mut rv: Vec<[f32; 6]> = Vec::with_capacity(n);
             let mut curve_vals: Vec<[f32; 7]> = Vec::with_capacity(n);
-            for i in 0..n {
+            for i in 0..n_prep {
                 let p = &states[i].phys;
                 let pos2d = bevy::math::Vec2::new(p.pos[0], p.pos[2]);
                 let Some(projection) = self.racing_line.project_at(pos2d) else {
@@ -2098,8 +2231,8 @@ impl GpuCtx {
                     .abs();
                 curve_risk.push((speed_sq * kappa / (0.9 * 9.81)).clamp(0.0, 1.0));
             }
-            host_slots.put_racing_line(&rv[..n]);
-            host_slots.put_curve(&curve_vals[..n]);
+            host_slots.put_racing_line(&rv[..n_prep]);
+            host_slots.put_curve(&curve_vals[..n_prep]);
         }
         if let Some(t) = t_prep_racing_line {
             cpu_phases.push(("prep.racing_line", t.elapsed().as_secs_f32() * 1000.0));
@@ -2149,7 +2282,7 @@ impl GpuCtx {
                 }
             };
             let mut prop: Vec<[f32; 12]> = Vec::with_capacity(n);
-            for i in 0..n {
+            for i in 0..n_prep {
                 let p = &states[i].phys;
                 let speed = (p.vel[0].powi(2) + p.vel[2].powi(2)).sqrt();
                 let vel_dot = p.vel[0] * p.fwd[0] + p.vel[2] * p.fwd[2];
@@ -2230,12 +2363,12 @@ impl GpuCtx {
                     v[7] = temp_motor;
                 }
             }
-            host_slots.put_proprioception(&prop[..n]);
+            host_slots.put_proprioception(&prop[..n_prep]);
             // One upload per tick, AFTER every slot is filled. Skipping a tick is not
             // an error: `buf_temporal` is resident, so the shader would silently re-read
             // the previous tick's values — a working-but-stale signal
             // (`gpu/perception.rs::update_body_channels`, contract).
-            host_slots.put_body(&body_vals[..n]);
+            host_slots.put_body(&body_vals[..n_prep]);
         }
         if let Some(t) = t_prep_prop {
             cpu_phases.push(("prep.prop", t.elapsed().as_secs_f32() * 1000.0));
@@ -2264,7 +2397,7 @@ impl GpuCtx {
             };
 
             let mut extra: Vec<[f32; 17]> = Vec::with_capacity(n);
-            for i in 0..n {
+            for i in 0..n_prep {
                 let p = &states[i].phys;
                 let speed = (p.vel[0].powi(2) + p.vel[2].powi(2)).sqrt();
                 let (fx, fz) = (p.fwd[0], p.fwd[2]);
@@ -2391,7 +2524,7 @@ impl GpuCtx {
                 val[0] = states[i].reverse_timer;
                 extra.push(val);
             }
-            host_slots.put_extra(&extra[..n]);
+            host_slots.put_extra(&extra[..n_prep]);
             if let Some(t) = t_prep_extra {
                 cpu_phases.push(("prep.extra", t.elapsed().as_secs_f32() * 1000.0));
             }
@@ -2438,16 +2571,16 @@ impl GpuCtx {
             let t_prep_extra2 = prints_this_tick.then(std::time::Instant::now);
             {
                 // Posições para comp_stress O(n²): 2304 pares para n=48, irrelevante.
-                let positions: Vec<[f32; 2]> = (0..n)
+                let positions: Vec<[f32; 2]> = (0..n_prep)
                     .map(|i| [states[i].phys.pos[0], states[i].phys.pos[2]])
                     .collect();
-                let forwards: Vec<[f32; 2]> = (0..n)
+                let forwards: Vec<[f32; 2]> = (0..n_prep)
                     .map(|i| [states[i].phys.fwd[0], states[i].phys.fwd[2]])
                     .collect();
                 let social_sensors = social_sensors_on();
 
                 let mut extra2: Vec<[f32; 9]> = Vec::with_capacity(n);
-                for i in 0..n {
+                for i in 0..n_prep {
                     let p = &states[i].phys;
                     let speed = (p.vel[0].powi(2) + p.vel[2].powi(2)).sqrt();
 
@@ -2499,7 +2632,7 @@ impl GpuCtx {
                         p.brake_cmd.clamp(0.0, 1.0),  // [8] → ch122
                     ]);
                 }
-                host_slots.put_extra2(&extra2[..n]);
+                host_slots.put_extra2(&extra2[..n_prep]);
                 if let Some(t) = t_prep_extra2 {
                     cpu_phases.push(("prep.extra2", t.elapsed().as_secs_f32() * 1000.0));
                 }
@@ -2513,7 +2646,15 @@ impl GpuCtx {
         // the `prep.*` rows would fall short of `rec.cpu_prep` by exactly this much,
         // which is the unmeasured-remainder failure mode this task exists to close.
         let t_prep_encoder_setup = prints_this_tick.then(std::time::Instant::now);
-        self.percept.stage_host_slots(&self.queue, &host_slots);
+        if !s5 {
+            self.percept.stage_host_slots(&self.queue, &host_slots);
+        }
+        // gputick S5 compare mode keeps the host slot words to compare after the readback.
+        let host_slot_words: Vec<u32> = if s5 && sense_compare() {
+            host_slots.finish().to_vec()
+        } else {
+            Vec::new()
+        };
         drop(host_slots);
         // ── gputick S3: host inputs of the GPU action stage + physics records ─────
         let mut fused_phys: Vec<PhysicsStateGpu> = Vec::new();
@@ -2529,6 +2670,7 @@ impl GpuCtx {
                         + 3 * 4
                         + 32
                         + std::mem::size_of::<universe::gpu::race_action::BodyOut>()
+                        + 16
                         + universe::gpu::race_action::F64_STRIDE * 8)
                     + 8
                     + universe::gpu::race_action::F64_HEAD * 8) as u64;
@@ -2560,7 +2702,7 @@ impl GpuCtx {
                 inputs.push(RaceIn {
                     alive_mask,
                     prev_steer: st.prev_steer,
-                    speed: race_speed[i],
+                    speed: race_speed.get(i).copied().unwrap_or(0.0),
                     rpm_excess,
                     rpm_high: rpm_high as u32,
                     wall_close: (st.dist_wall_f.min(st.dist_wall_l.min(st.dist_wall_r)) < 3.0)
@@ -2575,7 +2717,7 @@ impl GpuCtx {
                     rev_lockout: st.post_reverse_lockout,
                     rev_failures: st.re_falhas as u32,
                     rev_since: st.re_desde_saida,
-                    fwd_dist: race_fwd_dist[i],
+                    fwd_dist: race_fwd_dist.get(i).copied().unwrap_or(0.0),
                     stagnation: st.stagnation_ticks,
                     _p0: 0,
                     _p1: 0,
@@ -2681,7 +2823,15 @@ impl GpuCtx {
                     b.voltas = c.voltas[i];
                     f64s[fb + f64slot::PROG_ACUM] = c.prog_acum[i];
                     f64s[fb + f64slot::BEST] = c.best[i];
+                    // gputick S5 chain extras (odometer, joy, centering).
+                    b.pos_prev_x = c.pos_prev[i][0];
+                    b.pos_prev_z = c.pos_prev[i][1];
+                    f64s[fb + f64slot::DIST_ACUM] = c.dist_acum[i];
                 }
+                b.wp_near = st.wp_near as u32;
+                b.joy_tick = st.joy_tick;
+                b.joy_streak = st.joy_streak;
+                f64s[fb + f64slot::CENTER_PROG] = st.center_prog;
                 body_in.push(b);
             }
             let out_off = |field: usize| (field / 4) as u32;
@@ -2728,6 +2878,14 @@ impl GpuCtx {
                 lap_dist: ld,
                 start_progress: start,
                 cell_size: self.cell_size_cpu,
+                s5_yaw: s5 as u32,
+                s5_chain: (s5 && chain.is_some()) as u32,
+                centro_simetrico: chain.as_ref().is_some_and(|c| c.centro_simetrico) as u32,
+                off_out_fwd: out_off(std::mem::offset_of!(Po, fwd)),
+                off_out_lat: out_off(std::mem::offset_of!(Po, lat)),
+                off_out_av_y: out_off(std::mem::offset_of!(Po, av_y)),
+                dt,
+                half_track: chain.as_ref().map_or(1.0, |c| c.half_track),
                 _pad0: 0,
                 _pad1: 0,
             };
@@ -2736,6 +2894,73 @@ impl GpuCtx {
                 .unwrap()
                 .upload(&bparams, &body_in, &f64s, &track);
             self.chain_active = chain;
+            if s5 {
+                use universe::gpu::race_action::{RaceSenseGpu, SenseIn, SenseParams};
+                if self.race_sense.is_none() {
+                    self.race_sense = Some(RaceSenseGpu::new(
+                        self.device.clone(),
+                        self.queue.clone(),
+                        self.capacity,
+                    ));
+                }
+                let sin: Vec<SenseIn> = (0..n)
+                    .map(|i| {
+                        let h = self.sensor_curve_ranges.get(i).copied().unwrap_or([40.0, 70.0, 120.0]);
+                        SenseIn {
+                            joy_tick: states[i].joy_tick,
+                            joy_streak: states[i].joy_streak,
+                            edge6: states[i].edge_row6,
+                            edge7: states[i].edge_row7,
+                            h0: h[0],
+                            h1: h[1],
+                            h2: h[2],
+                            _p0: 0,
+                        }
+                    })
+                    .collect();
+                let rl = &self.racing_line;
+                let mut line: Vec<f32> = Vec::with_capacity(rl.points.len() * 5);
+                for q in &rl.points {
+                    line.push(q.x);
+                    line.push(q.y);
+                }
+                for q in &rl.tangents {
+                    line.push(q.x);
+                    line.push(q.y);
+                }
+                line.extend_from_slice(&rl.arc);
+                let po = |field: usize| (field / 4) as u32;
+                use PhysicsStateGpu as Ps;
+                let sp = SenseParams {
+                    n_beings: n as u32,
+                    phys_stride_words: (universe::gpu::physics::INPUT_WGSL_STRIDE / 4) as u32,
+                    temporal_stride: universe::gpu::perception::TEMPORAL_STRIDE as u32,
+                    grid_size: self.grid_size_cpu,
+                    n_points: rl.points.len() as u32,
+                    life_cap: life_cap().max(1) as u32,
+                    body_on: body_channels_on() as u32,
+                    fuel_tank_on: (FUEL_TANK.load(Ordering::Relaxed) > 0.0) as u32,
+                    continuous: continuous_wall_probes() as u32,
+                    _q: [0; 3],
+                    cell_size: self.cell_size_cpu,
+                    half_width: rl.half_width.max(1.0),
+                    total_len: rl.total_len,
+                    line_half_width: rl.half_width,
+                    off_pos: po(std::mem::offset_of!(Ps, pos)),
+                    off_fwd: po(std::mem::offset_of!(Ps, fwd)),
+                    off_lat: po(std::mem::offset_of!(Ps, lat)),
+                    off_vel: po(std::mem::offset_of!(Ps, vel)),
+                    off_av_y: po(std::mem::offset_of!(Ps, av_y)),
+                    off_wheels: po(std::mem::offset_of!(Ps, wheels)),
+                    off_rpm: po(std::mem::offset_of!(Ps, current_rpm)),
+                    off_max_rpm: po(std::mem::offset_of!(Ps, max_rpm)),
+                    off_gear: po(std::mem::offset_of!(Ps, current_gear)),
+                    off_steer: po(std::mem::offset_of!(Ps, steer)),
+                    off_brake: po(std::mem::offset_of!(Ps, brake_cmd)),
+                    off_engine_temp: po(std::mem::offset_of!(Ps, engine_temp)),
+                };
+                self.race_sense.as_mut().unwrap().upload(&sp, &sin, &line);
+            }
         }
         // gputick S1: the wave copy into the perception staging buffer is only
         // needed on ticks where `read_after_submit` maps it.
@@ -2752,7 +2977,20 @@ impl GpuCtx {
             }
         }
         // Host slots → buf_temporal, before any pass that reads the temporal state.
-        self.percept.encode_host_scatter(&mut enc, &self.device, n);
+        self.percept
+            .encode_host_scatter(&mut enc, &self.device, if s5 { 0 } else { n });
+        if s5 {
+            let sb = universe::gpu::race_action::SenseBindings {
+                phys: self.phys_gpu.input_buffer(),
+                grid: &self.buf_grid,
+                f64s: &self.race_body.as_ref().unwrap().buf_f64,
+                race_in: self.race.as_ref().unwrap().in_buffer(),
+                temporal: self.percept.temporal_buffer(),
+                poses_retina: &self.buf_poses_retina,
+                poses_percept: self.percept.poses_buffer(),
+            };
+            self.race_sense.as_mut().unwrap().encode(&mut enc, n, &sb);
+        }
         if fused {
             // Reverse state machine: after the scatter (it overwrites slot 32), before
             // the temporal perception pass that reads it.
@@ -2899,13 +3137,19 @@ impl GpuCtx {
         } else {
             None
         };
-        self.percept.bind_and_dispatch(
-            &mut enc,
-            &self.device,
-            &self.queue,
-            &poses_percept[..n],
-            &self.buf_retina_out,
-        );
+        if s5 {
+            // gputick S5: poses already written by `race_sense`.
+            self.percept
+                .bind_and_dispatch_gpu_poses(&mut enc, &self.device, n, &self.buf_retina_out);
+        } else {
+            self.percept.bind_and_dispatch(
+                &mut enc,
+                &self.device,
+                &self.queue,
+                &poses_percept[..n],
+                &self.buf_retina_out,
+            );
+        }
         if let Some(t) = self.timer.as_mut() {
             t.mark_end(&mut enc, t_percept);
         }
@@ -3139,6 +3383,8 @@ impl GpuCtx {
                 tick_t0,
                 t_rec_gpu,
                 cpu_phases,
+                s5,
+                (host_slot_words, race_fwd_dist),
             );
         }
 
@@ -4704,6 +4950,11 @@ pub struct ChainRequest {
     pub hole_drain: f64,
     /// `LIFE_EARN as f64`.
     pub ganho: f64,
+    /// gputick S5 chain extras: odometer state, centering mode and half track width.
+    pub pos_prev: Vec<[f32; 2]>,
+    pub dist_acum: Vec<f64>,
+    pub centro_simetrico: bool,
+    pub half_track: f32,
     /// Identifies the tick the request belongs to (checked by `main`).
     pub tick_token: u64,
 }
@@ -4711,6 +4962,11 @@ pub struct ChainRequest {
 /// gputick S4: GPU results of the post-tick chain for every being of one tick.
 pub struct ChainOut {
     pub body: Vec<universe::gpu::race_action::BodyOut>,
+    /// gputick S5: odometer (`dist_acum`, last step), centering, and whether the S5 extras ran.
+    pub dist_acum: Vec<f64>,
+    pub passo: Vec<f64>,
+    pub center_prog: Vec<f64>,
+    pub s5: bool,
     pub life: Vec<f64>,
     pub fuel: Vec<f64>,
     pub prog_acum: Vec<f64>,
@@ -4747,6 +5003,46 @@ pub(crate) fn shadow_eq(tick: usize, car: usize, what: &str, gpu: u64, host: u64
     }
 }
 
+/// gputick S5 `--sense-compare`: GPU vs host value statistics for one sensor family.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SenseStat {
+    pub count: u64,
+    pub max_abs: f64,
+    /// max |g−h| / max(|h|, |g|, 1e-6)
+    pub max_rel: f64,
+    /// values with relative difference above 1e-4
+    pub over_1e4: u64,
+    /// max |g−h| / max(|h|, 1e-3): relative error with a floor, so values within 1e-3 of zero
+    /// are measured against 1e-3 (channels are quantised to i8 of a range ≥ 1 downstream)
+    pub max_rel_floor: f64,
+    pub over_1e4_floor: u64,
+}
+
+impl SenseStat {
+    fn add(&mut self, gpu: f32, host: f32) {
+        let (g, h) = (gpu as f64, host as f64);
+        let d = (g - h).abs();
+        let rel = d / h.abs().max(g.abs()).max(1e-6);
+        self.count += 1;
+        if d > self.max_abs {
+            self.max_abs = d;
+        }
+        if rel > self.max_rel {
+            self.max_rel = rel;
+        }
+        if rel > 1e-4 {
+            self.over_1e4 += 1;
+        }
+        let relf = d / h.abs().max(1e-3);
+        if relf > self.max_rel_floor {
+            self.max_rel_floor = relf;
+        }
+        if relf > 1e-4 {
+            self.over_1e4_floor += 1;
+        }
+    }
+}
+
 impl GpuCtx {
     /// gputick S4b (review M2/L3): one-line proof of which path the ticks took.
     pub fn path_line(&self) -> String {
@@ -4754,5 +5050,43 @@ impl GpuCtx {
             "fused_ticks={} gpu_chain_ticks={} old_path_ticks={} denormal_fallbacks={} f64_ok={}",
             self.path_fused, self.path_chain, self.path_old, self.path_denormal, self.f64_ok
         )
+    }
+
+    pub fn sense_compare_add(&mut self, family: &'static str, gpu: f32, host: f32) {
+        self.sense_cmp.entry(family).or_default().add(gpu, host);
+    }
+
+    /// Prints the cumulative `--sense-compare` table (one line per family).
+    pub fn sense_compare_report(&self, label: &str) {
+        for (family, s) in &self.sense_cmp {
+            println!(
+                "  [sense-compare] {label} {family:<22} n={:<9} max_abs={:.3e} max_rel={:.3e} rel>1e-4: {:<7} max_rel(floor 1e-3)={:.3e} over: {}",
+                s.count, s.max_abs, s.max_rel, s.over_1e4, s.max_rel_floor, s.over_1e4_floor
+            );
+        }
+    }
+}
+
+/// Sensor family of a host-owned temporal slot (for `--sense-compare`).
+fn slot_family(slot: usize) -> &'static str {
+    match slot {
+        10..=15 => "racing_line",
+        16..=18 => "wall_probes",
+        20 => "prop.align",
+        21 => "prop.speed",
+        22 => "prop.lat_vel",
+        23 => "prop.life",
+        24 => "prop.rpm",
+        25 => "prop.gear",
+        26 => "prop.tyre_temp",
+        27 => "prop.engine_temp",
+        28 => "prop.curve_risk",
+        29 => "prop.grass",
+        30 => "prop.steer",
+        31 => "prop.stagnation",
+        32..=48 => "extra",
+        49..=57 => "extra2",
+        58..=65 => "body",
+        _ => "curves",
     }
 }

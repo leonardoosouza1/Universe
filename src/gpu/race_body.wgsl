@@ -46,6 +46,15 @@ struct BodyParams {
     lap_dist: f32,            // ld
     start_progress: f32,
     cell_size: f32,
+    // gputick S5 (zero on the S4 path)
+    s5_yaw: u32,              // rotate fwd/lat by av_y·dt here instead of on the host
+    s5_chain: u32,            // odometer, joy and centering in the chain
+    centro_simetrico: u32,
+    off_out_fwd: u32,
+    off_out_lat: u32,
+    off_out_av_y: u32,
+    dt: f32,
+    half_track: f32,          // max(track_width·0.5, 1)
     _pad0: u32,
     _pad1: u32,
 }
@@ -59,11 +68,11 @@ struct BodyIn {
     checkpoint: u32,
     voltas: u32,
     hole_cooldown: u32,
-    _p0: u32,
-    _p1: u32,
-    _p2: u32,
-    _p3: u32,
-    _p4: u32,
+    pos_prev_x: f32,          // S5 odometer
+    pos_prev_z: f32,
+    wp_near: u32,             // S5 centering
+    joy_tick: f32,            // S5 joy
+    joy_streak: f32,
 }
 
 // GPU → host, one per being (12 words).
@@ -77,9 +86,9 @@ struct BodyOut {
     avanco: f32,
     dano_d4: f32,             // dano before the impact pass (shadow check)
     lap_damage_d4: f32,       // lap damage before the impact pass (shadow check)
-    _p0: u32,
-    _p1: u32,
-    _p2: u32,
+    wp_near: u32,
+    joy_tick: f32,
+    joy_streak: f32,
 }
 
 // Mirrors of race_action.wgsl structs (same layout, read/written here).
@@ -124,7 +133,7 @@ const F64_STRIDE: u32 = 16u;     // [life, fuel, ec, prog_acum, best, collision_
 @group(0) @binding(2) var<storage, read> body_in: array<BodyIn>;
 @group(0) @binding(3) var<storage, read> digest: array<f32>;
 @group(0) @binding(4) var<storage, read> phys_in: array<u32>;
-@group(0) @binding(5) var<storage, read> phys_out: array<u32>;
+@group(0) @binding(5) var<storage, read_write> phys_out: array<u32>;
 @group(0) @binding(6) var<storage, read> track: array<f32>;
 @group(0) @binding(7) var<storage, read> grid: array<u32>;
 @group(0) @binding(8) var<storage, read_write> race_state: array<RaceState>;
@@ -374,6 +383,26 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     var fuel = f64s[fb + 1u];
     var flags = 0u;
     let ob = i * p.out_stride_words;
+    // gputick S5: yaw rotation (was `apply_physics_results` on the host): every being.
+    if (p.s5_yaw != 0u) {
+        let theta = bitcast<f32>(phys_out[ob + p.off_out_av_y]) * p.dt;
+        let s = sin(theta);
+        let c = cos(theta);
+        let fx = bitcast<f32>(phys_out[ob + p.off_out_fwd]);
+        let fz = bitcast<f32>(phys_out[ob + p.off_out_fwd + 2u]);
+        let lx = bitcast<f32>(phys_out[ob + p.off_out_lat]);
+        let lz = bitcast<f32>(phys_out[ob + p.off_out_lat + 2u]);
+        var nfx = fx * c - fz * s;
+        var nfz = fx * s + fz * c;
+        var nlx = lx * c - lz * s;
+        var nlz = lx * s + lz * c;
+        let fn_ = max(sqrt(nfx * nfx + nfz * nfz), 1e-6);
+        let ln_ = max(sqrt(nlx * nlx + nlz * nlz), 1e-6);
+        phys_out[ob + p.off_out_fwd] = bitcast<u32>(nfx / fn_);
+        phys_out[ob + p.off_out_fwd + 2u] = bitcast<u32>(nfz / fn_);
+        phys_out[ob + p.off_out_lat] = bitcast<u32>(nlx / ln_);
+        phys_out[ob + p.off_out_lat + 2u] = bitcast<u32>(nlz / ln_);
+    }
     // Impact damage (context.rs `apply_physics_results`).
     if (p.contact_metrics != 0u) {
         let e = bitcast<f32>(phys_out[ob + p.off_out_energy]);
@@ -403,6 +432,14 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
         flags = flags | BODY_CHAIN;
         let wx = bitcast<f32>(phys_out[ob + p.off_out_pos_x]);
         let wz = bitcast<f32>(phys_out[ob + p.off_out_pos_z]);
+        // gputick S5: odometer (f64), as main.rs `passo`.
+        if (p.s5_chain != 0u) {
+            let dx = f64(wx - bi.pos_prev_x);
+            let dz = f64(wz - bi.pos_prev_z);
+            let passo = sqrt(dx * dx + dz * dz);
+            f64s[fb + 9u] = f64s[fb + 9u] + passo;
+            f64s[fb + 10u] = passo;
+        }
         // Progress since the previous tick, the finish-line jump handled both ways.
         let cur = track_progress(wx, wz);
         let ld = p.lap_dist;
@@ -416,15 +453,60 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
         f64s[fb + 3u] = f64s[fb + 3u] + f64(avanco);
         bo.cur = cur;
         bo.avanco = avanco;
+        let vox_here = voxel_at(wx, wz);
+        // gputick S5: joy (main.rs `joy_update`), after the yaw above.
+        bo.joy_tick = bi.joy_tick;
+        bo.joy_streak = bi.joy_streak;
+        bo.wp_near = bi.wp_near;
+        if (p.s5_chain != 0u) {
+            let vx = bitcast<f32>(phys_out[ob]);
+            let vz = bitcast<f32>(phys_out[ob + 2u]);
+            let fx = bitcast<f32>(phys_out[ob + p.off_out_fwd]);
+            let fz = bitcast<f32>(phys_out[ob + p.off_out_fwd + 2u]);
+            let spd = sqrt(vx * vx + vz * vz);
+            var align = 1.0;
+            if (spd > 0.1) { align = clamp((vx * fx + vz * fz) / spd, -1.0, 1.0); }
+            let progress_speed = clamp(spd * max(align, 0.0) / 30.0, 0.0, 1.0);
+            var sf = -1.0;
+            if (vox_here == 1u) { sf = 1.0; } else if (vox_here == 0u) { sf = 0.2; } else if (vox_here == 2u) { sf = -0.5; }
+            let joy = progress_speed * sf;
+            let jdt = 1.0 / 64.0;
+            if (joy > 0.5) {
+                bo.joy_streak = min(bi.joy_streak + jdt, 5.0);
+            } else {
+                bo.joy_streak = max(bi.joy_streak - jdt * 2.0, 0.0);
+            }
+            bo.joy_tick = joy;
+        }
         // Hole contact (`survival::apply_hole_contact`).
         var cd = bi.hole_cooldown;
         if (cd > 0u) { cd = cd - 1u; }
-        if (voxel_at(wx, wz) == 3u && cd == 0u && life > 0.0lf) {
+        if (vox_here == 3u && cd == 0u && life > 0.0lf) {
             life = rmax64(life - f64s[3], 0.0lf);
             cd = p.hole_cooldown_ticks;
             flags = flags | BODY_HOLE;
+            bo.joy_streak = select(bo.joy_streak, 0.0, p.s5_chain != 0u);
         }
         bo.hole_cooldown = cd;
+        // gputick S5: centering (local ±4 waypoint search), fitness only.
+        if (p.s5_chain != 0u) {
+            let nw = p.n_waypoints;
+            var melhor = bi.wp_near;
+            var best_d = 3.40282347e38;
+            for (var off = 0u; off < 9u; off = off + 1u) {
+                let idx = (bi.wp_near + nw + off - 4u) % nw;
+                let dxx = track[2u * idx] - wx;
+                let dzz = track[2u * idx + 1u] - wz;
+                let dd = dxx * dxx + dzz * dzz;
+                if (dd < best_d) { best_d = dd; melhor = idx; }
+            }
+            bo.wp_near = melhor;
+            let prox = f64(clamp(1.0 - sqrt(best_d) / p.half_track, 0.0, 1.0));
+            let av64 = f64(avanco);
+            if (p.centro_simetrico != 0u || av64 > 0.0lf) {
+                f64s[fb + 11u] = f64s[fb + 11u] + av64 * prox;
+            }
+        }
         // Sector / checkpoint ratchet / laps.
         var setor: u32;
         var total: u32;
