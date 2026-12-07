@@ -647,6 +647,8 @@ fn evaluate_on_world(
                 },
                 reverse_timer: 0.0,
                 post_reverse_lockout: 0.0,
+                shift_timer_s: 0.0,
+                shift_target_rev: 0,
                 shift_cooldown: 0.0,
                 shift_up_prev: 0.0,
                 shift_down_prev: 0.0,
@@ -3053,6 +3055,14 @@ pub(crate) fn run(argv: Vec<String>) {
                 "--manual-reverse" => {
                     MANUAL_REVERSE.store(true, Ordering::Relaxed);
                 }
+                "--reverse-shift-time" => {
+                    i += 1;
+                    let t: f32 = args.get(i).and_then(|v| v.parse().ok()).filter(|v: &f32| *v >= 0.0 && *v <= 5.0).unwrap_or_else(|| {
+                        eprintln!("ERROR --reverse-shift-time needs seconds in [0, 5]");
+                        crate::batch::exit(2);
+                    });
+                    REVERSE_SHIFT_TIME_BITS.store(t.to_bits(), Ordering::Relaxed);
+                }
                 // M4: maestro de regiões (lento→gates com reserva). Ver statics.rs.
                 "--neuromod-regions" => {
                     NEUROMOD_REGIOES.store(true, Ordering::Relaxed);
@@ -5327,6 +5337,21 @@ pub(crate) fn run(argv: Vec<String>) {
     // population carries it, it replaces the fast and slow brains on the race path.
     universe::gpu::modular::set_mutation(mod_p, mod_sigma, mod_only_new);
     // visao: --forward-fan / --manual-reverse run on the race path only.
+    // visao A2 (review MEDIUM 3): the presets name channels that only mean what they say
+    // with their flag on.
+    if let Some(mi) = mod_inputs.as_deref() {
+        for tok in mi.split(',').map(str::trim) {
+            let missing = match tok {
+                "fan" if !forward_fan() => Some("--forward-fan"),
+                "reverse" if !manual_reverse() => Some("--manual-reverse"),
+                _ => None,
+            };
+            if let Some(flag) = missing {
+                eprintln!("[ERROR] --mod-inputs preset `{tok}` needs {flag} (without it those channels carry other data)");
+                crate::batch::exit(2);
+            }
+        }
+    }
     if vision_flags() != 0 {
         let conflict = if organism_taxi || ecology_on {
             Some("organism/ecology paths")
@@ -5336,6 +5361,8 @@ pub(crate) fn run(argv: Vec<String>) {
             Some("fly map brains")
         } else if forward_fan() && universe::gpu::perception::PERIF_REAL.load(Ordering::Relaxed) {
             Some("--real-peripheral-vision (both own ch144-159)")
+        } else if forward_fan() && social_sensors_on() {
+            Some("social sensors (ch125 comp_stress; the fan's centre ray owns ch125)")
         } else if manual_reverse()
             && (PILOTO_GANHO.load(Ordering::Relaxed) != 0.0 || PILOTO_SENSOR.load(Ordering::Relaxed) != 0.0)
         {
@@ -5377,8 +5404,10 @@ pub(crate) fn run(argv: Vec<String>) {
                 crate::batch::exit(2);
             }
             let seed = population_seed_for(pop_seed, i);
+            // visao A2: under --manual-reverse a NEW brain is born with a random reverse
+            // row (like its other motor rows); a loaded genome gets a silent one below.
             g.modular = Some(
-                universe::gpu::modular::ModularBrain::random(&inputs, &specs, seed)
+                universe::gpu::modular::ModularBrain::random_with(&inputs, &specs, seed, manual_reverse())
                     .unwrap_or_else(|e| {
                         eprintln!("modular brain: {e}");
                         crate::batch::exit(2);
@@ -5387,12 +5416,20 @@ pub(crate) fn run(argv: Vec<String>) {
         }
     }
     if manual_reverse() {
-        // visao: every modular brain gets the reverse motor row (born silent when new).
+        // visao: a loaded modular brain without the reverse row gets a silent one.
         for g in genomes.iter_mut() {
             if let Some(m) = g.modular.as_ref() {
                 g.modular = Some(m.with_reverse_row());
             }
         }
+    } else if genomes.iter().any(|g| g.modular.as_ref().is_some_and(|m| m.rev.is_some())) {
+        // visao A2 (review MEDIUM 3): such a brain was trained to drive its own reverse.
+        eprintln!(
+            "[ERROR] the population carries a modular reverse row (trained with --manual-reverse); \
+             run it with --manual-reverse (without it the row is ignored and the automatic \
+             reverse comes back, i.e. a different car)"
+        );
+        crate::batch::exit(2);
     }
     if genomes.iter().any(|g| g.modular.is_some()) {
         let template = genomes[0].modular.clone().unwrap_or_else(|| {
@@ -6914,6 +6951,8 @@ pub(crate) fn run(argv: Vec<String>) {
                     },
                     reverse_timer: 0.0,
                     post_reverse_lockout: 0.0,
+                shift_timer_s: 0.0,
+                shift_target_rev: 0,
                     shift_cooldown: 0.0,
                     shift_up_prev: 0.0,
                     shift_down_prev: 0.0,

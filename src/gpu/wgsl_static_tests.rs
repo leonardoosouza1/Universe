@@ -88,6 +88,7 @@ fn runtime_shader_modules() -> Vec<(&'static str, &'static str)> {
             "RETINA_SHADER (retina_geometry + retina)",
             super::RETINA_SHADER,
         ),
+        ("vision_publish.wgsl", include_str!("vision_publish.wgsl")),
         ("retina_digest.wgsl", include_str!("retina_digest.wgsl")),
         ("retina_metrics.wgsl", include_str!("retina_metrics.wgsl")),
         ("school.wgsl", include_str!("school.wgsl")),

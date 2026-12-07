@@ -715,11 +715,13 @@ pub fn shadow_sense_every() -> usize {
     SHADOW_SENSE_EVERY.load(Ordering::Relaxed).max(1) as usize
 }
 /// Quantities `--shadow-inject` accepts (the first five map onto their shadow names).
-pub const SHADOW_INJECT_NAMES: [&str; 15] = [
+pub const SHADOW_INJECT_NAMES: [&str; 16] = [
     "life", "fuel", "laps", "impact", "checkpoint", "odometer_step", "odometer_total",
     "center_prog", "wp_near", "joy_tick", "joy_streak", "yaw", "sensor",
     // visao: first fan distance of the car (vision rows) / manual reverse gear decision
     "fan", "manual_gear",
+    // visao A2: ch89 byte of the published wave
+    "wave",
 ];
 /// gputick S6c (test only, batch only): `--test-panic-tick T` panics at the start of tick T
 /// (proves a failing scenario does not hang the others). -1 = off.
@@ -748,18 +750,52 @@ pub fn vision_flags() -> u32 {
     (forward_fan() as u32) * universe::gpu::vision::FLAG_FAN
         | (manual_reverse() as u32) * universe::gpu::vision::FLAG_MANUAL_REVERSE
 }
-/// visao: `--manual-reverse` gear rule, host reference of `race_action.wgsl` (returns the
-/// gear before the automatic gearbox, which never selects 0).
-pub fn manual_reverse_gear(prev_gear: u32, speed: f32, raw_rev: f32) -> u32 {
-    let want_rev = raw_rev > 0.5;
-    let slow_enough = speed < MANUAL_REVERSE_ENGAGE_SPEED;
-    let mut gear = prev_gear;
-    if gear == 0 {
-        if !want_rev && slow_enough {
-            gear = 2;
+/// visao A2: `--reverse-shift-time S` (default 0.3 s): a change of direction passes
+/// through neutral (gear 1, no drive torque) for this long. Per scenario (thread-local).
+pub static REVERSE_SHIFT_TIME_BITS: crate::tl::TlU32 = crate::tl::TlU32::new(0x3e99_999a); // 0.3
+pub fn reverse_shift_time() -> f32 {
+    f32::from_bits(REVERSE_SHIFT_TIME_BITS.load(Ordering::Relaxed))
+}
+/// Hysteresis of the reverse command (same literals in `race_action.wgsl`).
+pub const MANUAL_REVERSE_ENGAGE: f32 = 0.5;
+pub const MANUAL_REVERSE_RELEASE: f32 = 0.3;
+
+/// visao `--manual-reverse` (A2), host reference of `race_action.wgsl`: one tick of the
+/// direction state machine of a live car. State in: gear of the physics input, shift
+/// timer (s), shift target (1 = reverse). Returns `(gear, timer, target)` before the
+/// automatic gearbox (which never touches gears 0 and 1 in this mode).
+///   shifting (timer > 0): timer -= dt; at 0 the gear becomes the target (0 or 2), else 1;
+///   reverse:  command < RELEASE and |v| < 2 m/s → start a shift to forward;
+///   forward:  command > ENGAGE  and |v| < 2 m/s → start a shift to reverse;
+///             otherwise the forward rules (gear <= 1 → 2, downshift below 3 m/s).
+pub fn manual_reverse_step(
+    gear: u32,
+    timer: f32,
+    target: u32,
+    speed: f32,
+    raw_rev: f32,
+    shift_time: f32,
+    dt: f32,
+) -> (u32, f32, u32) {
+    let slow = speed < MANUAL_REVERSE_ENGAGE_SPEED;
+    let (mut gear, mut timer, mut target) = (gear, timer, target);
+    if timer > 0.0 {
+        timer = (timer - dt).max(0.0);
+        gear = if timer <= 0.0 {
+            if target == 1 { 0 } else { 2 }
+        } else {
+            1
+        };
+    } else if gear == 0 {
+        if raw_rev < MANUAL_REVERSE_RELEASE && slow {
+            target = 0;
+            timer = shift_time;
+            gear = if timer > 0.0 { 1 } else { 2 };
         }
-    } else if want_rev && slow_enough {
-        gear = 0;
+    } else if raw_rev > MANUAL_REVERSE_ENGAGE && slow {
+        target = 1;
+        timer = shift_time;
+        gear = if timer > 0.0 { 1 } else { 0 };
     } else {
         if gear <= 1 {
             gear = 2;
@@ -768,32 +804,60 @@ pub fn manual_reverse_gear(prev_gear: u32, speed: f32, raw_rev: f32) -> u32 {
             gear -= 1;
         }
     }
-    gear
+    (gear, timer, target)
 }
 
 #[cfg(test)]
 mod visao_tests {
-    use super::manual_reverse_gear;
+    use super::manual_reverse_step as step;
+    const DT: f32 = 1.0 / 64.0;
 
     #[test]
-    fn manual_reverse_gear_rule() {
-        // No command: never selects reverse, at any speed.
-        for g in 1..=6 {
+    fn manual_reverse_hysteresis_shift_time_and_forward_rules() {
+        // No command: never leaves forward, at any speed.
+        for g in 2..=6 {
             for v in [0.0f32, 0.5, 1.99, 2.0, 5.0] {
-                assert_ne!(manual_reverse_gear(g, v, 0.0), 0);
-                assert_ne!(manual_reverse_gear(g, v, 0.5), 0);
+                for raw in [0.0f32, 0.5, 0.3] {
+                    assert_ne!(step(g, 0.0, 0, v, raw, 0.3, DT).0, 0);
+                }
             }
         }
-        // Command > 0.5 engages only below 2 m/s.
-        assert_eq!(manual_reverse_gear(3, 1.0, 0.9), 0);
-        assert_eq!(manual_reverse_gear(3, 2.5, 0.9), 2);
-        // In reverse: stays until the command drops AND the car is slow.
-        assert_eq!(manual_reverse_gear(0, 5.0, 0.0), 0);
-        assert_eq!(manual_reverse_gear(0, 1.0, 0.9), 0);
-        assert_eq!(manual_reverse_gear(0, 1.0, 0.2), 2);
+        // Engage above 0.5 only when slow; it goes through neutral for 0.3 s.
+        assert_eq!(step(3, 0.0, 0, 2.5, 0.9, 0.3, DT), (2, 0.0, 0));
+        let mut s = step(3, 0.0, 0, 1.0, 0.9, 0.3, DT);
+        assert_eq!(s, (1, 0.3, 1));
+        let mut neutral = 1;
+        while s.1 > 0.0 {
+            s = step(s.0, s.1, s.2, 0.0, 0.0, 0.3, DT); // command changes do not abort a shift
+            if s.0 == 1 {
+                neutral += 1;
+            }
+        }
+        assert_eq!(s.0, 0);
+        assert!((19..=21).contains(&neutral), "neutral ticks {neutral}");
+        // In reverse: stays between 0.3 and 0.5 (hysteresis), leaves below 0.3 when slow.
+        assert_eq!(step(0, 0.0, 1, 0.5, 0.4, 0.3, DT), (0, 0.0, 1));
+        assert_eq!(step(0, 0.0, 1, 5.0, 0.0, 0.3, DT), (0, 0.0, 1));
+        assert_eq!(step(0, 0.0, 1, 0.5, 0.2, 0.3, DT), (1, 0.3, 0));
+        // Zero shift time: immediate.
+        assert_eq!(step(3, 0.0, 0, 1.0, 0.9, 0.0, DT), (0, 0.0, 1));
         // Forward rules untouched: neutral -> 1st, downshift below 3 m/s.
-        assert_eq!(manual_reverse_gear(1, 2.5, 0.0), 2);
-        assert_eq!(manual_reverse_gear(4, 2.5, 0.0), 3);
-        assert_eq!(manual_reverse_gear(4, 3.5, 0.0), 4);
+        assert_eq!(step(1, 0.0, 0, 2.5, 0.0, 0.3, DT).0, 2);
+        assert_eq!(step(4, 0.0, 0, 2.5, 0.0, 0.3, DT).0, 3);
+        assert_eq!(step(4, 0.0, 0, 3.5, 0.0, 0.3, DT).0, 4);
+        // A command that flips every tick cannot change direction faster than the shift.
+        let (mut g, mut t, mut tg) = (2u32, 0.0f32, 0u32);
+        let mut last_dir = 2u32;
+        let mut changes = 0;
+        for k in 0..2000 {
+            let raw = if k % 2 == 0 { 1.0 } else { 0.0 };
+            (g, t, tg) = step(g, t, tg, 0.0, raw, 0.3, DT);
+            let dir = if g == 0 { 0 } else if g >= 2 { 2 } else { last_dir };
+            if dir != last_dir {
+                changes += 1;
+                last_dir = dir;
+            }
+        }
+        assert!(changes <= (2000.0 * DT / 0.3) as i32 + 1, "changes {changes}");
     }
 }

@@ -1341,6 +1341,16 @@ impl PerceptionGpu {
         &self.buf_mem0
     }
 
+    /// visao A2: copies the wave into the readback buffer again (when the wave readback
+    /// is on this tick), after a later pass rewrote some of its bytes, so every recorder
+    /// that maps it (`--record-wave`, `--audit-vision`) sees what the brain reads.
+    pub fn encode_wave_readback(&self, enc: &mut wgpu::CommandEncoder, n: usize) {
+        if self.wave_readback.load(std::sync::atomic::Ordering::Relaxed) {
+            let bytes = (n * WAVE_U32S * std::mem::size_of::<u32>()) as u64;
+            enc.copy_buffer_to_buffer(&self.buf_output, 0, &self.buf_readback, 0, bytes);
+        }
+    }
+
     pub fn set_wave_readback(&self, on: bool) {
         self.wave_readback
             .store(on, std::sync::atomic::Ordering::Relaxed);

@@ -77,8 +77,10 @@ pub struct RaceIn {
     pub rev_since: f32,
     pub fwd_dist: f32,
     pub stagnation: u32,
-    pub _p0: u32,
-    pub _p1: u32,
+    /// visao A2 `--manual-reverse`: remaining shift time (s), 0 when not shifting.
+    pub shift_timer: f32,
+    /// visao A2: direction the shift goes to (1 = reverse, 0 = forward).
+    pub shift_target: u32,
 }
 
 #[repr(C)]

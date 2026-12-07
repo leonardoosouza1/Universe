@@ -94,6 +94,12 @@ pub struct BeingState {
     pub fuel_capacity: f64,
     pub reverse_timer: f32,
     pub post_reverse_lockout: f32,
+    /// visao A2 `--manual-reverse`: remaining shift (neutral) time in s, 0 = not shifting.
+    #[serde(default)]
+    pub shift_timer_s: f32,
+    /// visao A2: direction of the shift in progress (1 = reverse, 0 = forward).
+    #[serde(default)]
+    pub shift_target_rev: u32,
     /// Trava de troca de marcha (segundos). ANÁLOGA ao `shift_timer` do Bevy
     /// (physics.rs:292 usa 0,15 s lá); aqui 0,35 s — valor deliberadamente maior
     /// porque sem embreagem simulada no caminho gpu_evolve o limiar de RPM oscila

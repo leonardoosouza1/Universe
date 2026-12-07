@@ -276,6 +276,7 @@ pub const FLAGS: &[Flag] = &[
     flag("--real-peripheral-vision",      &["--visao-periferica-real"],    SWITCH, "ch144-159 look at the retina edges instead of copying the fovea"),
     flag("--forward-fan",                 &[],                             SWITCH, "visao: 16 DDA rays over +-45 deg to 150 m (ch144-159), side rays +-67.5 deg (ch92/93), rear rays 40 m (ch61-63); log distance code"),
     flag("--vision-dump",                 &[],                             VALUE,  "visao: write {out}/vision_dump.csv every N ticks (host vision rows of every car: 21 ray distances, log codes, signed speed, gear); host-only"),
+    flag("--reverse-shift-time",          &[],                             VALUE,  "visao: with --manual-reverse, seconds a change of direction spends in neutral (no drive), default 0.3"),
     flag("--manual-reverse",              &[],                             SWITCH, "visao: no automatic reverse; the reverse gear is a brain output (brain A intent[5], modular 4th motor row); senses ch89 reverse engaged, ch91 signed speed, ch61-63 rear rays"),
     flag("--neuromod-regions",            &["--neuromod-regioes"],         SWITCH, "M4 region conductor: the slow brain gates regions"),
     flag("--no-neuromod-regions",         &[],                             SWITCH, "disable the slow-brain region conductor (default)"),

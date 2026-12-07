@@ -133,6 +133,9 @@ pub struct GpuCtx {
     pub vision_fan_compared: u64,
     /// visao: compared fan values the obstacle box set (step B; 0 without obstacles).
     pub vision_box_compared: u64,
+    /// visao A2: published wave bytes compared with the host codes (compare ticks).
+    pub vision_bytes_compared: u64,
+    wave_cmp_staging: Option<wgpu::Buffer>,
     /// visao: manual-reverse gear decisions compared with the host rule.
     pub manual_gear_compared: u64,
     /// visao `--vision-dump N`: CSV of the host vision rows (bit-identical to the GPU rows
@@ -852,6 +855,8 @@ impl GpuCtx {
             vision_host_rows: Vec::new(),
             vision_fan_compared: 0,
             vision_box_compared: 0,
+            vision_bytes_compared: 0,
+            wave_cmp_staging: None,
             manual_gear_compared: 0,
             vision_dump: None,
             brain_skip: 1,
@@ -1240,6 +1245,23 @@ impl GpuCtx {
                 0,
                 cmp_v,
             );
+            // A2: the published wave (what the brain reads), for the byte compare.
+            let ww = universe::gpu::perception::WAVE_U32S * 4;
+            if self.wave_cmp_staging.is_none() {
+                self.wave_cmp_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vision-wave-compare-staging"),
+                    size: (self.capacity * ww) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            enc.copy_buffer_to_buffer(
+                self.percept.buf_output(),
+                0,
+                self.wave_cmp_staging.as_ref().unwrap(),
+                0,
+                (n * ww) as u64,
+            );
         }
         if let (Some(t0), true) = (tick_t0, prints_this_tick) {
             cpu_phases.push(("cpu.record", t0.elapsed().as_secs_f32() * 1000.0));
@@ -1254,6 +1276,7 @@ impl GpuCtx {
         }
         let mut cmp_words: Vec<u32> = Vec::new();
         let mut vision_words: Vec<u32> = Vec::new();
+        let mut wave_cmp: Vec<u8> = Vec::new();
         let words: Vec<u32> = {
             let rb = &self.race.as_ref().unwrap().buf_readback;
             let ticket = universe::gpu::readback::ReadbackTicket::request(rb, total);
@@ -1267,6 +1290,13 @@ impl GpuCtx {
                 universe::gpu::readback::ReadbackTicket::request(
                     self.vision_cmp_staging.as_ref().unwrap(),
                     cmp_v,
+                )
+            });
+            let wave_bytes = (n * universe::gpu::perception::WAVE_U32S * 4) as u64;
+            let wticket = vision_cmp.then(|| {
+                universe::gpu::readback::ReadbackTicket::request(
+                    self.wave_cmp_staging.as_ref().unwrap(),
+                    wave_bytes,
                 )
             });
             let t_poll = prints_this_tick.then(std::time::Instant::now);
@@ -1297,6 +1327,15 @@ impl GpuCtx {
                     let st = self.vision_cmp_staging.as_ref().unwrap();
                     let d = st.slice(0..cmp_v).get_mapped_range();
                     vision_words = bytemuck::pod_collect_to_vec(&d[..]);
+                    drop(d);
+                    st.unmap();
+                }
+            }
+            if let Some(wt) = wticket {
+                if wt.is_ready() {
+                    let st = self.wave_cmp_staging.as_ref().unwrap();
+                    let d = st.slice(0..wave_bytes).get_mapped_range();
+                    wave_cmp = d.to_vec();
                     drop(d);
                     st.unmap();
                 }
@@ -1415,7 +1454,7 @@ impl GpuCtx {
             }
             // visao: vision rows (fan, rear, side, v_long, reverse flag) bit for bit.
             if vision_cmp {
-                use universe::gpu::vision::{BOX_SLOT, VISION_STRIDE};
+                use universe::gpu::vision::{DIR_SLOT, VISION_STRIDE};
                 let vs = VISION_STRIDE;
                 let host = std::mem::take(&mut self.vision_host_rows);
                 if vision_words.len() != n * vs || host.len() != n * vs {
@@ -1426,28 +1465,45 @@ impl GpuCtx {
                     }
                 } else {
                     for i in 0..n {
-                        for k in 0..BOX_SLOT {
+                        for k in 0..=DIR_SLOT {
                             let fam = match k {
                                 0..=15 => "vision.fan",
                                 16..=18 => "vision.rear",
                                 19..=20 => "vision.side",
-                                21 => "vision.v_long",
-                                _ => "vision.reverse_flag",
+                                21 => "vision.fan_centre",
+                                22 => "vision.v_long",
+                                _ => "vision.direction",
                             };
                             let mut g = f32::from_bits(vision_words[i * vs + k]);
                             if k == 0 && shadow_inject_hits(self.shadow_tick, i, "fan") {
                                 g = f32::from_bits(g.to_bits() ^ 1); // positive control (test only)
                             }
                             self.sense_compare_add_at(fam, g, host[i * vs + k], i, k);
-                            if k < 16 {
+                            if k < 16 || k == 21 {
                                 self.vision_fan_compared += 1;
                             }
                         }
-                        // Step B diagnostics (box flag): compared as bits too.
-                        let (g, h) = (vision_words[i * vs + BOX_SLOT], host[i * vs + BOX_SLOT].to_bits());
-                        self.sense_compare_add_at("vision.box_flag", f32::from_bits(g), f32::from_bits(h), i, BOX_SLOT);
-                        if g & 1 != 0 && g == h {
-                            self.vision_box_compared += 1;
+                    }
+                    // A2: the published bytes (the brain's input) against the host codes of
+                    // the host rows (exact threshold tables).
+                    let wb = universe::gpu::perception::WAVE_U32S * 4;
+                    if wave_cmp.len() != n * wb {
+                        self.sense_skipped += 1;
+                        if shadow_host_check() {
+                            eprintln!("[shadow] wave byte comparison skipped at tick {}", self.shadow_tick);
+                            crate::batch::exit(1);
+                        }
+                    } else {
+                        let vf = vision_flags();
+                        for i in 0..n {
+                            for (ch, code) in universe::gpu::vision::owned_codes(vf, &host[i * vs..(i + 1) * vs]) {
+                                let mut g = wave_cmp[i * wb + ch] as i8 as i32;
+                                if ch == 89 && shadow_inject_hits(self.shadow_tick, i, "wave") {
+                                    g ^= 1; // positive control (test only)
+                                }
+                                self.sense_compare_add_at("vision.wave_code", g as f32, code as f32, i, ch);
+                                self.vision_bytes_compared += 1;
+                            }
                         }
                     }
                 }
@@ -1455,11 +1511,53 @@ impl GpuCtx {
         }
 
         // 1. Reverse state machine results (ran before the life loop on the host path).
+        let manual = manual_reverse();
         for i in 0..n {
             let r = &race[i];
+            // visao A2: `--manual-reverse` direction state against the host rule (the input
+            // gear/shift state are the ones uploaded this tick; the command is the GPU
+            // brain's raw output). The gearbox never moves gears 0/1 in this mode, so the
+            // comparison is exact on (gear 0?, gear 1?, timer bits, target).
+            if manual && shadow_host_check() {
+                let alive = r.flags & RACE_OUT_ALIVE != 0;
+                let ps = &phys_states[i];
+                let speed = (ps.vel[0].powi(2) + ps.vel[2].powi(2)).sqrt();
+                let (st0, tg0) = (states[i].shift_timer_s, states[i].shift_target_rev);
+                let (g, t, tg) = if alive {
+                    manual_reverse_step(
+                        ps.current_gear,
+                        st0,
+                        tg0,
+                        speed,
+                        f32::from_bits(r.raw_rev_bits),
+                        reverse_shift_time(),
+                        dt,
+                    )
+                } else {
+                    (ps.current_gear, st0, tg0)
+                };
+                let class = |g: u32| u64::from(g.min(2));
+                let pack = |c: u64, t: f32, tg: u32| (c << 40) | (u64::from(tg) << 32) | u64::from(t.to_bits());
+                shadow_eq(
+                    self.shadow_tick,
+                    i,
+                    "manual_gear",
+                    pack(class(r.gear), r.rev_lockout, r.rev_failures),
+                    pack(class(g), t, tg),
+                );
+                self.manual_gear_compared += 1;
+            }
             states[i].reverse_timer = r.rev_remaining;
-            states[i].post_reverse_lockout = r.rev_lockout;
-            states[i].re_falhas = r.rev_failures.min(u8::MAX as u32) as u8;
+            if manual {
+                // visao A2: the shift state rides in these two fields in this mode.
+                states[i].shift_timer_s = r.rev_lockout;
+                states[i].shift_target_rev = r.rev_failures;
+                states[i].post_reverse_lockout = 0.0;
+                states[i].re_falhas = 0;
+            } else {
+                states[i].post_reverse_lockout = r.rev_lockout;
+                states[i].re_falhas = r.rev_failures.min(u8::MAX as u32) as u8;
+            }
             states[i].re_desde_saida = r.rev_since;
             if r.rev_reset != 0 {
                 states[i].stagnation_ticks = 0;
@@ -1534,24 +1632,6 @@ impl GpuCtx {
             states[i].edge_row7 = row[2];
         }
         // 4. Command side effects (the GPU alive gate is the life loop's own result).
-        // visao: `--manual-reverse` direction decision against the host rule (the input
-        // gear is the one uploaded this tick, the command the GPU brain's raw output).
-        if manual_reverse() && shadow_host_check() {
-            for i in 0..n {
-                let r = &race[i];
-                let alive = r.flags & RACE_OUT_ALIVE != 0;
-                let ps = &phys_states[i];
-                let prev = ps.current_gear;
-                let speed = (ps.vel[0].powi(2) + ps.vel[2].powi(2)).sqrt();
-                let host_rev = if alive {
-                    manual_reverse_gear(prev, speed, f32::from_bits(r.raw_rev_bits)) == 0
-                } else {
-                    prev == 0
-                };
-                shadow_eq(self.shadow_tick, i, "manual_gear", (r.gear == 0) as u64, host_rev as u64);
-                self.manual_gear_compared += 1;
-            }
-        }
         for i in 0..n {
             let r = &race[i];
             let alive = r.flags & RACE_OUT_ALIVE != 0;
@@ -2939,8 +3019,8 @@ impl GpuCtx {
                     rev_since: st.re_desde_saida,
                     fwd_dist: race_fwd_dist.get(i).copied().unwrap_or(0.0),
                     stagnation: st.stagnation_ticks,
-                    _p0: 0,
-                    _p1: 0,
+                    shift_timer: st.shift_timer_s,
+                    shift_target: st.shift_target_rev,
                 });
                 let head = self.per_being_heads.get(i).unwrap_or(kan_knots);
                 for row in head.iter() {
@@ -2983,7 +3063,8 @@ impl GpuCtx {
                 wall_near_m: WALL_NEAR_M,
                 rev_trigger_dist: revcfg::TRIGGER_DIST_M,
                 rev_trigger_speed: revcfg::TRIGGER_SPEED_MAX_MS,
-                rev_min_duration: revcfg::MIN_DURATION_S,
+                // visao A2: in --manual-reverse mode this field carries the shift time.
+                rev_min_duration: if manual_reverse() { reverse_shift_time() } else { revcfg::MIN_DURATION_S },
                 rev_max_duration: revcfg::MAX_DURATION_S,
                 rev_exit_clear: revcfg::EXIT_CLEAR_M,
                 rev_post_lockout: revcfg::POST_LOCKOUT_S,
@@ -3487,6 +3568,7 @@ impl GpuCtx {
         if vflags != 0 {
             let wave = self.percept.buf_output().clone();
             self.vision.as_mut().unwrap().encode_publish(&mut enc, n, vflags, &wave);
+            self.percept.encode_wave_readback(&mut enc, n);
         }
 
         if let (Some(organism), Some(taxi)) = (&self.organism, &self.taxi) {
@@ -4292,11 +4374,18 @@ impl GpuCtx {
                     s.throttle = mapped.command.throttle;
                     s.steer = mapped.command.steer;
                     s.brake_cmd = mapped.command.brake;
-                    s.current_gear = manual_reverse_gear(
+                    let (g, t, tg) = manual_reverse_step(
                         s.current_gear,
+                        states[i].shift_timer_s,
+                        states[i].shift_target_rev,
                         speed_now,
                         intent[MANUAL_REVERSE_INTENT],
+                        reverse_shift_time(),
+                        dt,
                     );
+                    s.current_gear = g;
+                    states[i].shift_timer_s = t;
+                    states[i].shift_target_rev = tg;
                 } else if is_reversing {
                     // Reverse active: full override, pedal fixed at 0.75, gear=0.
                     // Steering ALTERNATES side on each re-triggered reverse (re_falhas odd =
@@ -4404,7 +4493,7 @@ impl GpuCtx {
                 // it with RPM auto-shift + neural override; ported here behind
                 // `--cambio auto|neural` (default locked until the A/B validates it).
                 let modo_cambio = CAMBIO_MODO.load(Ordering::Relaxed);
-                if modo_cambio > 0 && !is_reversing && !(manual_reverse() && s.current_gear == 0) {
+                if modo_cambio > 0 && !is_reversing && !(manual_reverse() && s.current_gear <= 1) {
                     let rpm = states[i].phys.current_rpm;
                     let max_rpm = states[i].phys.max_rpm.max(1.0);
                     // Clutch engaged ≈ gear ≥2 and v > 3.5 m/s. Bevy uses wheel_rpm>1200,
@@ -5411,8 +5500,8 @@ impl GpuCtx {
             crate::libm_probe::summary(),
             if vision_flags() != 0 || self.manual_gear_compared > 0 {
                 format!(
-                    " vision_fan_compared={} vision_box_compared={} manual_gear_compared={}",
-                    self.vision_fan_compared, self.vision_box_compared, self.manual_gear_compared
+                    " vision_fan_compared={} vision_bytes_compared={} vision_box_compared={} manual_gear_compared={}",
+                    self.vision_fan_compared, self.vision_bytes_compared, self.vision_box_compared, self.manual_gear_compared
                 )
             } else {
                 String::new()
