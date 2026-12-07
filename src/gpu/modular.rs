@@ -679,6 +679,8 @@ pub struct ModularGpu {
     buf_state: wgpu::Buffer,
     buf_out: wgpu::Buffer,
     buf_readback: wgpu::Buffer,
+    /// gputick S1: bind group reused while the bound wave buffer is the same.
+    cache: std::sync::Mutex<Option<(wgpu::Buffer, wgpu::BindGroup)>>,
 }
 
 impl ModularGpu {
@@ -744,6 +746,7 @@ impl ModularGpu {
             buf_state,
             buf_out,
             buf_readback,
+            cache: std::sync::Mutex::new(None),
         };
         s.reset_state(cap);
         s
@@ -798,6 +801,8 @@ impl ModularGpu {
         if n == 0 {
             return;
         }
+        let mut cache = self.cache.lock().expect("modular cache");
+        if !matches!(&*cache, Some((w, _)) if w == wave) {
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("modular-group"),
             layout: &self.bgl,
@@ -809,13 +814,16 @@ impl ModularGpu {
                 wgpu::BindGroupEntry { binding: 4, resource: self.buf_out.as_entire_binding() },
             ],
         });
+        *cache = Some((wave.clone(), group));
+        }
+        let group = &cache.as_ref().unwrap().1;
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("pass-modular"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(n as u32, 1, 1);
         }
         enc.copy_buffer_to_buffer(&self.buf_out, 0, &self.buf_readback, 0, (n * 16) as u64);

@@ -444,6 +444,14 @@ pub struct BrainGpu {
     /// generation, which happens nowhere in the code today (confirmed by grep:
     /// `apply_to_engine` only copies l1/l2/slow).
     kan_uploaded: std::sync::atomic::AtomicBool,
+    /// gputick S1: persistent uniform + cached bind group for `bind_and_dispatch_persistent`.
+    persistent: std::sync::Mutex<Option<BrainPersistent>>,
+}
+
+struct BrainPersistent {
+    uniform: wgpu::Buffer,
+    last: Vec<u8>,
+    group: Option<(wgpu::Buffer, wgpu::BindGroup)>,
 }
 
 fn brain_control_word(ablation_enabled: bool, observed_being: Option<usize>) -> u32 {
@@ -727,6 +735,7 @@ impl BrainGpu {
             capacity,
             adapter: adapter_name,
             kan_uploaded: std::sync::atomic::AtomicBool::new(false),
+            persistent: std::sync::Mutex::new(None),
         }
     }
 
@@ -1517,7 +1526,12 @@ impl BrainGpu {
         };
 
         // Uniform: 48 bytes, negligible cost.
-        let params = BrainParams {
+        let params = self.make_params(n, dt, use_percept_direct);
+        self.dispatch_with_params(enc, n, &params, percept_binding)
+    }
+
+    fn make_params(&self, n: usize, dt: f32, use_percept_direct: u32) -> BrainParams {
+        BrainParams {
             n_beings: n as u32,
             dt,
             use_percept_direct,
@@ -1537,16 +1551,77 @@ impl BrainGpu {
             lifetime_reserved0: u32::from(self.linear_wave),
             lifetime_reserved1: pack_silence_range(self.silence_channels[0]),
             lifetime_reserved2: pack_silence_range(self.silence_channels[1]),
-        };
+        }
+    }
+
+    /// gputick S1: same dispatch as [`Self::bind_and_dispatch`] on the GPU-wave path,
+    /// but with ONE persistent uniform (rewritten with `write_buffer` only when its
+    /// bytes change) and a bind group reused while the wave buffer is the same.
+    ///
+    /// Contract: at most ONE call per queue submission (a `write_buffer` lands before
+    /// the whole next submission, so two calls in one encoder would both see the
+    /// second value). The legacy `gpu_evolve` tick records exactly one brain dispatch
+    /// per submitted encoder; every other caller keeps `bind_and_dispatch`.
+    pub fn bind_and_dispatch_persistent(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        n: usize,
+        dt: f32,
+        buf_percept: &wgpu::Buffer,
+    ) -> u64 {
+        let n = n.min(self.capacity);
+        if n == 0 {
+            return 0;
+        }
+        let params = self.make_params(n, dt, 1);
+        let bytes = bytemuck::bytes_of(&params);
+        let mut guard = self.persistent.lock().expect("brain persistent cache");
+        if guard.is_none() {
+            let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("brain-params-persistent"),
+                size: std::mem::size_of::<BrainParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            *guard = Some(BrainPersistent {
+                uniform,
+                last: Vec::new(),
+                group: None,
+            });
+        }
+        let p = guard.as_mut().unwrap();
+        if p.last.as_slice() != bytes {
+            self.queue.write_buffer(&p.uniform, 0, bytes);
+            p.last = bytes.to_vec();
+        }
+        if !matches!(&p.group, Some((w, _)) if w == buf_percept) {
+            let group = self.make_group(&p.uniform, buf_percept);
+            p.group = Some((buf_percept.clone(), group));
+        }
+        let group = &p.group.as_ref().unwrap().1;
+        self.record_dispatch(enc, n, group)
+    }
+
+    fn dispatch_with_params(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        n: usize,
+        params: &BrainParams,
+        percept_binding: &wgpu::Buffer,
+    ) -> u64 {
         let buf_params = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("brain-params-chain"),
-                contents: bytemuck::bytes_of(&params),
+                contents: bytemuck::bytes_of(params),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+        let group = self.make_group(&buf_params, percept_binding);
+        self.record_dispatch(enc, n, &group)
+    }
 
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    fn make_group(&self, buf_params: &wgpu::Buffer, percept_binding: &wgpu::Buffer) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
             entries: &[
@@ -1619,8 +1694,10 @@ impl BrainGpu {
                     resource: self.buf_lifetime.as_entire_binding(),
                 },
             ],
-        });
+        })
+    }
 
+    fn record_dispatch(&self, enc: &mut wgpu::CommandEncoder, n: usize, group: &wgpu::BindGroup) -> u64 {
         // One workgroup per being — no rounding.
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1628,7 +1705,7 @@ impl BrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(n as u32, 1, 1);
         }
 

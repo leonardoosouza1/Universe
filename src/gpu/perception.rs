@@ -365,6 +365,154 @@ pub struct PerceptionGpu {
     /// Número de células da grade (grid_size²).
     grid_size: u32,
     cell_size: f32,
+    // ── gputick S1: batched host slots ─────────────────────────────────────────
+    /// `capacity × HOST_SLOT_COUNT` u32: the 62 host-owned temporal slots of each being,
+    /// uploaded with ONE `write_buffer` per tick (`stage_host_slots`).
+    buf_host_stage: wgpu::Buffer,
+    /// `capacity` f32: exact mirror of temporal slot 7 (`memory0`). Written by
+    /// `stage_memory0` and by every reset, copied into slot 7 by the scatter pass.
+    buf_mem0: wgpu::Buffer,
+    pipeline_scatter: wgpu::ComputePipeline,
+    layout_scatter: wgpu::BindGroupLayout,
+    /// Uniform + bind groups reused while their inputs (params bytes and bound
+    /// buffers) are unchanged. Contents of a cached uniform are never rewritten, so
+    /// reuse is safe however many dispatches share one submit.
+    cache: std::sync::Mutex<PerceptionCache>,
+    /// Copy `buf_output → buf_readback` after the chain. Default true (every existing
+    /// caller); `gpu_evolve` turns it off on ticks where nobody maps the wave.
+    wave_readback: std::sync::atomic::AtomicBool,
+}
+
+/// First temporal slot owned by the host in the legacy tick.
+pub const HOST_SLOT_FIRST: usize = 10;
+/// The one slot inside the host range that nobody writes (kept at its initial value).
+pub const HOST_SLOT_GAP: usize = 19;
+/// Host-owned slots per being: 10..=18 and 20..=72.
+pub const HOST_SLOT_COUNT: usize = TEMPORAL_STRIDE - HOST_SLOT_FIRST - 1;
+
+/// Per-being host slot rows for one tick, packed in the scatter order.
+///
+/// Every one of the `HOST_SLOT_COUNT` slots of every being must be written each tick
+/// (the old path wrote all of them with one `write_buffer` group each); `finish`
+/// asserts that, because an unwritten slot would upload a stale zero instead of
+/// leaving the previous GPU value in place.
+pub struct HostSlotRows {
+    n: usize,
+    words: Vec<u32>,
+    written: Vec<u64>,
+}
+
+impl HostSlotRows {
+    pub fn new(n: usize) -> Self {
+        Self {
+            n,
+            words: vec![0; n * HOST_SLOT_COUNT],
+            written: vec![0; n],
+        }
+    }
+
+    #[inline]
+    fn index(slot: usize) -> usize {
+        debug_assert!(slot >= HOST_SLOT_FIRST && slot != HOST_SLOT_GAP && slot < TEMPORAL_STRIDE);
+        if slot < HOST_SLOT_GAP {
+            slot - HOST_SLOT_FIRST
+        } else {
+            slot - HOST_SLOT_FIRST - 1
+        }
+    }
+
+    /// Writes `values` into consecutive slots starting at `first_slot` for `being`.
+    pub fn put(&mut self, being: usize, first_slot: usize, values: &[f32]) {
+        assert!(being < self.n, "host slot being out of range");
+        assert!(
+            first_slot >= HOST_SLOT_FIRST
+                && first_slot + values.len() <= TEMPORAL_STRIDE
+                && !(first_slot <= HOST_SLOT_GAP && HOST_SLOT_GAP < first_slot + values.len()),
+            "host slot range {first_slot}+{} is not host-owned",
+            values.len()
+        );
+        for (k, v) in values.iter().enumerate() {
+            let idx = Self::index(first_slot + k);
+            self.words[being * HOST_SLOT_COUNT + idx] = v.to_bits();
+            self.written[being] |= 1u64 << idx;
+        }
+    }
+
+    pub fn put_racing_line(&mut self, vals: &[[f32; 6]]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.put(i, 10, v);
+        }
+    }
+    pub fn put_curve(&mut self, vals: &[[f32; CURVE_SLOT_COUNT]]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.put(i, CURVE_SLOT_BASE, v);
+        }
+    }
+    pub fn put_dist(&mut self, vals: &[[f32; 3]]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.put(i, 16, v);
+        }
+    }
+    pub fn put_proprioception(&mut self, vals: &[[f32; 12]]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.put(i, 20, v);
+        }
+    }
+    pub fn put_extra(&mut self, vals: &[[f32; 17]]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.put(i, 32, v);
+        }
+    }
+    pub fn put_extra2(&mut self, vals: &[[f32; 9]]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.put(i, 49, v);
+        }
+    }
+    pub fn put_body(&mut self, vals: &[[f32; crate::perception::channels::BODY_K]]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.put(i, BODY_SLOT_BASE, v);
+        }
+    }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// The packed words, after checking that every slot of every being was written.
+    pub fn finish(&self) -> &[u32] {
+        let full: u64 = (1u64 << HOST_SLOT_COUNT) - 1;
+        for (being, mask) in self.written.iter().enumerate() {
+            assert_eq!(
+                *mask, full,
+                "host slots of being {being} incomplete: mask {mask:#x}"
+            );
+        }
+        &self.words
+    }
+}
+
+#[derive(Default)]
+struct PerceptionCache {
+    /// (params bytes, retina buffer) -> uniform + spatial/temporal/motion groups.
+    chain: Option<(
+        [u8; std::mem::size_of::<ParamsGpu>()],
+        wgpu::Buffer,
+        wgpu::Buffer,
+        wgpu::BindGroup,
+        wgpu::BindGroup,
+        wgpu::BindGroup,
+    )>,
+    /// (n, capacity) -> uniform + scatter group.
+    scatter: Option<((u32, u32), wgpu::Buffer, wgpu::BindGroup)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ScatterParamsGpu {
+    n_beings: u32,
+    capacity: u32,
+    stride: u32,
+    host_slots: u32,
 }
 
 impl PerceptionGpu {
@@ -631,6 +779,51 @@ impl PerceptionGpu {
             mapped_at_creation: false,
         });
 
+        // ── gputick S1: host-slot stage, slot-7 mirror and scatter pipeline ───
+        let buf_host_stage = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("percep-host-stage"),
+            size: (cap * HOST_SLOT_COUNT * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mem0_init: Vec<f32> = temporal_init
+            .chunks_exact(TEMPORAL_STRIDE)
+            .map(|being| being[7])
+            .collect();
+        let buf_mem0 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("percep-mem0-mirror"),
+            contents: bytemuck::cast_slice(&mem0_init),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let shader_scatter = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("perception-host-slots"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                "perception_host_slots.wgsl"
+            ))),
+        });
+        let layout_scatter = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("perception-host-slots-layout"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, false),
+            ],
+        });
+        let pl_scatter = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("perception-host-slots-pl"),
+            bind_group_layouts: &[&layout_scatter],
+            push_constant_ranges: &[],
+        });
+        let pipeline_scatter = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("perception-host-slots-pipeline"),
+            layout: Some(&pl_scatter),
+            module: &shader_scatter,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Some(Self {
             pipeline_spatial,
             layout_spatial,
@@ -651,6 +844,12 @@ impl PerceptionGpu {
             capacity: cap,
             grid_size: world.size as u32,
             cell_size: world.cell_size,
+            buf_host_stage,
+            buf_mem0,
+            pipeline_scatter,
+            layout_scatter,
+            cache: std::sync::Mutex::new(PerceptionCache::default()),
+            wave_readback: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -666,6 +865,12 @@ impl PerceptionGpu {
         }
         let temporal = initial_temporal_state(n);
         queue.write_buffer(&self.buf_temporal, 0, bytemuck::cast_slice(&temporal));
+        // Keep the slot-7 mirror equal to slot 7 (gputick S1 scatter invariant).
+        let mem0: Vec<f32> = temporal
+            .chunks_exact(TEMPORAL_STRIDE)
+            .map(|being| being[7])
+            .collect();
+        queue.write_buffer(&self.buf_mem0, 0, bytemuck::cast_slice(&mem0));
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("perception-generation-reset"),
@@ -690,6 +895,11 @@ impl PerceptionGpu {
             &self.buf_temporal,
             temporal_offset,
             bytemuck::cast_slice(&neutral),
+        );
+        queue.write_buffer(
+            &self.buf_mem0,
+            (being * 4) as u64,
+            bytemuck::bytes_of(&neutral[7]),
         );
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("perception-slot-reset"),
@@ -1001,6 +1211,108 @@ impl PerceptionGpu {
                 bytemuck::bytes_of(&memory0_vals[i]),
             );
         }
+        // Same values into the slot-7 mirror, so a later scatter pass never reverts them.
+        queue.write_buffer(
+            &self.buf_mem0,
+            0,
+            bytemuck::cast_slice(&memory0_vals[..n]),
+        );
+    }
+
+    /// gputick S1: `memory0` for the batched path — ONE `write_buffer` into the slot-7
+    /// mirror. The next tick's scatter pass (`encode_host_scatter`) copies it into
+    /// temporal slot 7 before the temporal kernel, which is the first reader.
+    pub fn stage_memory0(&self, queue: &wgpu::Queue, memory0_vals: &[f32]) {
+        let n = memory0_vals.len().min(self.capacity);
+        if n == 0 {
+            return;
+        }
+        queue.write_buffer(
+            &self.buf_mem0,
+            0,
+            bytemuck::cast_slice(&memory0_vals[..n]),
+        );
+    }
+
+    /// gputick S1: ONE `write_buffer` with every host-owned temporal slot of the first
+    /// `rows.n()` beings. Must be followed, in the next encoder submitted, by
+    /// `encode_host_scatter` before the temporal pass.
+    pub fn stage_host_slots(&self, queue: &wgpu::Queue, rows: &HostSlotRows) {
+        let n = rows.n().min(self.capacity);
+        if n == 0 {
+            return;
+        }
+        let words = rows.finish();
+        queue.write_buffer(
+            &self.buf_host_stage,
+            0,
+            bytemuck::cast_slice(&words[..n * HOST_SLOT_COUNT]),
+        );
+    }
+
+    /// gputick S1: records the scatter pass (staged host slots for `n` beings + the
+    /// slot-7 mirror for every being up to capacity) into `enc`.
+    pub fn encode_host_scatter(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        n: usize,
+    ) {
+        let n = n.min(self.capacity);
+        let key = (n as u32, self.capacity as u32);
+        let mut cache = self.cache.lock().expect("perception cache");
+        if cache.scatter.as_ref().map(|c| c.0) != Some(key) {
+            let params = ScatterParamsGpu {
+                n_beings: key.0,
+                capacity: key.1,
+                stride: TEMPORAL_STRIDE as u32,
+                host_slots: HOST_SLOT_COUNT as u32,
+            };
+            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("percep-host-scatter-params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("percep-host-scatter-bg"),
+                layout: &self.layout_scatter,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.buf_host_stage.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.buf_mem0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.buf_temporal.as_entire_binding(),
+                    },
+                ],
+            });
+            cache.scatter = Some((key, uniform, group));
+        }
+        let (_, _, group) = cache.scatter.as_ref().unwrap();
+        let total = (n * HOST_SLOT_COUNT + self.capacity) as u32;
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("pass-percep-host-scatter"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline_scatter);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(total.div_ceil(64), 1, 1);
+    }
+
+    /// Enables/disables the wave copy into `buf_readback` at the end of the chain.
+    /// Only `read_after_submit` maps that buffer.
+    pub fn set_wave_readback(&self, on: bool) {
+        self.wave_readback
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Injeta os 6 valores de racing_line pré-computados pela CPU nos campos [10-15] de
@@ -1355,6 +1667,13 @@ impl PerceptionGpu {
             _pad1: 0.0,
             _pad2: 0.0,
         };
+        // gputick S1: the uniform and the three bind groups are rebuilt only when the
+        // params bytes or the bound retina buffer change; a cached uniform is never
+        // rewritten, so reuse is safe for any number of dispatches per submit.
+        let key: [u8; std::mem::size_of::<ParamsGpu>()] = bytemuck::cast(params);
+        let mut cache = self.cache.lock().expect("perception cache");
+        let hit = matches!(&cache.chain, Some((k, r, ..)) if *k == key && r == buf_retina_fisica);
+        if !hit {
         let buf_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("percep-params-chain"),
             contents: bytemuck::bytes_of(&params),
@@ -1441,35 +1760,6 @@ impl PerceptionGpu {
             ],
         });
 
-        let bytes_out = (n * WAVE_U32S * 4) as u64;
-
-        // ZERAGEM OBRIGATÓRIA: ambos os kernels usam atomicOr; zero + OR = valor correto.
-        enc.clear_buffer(&self.buf_output, 0, Some(bytes_out));
-
-        // Dispatch espacial: canais 0-97, 128-191
-        {
-            let mut passe = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("pass-percep-spatial-chain"),
-                timestamp_writes: None,
-            });
-            passe.set_pipeline(&self.pipeline_spatial);
-            passe.set_bind_group(0, &bg_spatial, &[]);
-            passe.dispatch_workgroups(n as u32, 1, 1);
-        }
-        // Barreira implícita (fim do compute pass) — buf_output do spatial visível para temporal.
-
-        // Dispatch temporal: canais 85, 86, 88, 102-110, 118-120, 123
-        {
-            let mut passe = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("pass-percep-temporal-chain"),
-                timestamp_writes: None,
-            });
-            passe.set_pipeline(&self.pipeline_temporal);
-            passe.set_bind_group(0, &bg_temporal, &[]);
-            // workgroup_size=1: 1 thread por ser, 60 workgroups em paralelo.
-            passe.dispatch_workgroups(n as u32, 1, 1);
-        }
-
         // ── Dispatch motion: canais 21-27 (motion_per_row, fluxo óptico) ──────
         // Requer: buf_retina_prev foi copiado via copy_retina_prev(enc, buf_retina_fisica)
         // ANTES do dispatch da retina neste encoder.
@@ -1496,20 +1786,63 @@ impl PerceptionGpu {
                 },
             ],
         });
+        cache.chain = Some((
+            key,
+            buf_retina_fisica.clone(),
+            buf_params,
+            bg_spatial,
+            bg_temporal,
+            bg_motion,
+        ));
+        }
+        let (_, _, _, bg_spatial, bg_temporal, bg_motion) = cache.chain.as_ref().unwrap();
+
+        let bytes_out = (n * WAVE_U32S * 4) as u64;
+
+        // ZERAGEM OBRIGATÓRIA: ambos os kernels usam atomicOr; zero + OR = valor correto.
+        enc.clear_buffer(&self.buf_output, 0, Some(bytes_out));
+
+        // Dispatch espacial: canais 0-97, 128-191
+        {
+            let mut passe = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pass-percep-spatial-chain"),
+                timestamp_writes: None,
+            });
+            passe.set_pipeline(&self.pipeline_spatial);
+            passe.set_bind_group(0, bg_spatial, &[]);
+            passe.dispatch_workgroups(n as u32, 1, 1);
+        }
+        // Barreira implícita (fim do compute pass) — buf_output do spatial visível para temporal.
+
+        // Dispatch temporal: canais 85, 86, 88, 102-110, 118-120, 123
+        {
+            let mut passe = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pass-percep-temporal-chain"),
+                timestamp_writes: None,
+            });
+            passe.set_pipeline(&self.pipeline_temporal);
+            passe.set_bind_group(0, bg_temporal, &[]);
+            // workgroup_size=1: 1 thread por ser, 60 workgroups em paralelo.
+            passe.dispatch_workgroups(n as u32, 1, 1);
+        }
+
         {
             let mut passe = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("pass-percep-motion-chain"),
                 timestamp_writes: None,
             });
             passe.set_pipeline(&self.pipeline_motion);
-            passe.set_bind_group(0, &bg_motion, &[]);
+            passe.set_bind_group(0, bg_motion, &[]);
             // workgroup_size=11: one workgroup per being; rows 0-7 plus
             // hemispheric-left, hemispheric-right and foveal motion.
             passe.dispatch_workgroups(n as u32, 1, 1);
         }
 
         // Copia resultado para buf_readback no mesmo encoder (sem submit intermediário).
-        enc.copy_buffer_to_buffer(&self.buf_output, 0, &self.buf_readback, 0, bytes_out);
+        // gputick S1: skipped when nobody will map the wave this tick.
+        if self.wave_readback.load(std::sync::atomic::Ordering::Relaxed) {
+            enc.copy_buffer_to_buffer(&self.buf_output, 0, &self.buf_readback, 0, bytes_out);
+        }
 
         bytes_out
     }

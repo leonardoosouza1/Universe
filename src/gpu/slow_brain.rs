@@ -104,6 +104,10 @@ pub struct SlowBrainGpu {
     /// Selects the opt-in canonical speed/alignment mapping for the slow gather.
     /// False preserves the legacy channel map used by existing runs.
     canonical_kinematics: bool,
+    /// gputick S1: immutable uniform + bind group reused while (params, wave) repeat.
+    cache_gather: std::sync::Mutex<Option<([u8; 16], wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>>,
+    /// gputick S1: immutable uniform + bind group reused while params repeat.
+    cache_dispatch: std::sync::Mutex<Option<([u8; 16], wgpu::Buffer, wgpu::BindGroup)>>,
 }
 
 impl SlowBrainGpu {
@@ -254,6 +258,8 @@ impl SlowBrainGpu {
             buf_readback,
             capacity,
             canonical_kinematics: false,
+            cache_gather: std::sync::Mutex::new(None),
+            cache_dispatch: std::sync::Mutex::new(None),
         }
     }
 
@@ -324,6 +330,10 @@ impl SlowBrainGpu {
             canonical_kinematics: self.canonical_kinematics as u32,
             _pad1: 0,
         };
+        let key: [u8; 16] = bytemuck::cast(params);
+        let mut cache = self.cache_gather.lock().expect("slow gather cache");
+        let hit = matches!(&*cache, Some((k, w, ..)) if *k == key && w == wave_buf);
+        if !hit {
         let buf_params = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -349,12 +359,15 @@ impl SlowBrainGpu {
                 },
             ],
         });
+        *cache = Some((key, wave_buf.clone(), buf_params, group));
+        }
+        let group = &cache.as_ref().unwrap().3;
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("slow-gather-pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline_gather);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.dispatch_workgroups(n as u32, 1, 1);
     }
 
@@ -370,6 +383,9 @@ impl SlowBrainGpu {
             canonical_kinematics: self.canonical_kinematics as u32,
             _pad1: 0,
         };
+        let key: [u8; 16] = bytemuck::cast(params);
+        let mut cache = self.cache_dispatch.lock().expect("slow dispatch cache");
+        if cache.as_ref().map(|c| c.0) != Some(key) {
         let buf_params = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -404,6 +420,9 @@ impl SlowBrainGpu {
                 },
             ],
         });
+        *cache = Some((key, buf_params, group));
+        }
+        let group = &cache.as_ref().unwrap().2;
 
         // Kernel A: CfC — 1 workgroup per being, 64 threads per workgroup
         {
@@ -412,7 +431,7 @@ impl SlowBrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline_cfc);
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(n as u32, 1, 1);
         }
 
@@ -425,7 +444,7 @@ impl SlowBrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline_dense);
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(n as u32, 1, 1);
         }
 

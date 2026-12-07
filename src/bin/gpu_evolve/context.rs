@@ -83,6 +83,8 @@ pub struct GpuCtx {
     pub buf_grid: wgpu::Buffer,
     pub buf_poses_retina: wgpu::Buffer,
     pub buf_retina_out: wgpu::Buffer,
+    /// gputick S1: (retina params bytes, bind group) reused while the params repeat.
+    pub retina_bg_cache: Option<(Vec<u8>, wgpu::BindGroup)>,
     pub grid_size: u32,
     pub cell_size: f32,
     pub percept: PerceptionGpu,
@@ -753,6 +755,7 @@ impl GpuCtx {
             ultimo_gate: [1.0; 4],
             slow_samples: Vec::new(),
             last_intents: Vec::new(),
+            retina_bg_cache: None,
             brain_skip: 1,
             brain_control_direct: false,
             modular: None,
@@ -1225,6 +1228,11 @@ impl GpuCtx {
         // racing_line possa usar dist_l/r/f sem recalcular (conserta ch118/119/123
         // que antes recebiam 0.5/0.8/0.7 hardcoded).
         let t_prep_dists = prints_this_tick.then(std::time::Instant::now);
+        // gputick S1: every host-owned temporal slot of this tick is collected here and
+        // uploaded with ONE `write_buffer` (`stage_host_slots`), then copied into
+        // `buf_temporal` by the scatter pass at the top of the encoder — the same bytes
+        // the per-being `update_*_temporal` calls used to write.
+        let mut host_slots = universe::gpu::perception::HostSlotRows::new(n);
         let tick_dists: Vec<[f32; 3]> = {
             let gs = self.grid_size_cpu as usize;
             let cs = self.cell_size_cpu;
@@ -1294,8 +1302,7 @@ impl GpuCtx {
             states[i].dist_wall_r = tick_dists[i][1];
             states[i].dist_wall_f = tick_dists[i][2];
         }
-        self.percept
-            .update_dist_temporal(&self.queue, &tick_dists[..n]);
+        host_slots.put_dist(&tick_dists[..n]);
         if let Some(t) = t_prep_dists {
             cpu_phases.push(("prep.dists", t.elapsed().as_secs_f32() * 1000.0));
         }
@@ -1404,10 +1411,8 @@ impl GpuCtx {
                     .abs();
                 curve_risk.push((speed_sq * kappa / (0.9 * 9.81)).clamp(0.0, 1.0));
             }
-            self.percept
-                .update_racing_line_temporal(&self.queue, &rv[..n]);
-            self.percept
-                .update_curve_temporal(&self.queue, &curve_vals[..n]);
+            host_slots.put_racing_line(&rv[..n]);
+            host_slots.put_curve(&curve_vals[..n]);
         }
         if let Some(t) = t_prep_racing_line {
             cpu_phases.push(("prep.racing_line", t.elapsed().as_secs_f32() * 1000.0));
@@ -1538,14 +1543,12 @@ impl GpuCtx {
                     v[7] = temp_motor;
                 }
             }
-            self.percept
-                .update_proprioception_temporal(&self.queue, &prop[..n]);
+            host_slots.put_proprioception(&prop[..n]);
             // One upload per tick, AFTER every slot is filled. Skipping a tick is not
             // an error: `buf_temporal` is resident, so the shader would silently re-read
             // the previous tick's values — a working-but-stale signal
             // (`gpu/perception.rs::update_body_channels`, contract).
-            self.percept
-                .update_body_channels(&self.queue, &body_vals[..n]);
+            host_slots.put_body(&body_vals[..n]);
         }
         if let Some(t) = t_prep_prop {
             cpu_phases.push(("prep.prop", t.elapsed().as_secs_f32() * 1000.0));
@@ -1695,7 +1698,7 @@ impl GpuCtx {
                 val[0] = states[i].reverse_timer;
                 extra.push(val);
             }
-            self.percept.update_extra_temporal(&self.queue, &extra[..n]);
+            host_slots.put_extra(&extra[..n]);
             if let Some(t) = t_prep_extra {
                 cpu_phases.push(("prep.extra", t.elapsed().as_secs_f32() * 1000.0));
             }
@@ -1803,8 +1806,7 @@ impl GpuCtx {
                         p.brake_cmd.clamp(0.0, 1.0),  // [8] → ch122
                     ]);
                 }
-                self.percept
-                    .update_extra2_temporal(&self.queue, &extra2[..n]);
+                host_slots.put_extra2(&extra2[..n]);
                 if let Some(t) = t_prep_extra2 {
                     cpu_phases.push(("prep.extra2", t.elapsed().as_secs_f32() * 1000.0));
                 }
@@ -1818,6 +1820,12 @@ impl GpuCtx {
         // the `prep.*` rows would fall short of `rec.cpu_prep` by exactly this much,
         // which is the unmeasured-remainder failure mode this task exists to close.
         let t_prep_encoder_setup = prints_this_tick.then(std::time::Instant::now);
+        self.percept.stage_host_slots(&self.queue, &host_slots);
+        drop(host_slots);
+        // gputick S1: the wave copy into the perception staging buffer is only
+        // needed on ticks where `read_after_submit` maps it.
+        self.percept
+            .set_wave_readback(AUDITAR.load(Ordering::Relaxed) || self.wave_writer.is_some());
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1828,6 +1836,8 @@ impl GpuCtx {
                 t.begin_frame();
             }
         }
+        // Host slots → buf_temporal, before any pass that reads the temporal state.
+        self.percept.encode_host_scatter(&mut enc, &self.device, n);
 
         // Retina.
         let mut pitches_arr = [[0.0f32; 4]; 4];
@@ -1848,13 +1858,9 @@ impl GpuCtx {
             _pad1: 0,
             _pad2: 0,
         };
-        let buf_rp = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("evolve-rp"),
-                contents: bytemuck::bytes_of(&retina_params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        // gputick S1: uniform + bind group rebuilt only when the params bytes change.
+        let rp_key: Vec<u8> = bytemuck::bytes_of(&retina_params).to_vec();
+        let rp_hit = matches!(&self.retina_bg_cache, Some((k, _)) if *k == rp_key);
         if let Some(t) = t_prep_encoder_setup {
             cpu_phases.push(("prep.encoder_setup", t.elapsed().as_secs_f32() * 1000.0));
         }
@@ -1866,7 +1872,15 @@ impl GpuCtx {
             cpu_phases.push(("rec.cpu_prep", t0.elapsed().as_secs_f32() * 1000.0));
         }
         let t_rec_gpu = prints_this_tick.then(std::time::Instant::now);
-        let bg_retina = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        if !rp_hit {
+        let buf_rp = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("evolve-rp"),
+                contents: bytemuck::bytes_of(&retina_params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout_retina,
             entries: &[
@@ -1888,6 +1902,9 @@ impl GpuCtx {
                 },
             ],
         });
+        self.retina_bg_cache = Some((rp_key, bg));
+        }
+        let bg_retina = self.retina_bg_cache.as_ref().unwrap().1.clone();
 
         // Bracketed with `mark_begin`/`mark_end` rather than `scope`: `write_timestamp`
         // is called from here, where `&mut enc` is already in hand, instead of inside
@@ -2129,8 +2146,10 @@ impl GpuCtx {
                 self.lifetime_reward_ticks = 0;
             }
             self.brain.set_world_tick(tick_idx as u32);
+            // gputick S1: persistent uniform + cached bind group (one brain dispatch
+            // per submitted encoder on this path).
             self.brain
-                .bind_and_dispatch(&mut enc, n, &[], dt, Some(self.percept.buf_output()));
+                .bind_and_dispatch_persistent(&mut enc, n, dt, self.percept.buf_output());
             if let Some(t) = self.timer.as_mut() {
                 t.mark_end(&mut enc, t_brain);
             }
@@ -3349,7 +3368,7 @@ impl GpuCtx {
 
         // memory0 → temporal.
         let mem0: Vec<f32> = (0..n).map(|i| intents[i][0].clamp(0.0, 1.0)).collect();
-        self.percept.update_memory0(&self.queue, &mem0[..n]);
+        self.percept.stage_memory0(&self.queue, &mem0[..n]);
 
         // `--kernel-profile <N>`: the deliverable this instrument exists to produce.
         // `TOTAL` and `physics.step` only cover what got a bracket or an `Instant`;

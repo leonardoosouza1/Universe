@@ -570,6 +570,11 @@ pub struct PhysicsGpu {
     vento_z: f32,
     /// D5 — spatial frequency of μ. Default 0.0 = uniform.
     clima_freq: f32,
+    /// gputick S1: (params bytes, input buffer) -> immutable uniform + A/B/C groups.
+    #[allow(clippy::type_complexity)]
+    cache: std::sync::Mutex<
+        Option<([u8; 32], wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup)>,
+    >,
 }
 
 impl PhysicsGpu {
@@ -848,6 +853,7 @@ impl PhysicsGpu {
             vento_x: 0.0,
             vento_z: 0.0,
             clima_freq: 0.0,
+            cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -1032,6 +1038,10 @@ impl PhysicsGpu {
             vento_z: self.vento_z,
             clima_freq: self.clima_freq,
         };
+        let key: [u8; 32] = bytemuck::cast(params);
+        let mut cache = self.cache.lock().expect("physics cache");
+        let hit = matches!(&*cache, Some((k, i, ..)) if *k == key && i == input);
+        if !hit {
         let buf_params = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1135,13 +1145,16 @@ impl PhysicsGpu {
                 },
             ],
         });
+        *cache = Some((key, input.clone(), buf_params, group_a, group_b, group_c));
+        }
+        let (_, _, _, group_a, group_b, group_c) = cache.as_ref().unwrap();
 
         let wg = (n as u32).div_ceil(64);
         {
             // Kernel A: suspension + engine + aero → writes buf_mid
             let mut p = encoder.begin_compute_pass(&Default::default());
             p.set_pipeline(&self.pipeline_a);
-            p.set_bind_group(0, &group_a, &[]);
+            p.set_bind_group(0, group_a, &[]);
             p.dispatch_workgroups(wg, 1, 1);
         }
         {
@@ -1149,7 +1162,7 @@ impl PhysicsGpu {
             // Ending pass_a starts a global memory barrier: buf_mid visible to B.
             let mut p = encoder.begin_compute_pass(&Default::default());
             p.set_pipeline(&self.pipeline_b);
-            p.set_bind_group(0, &group_b, &[]);
+            p.set_bind_group(0, group_b, &[]);
             p.dispatch_workgroups(wg, 1, 1);
         }
         {
@@ -1157,7 +1170,7 @@ impl PhysicsGpu {
             // Ending pass_b starts a barrier: buf_mid2 visible to C.
             let mut p = encoder.begin_compute_pass(&Default::default());
             p.set_pipeline(&self.pipeline_c);
-            p.set_bind_group(0, &group_c, &[]);
+            p.set_bind_group(0, group_c, &[]);
             p.dispatch_workgroups(wg, 1, 1);
         }
         Ok(())

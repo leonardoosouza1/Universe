@@ -73,6 +73,8 @@ pub struct RetinaDigestGpu {
     /// is invalid in wgpu (same pattern as `PerceptionGpu::buf_readback`).
     buf_extra_readback: wgpu::Buffer,
     pub capacity: usize,
+    /// gputick S1: (n, retina, shared output) -> immutable uniform + bind group.
+    cache: std::sync::Mutex<Option<(u32, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>>,
 }
 
 /// Number of f32 per being in the `extra_out` buffer:
@@ -177,6 +179,7 @@ impl RetinaDigestGpu {
             buf_extra_out,
             buf_extra_readback,
             capacity: cap,
+            cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -213,6 +216,10 @@ impl RetinaDigestGpu {
             _pad1: 0,
             _pad2: 0,
         };
+        let mut cache = self.cache.lock().expect("retina digest cache");
+        let hit = matches!(&*cache, Some((k, r, o, ..))
+            if *k == n as u32 && r == buf_retina_fisica && o == buf_output_shared);
+        if !hit {
         let buf_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("retina-digest-params"),
             contents: bytemuck::bytes_of(&params),
@@ -249,6 +256,15 @@ impl RetinaDigestGpu {
                 },
             ],
         });
+        *cache = Some((
+            n as u32,
+            buf_retina_fisica.clone(),
+            buf_output_shared.clone(),
+            buf_params,
+            bg,
+        ));
+        }
+        let bg = &cache.as_ref().unwrap().4;
 
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -256,7 +272,7 @@ impl RetinaDigestGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg, &[]);
             // workgroup_size(1): 1 thread per being — same pattern as perception_temporal.wgsl.
             pass.dispatch_workgroups(n as u32, 1, 1);
         }
