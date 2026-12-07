@@ -7720,7 +7720,13 @@ fn main() {
                                 let mut probe = states[i].clone();
                                 joy_update(&ctx, &mut probe);
                                 ctx.sense_compare_add("joy_tick", b.joy_tick, probe.joy_tick);
-                                ctx.sense_compare_add("joy_streak", b.joy_streak, probe.joy_streak);
+                                // A hole hit zeroes the streak after `joy_update` (GPU does both).
+                                let host_streak = if b.flags & universe::gpu::race_action::BODY_HOLE != 0 {
+                                    0.0
+                                } else {
+                                    probe.joy_streak
+                                };
+                                ctx.sense_compare_add("joy_streak", b.joy_streak, host_streak);
                             }
                             states[i].joy_tick = b.joy_tick;
                             states[i].joy_streak = b.joy_streak;

@@ -386,22 +386,22 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     // gputick S5: yaw rotation (was `apply_physics_results` on the host): every being.
     if (p.s5_yaw != 0u) {
         let theta = bitcast<f32>(phys_out[ob + p.off_out_av_y]) * p.dt;
-        let s = sin(theta);
-        let c = cos(theta);
+        let s = f32(sin64(f64(theta)));
+        let c = f32(cos64(f64(theta)));
         let fx = bitcast<f32>(phys_out[ob + p.off_out_fwd]);
         let fz = bitcast<f32>(phys_out[ob + p.off_out_fwd + 2u]);
         let lx = bitcast<f32>(phys_out[ob + p.off_out_lat]);
         let lz = bitcast<f32>(phys_out[ob + p.off_out_lat + 2u]);
-        var nfx = fx * c - fz * s;
-        var nfz = fx * s + fz * c;
-        var nlx = lx * c - lz * s;
-        var nlz = lx * s + lz * c;
-        let fn_ = max(sqrt(nfx * nfx + nfz * nfz), 1e-6);
-        let ln_ = max(sqrt(nlx * nlx + nlz * nlz), 1e-6);
-        phys_out[ob + p.off_out_fwd] = bitcast<u32>(nfx / fn_);
-        phys_out[ob + p.off_out_fwd + 2u] = bitcast<u32>(nfz / fn_);
-        phys_out[ob + p.off_out_lat] = bitcast<u32>(nlx / ln_);
-        phys_out[ob + p.off_out_lat + 2u] = bitcast<u32>(nlz / ln_);
+        let nfx = nf(fx * c) - nf(fz * s);
+        let nfz = nf(fx * s) + nf(fz * c);
+        let nlx = nf(lx * c) - nf(lz * s);
+        let nlz = nf(lx * s) + nf(lz * c);
+        let fn_ = rmax(sqrt_rn(nf(nfx * nfx) + nf(nfz * nfz)), 1e-6);
+        let ln_ = rmax(sqrt_rn(nf(nlx * nlx) + nf(nlz * nlz)), 1e-6);
+        phys_out[ob + p.off_out_fwd] = bitcast<u32>(div_rn(nfx, fn_));
+        phys_out[ob + p.off_out_fwd + 2u] = bitcast<u32>(div_rn(nfz, fn_));
+        phys_out[ob + p.off_out_lat] = bitcast<u32>(div_rn(nlx, ln_));
+        phys_out[ob + p.off_out_lat + 2u] = bitcast<u32>(div_rn(nlz, ln_));
     }
     // Impact damage (context.rs `apply_physics_results`).
     if (p.contact_metrics != 0u) {
@@ -436,7 +436,7 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (p.s5_chain != 0u) {
             let dx = f64(wx - bi.pos_prev_x);
             let dz = f64(wz - bi.pos_prev_z);
-            let passo = sqrt(dx * dx + dz * dz);
+            let passo = sqrt(nf64(dx * dx) + nf64(dz * dz));
             f64s[fb + 9u] = f64s[fb + 9u] + passo;
             f64s[fb + 10u] = passo;
         }
@@ -463,18 +463,18 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
             let vz = bitcast<f32>(phys_out[ob + 2u]);
             let fx = bitcast<f32>(phys_out[ob + p.off_out_fwd]);
             let fz = bitcast<f32>(phys_out[ob + p.off_out_fwd + 2u]);
-            let spd = sqrt(vx * vx + vz * vz);
+            let spd = sqrt_rn(nf(vx * vx) + nf(vz * vz));
             var align = 1.0;
-            if (spd > 0.1) { align = clamp((vx * fx + vz * fz) / spd, -1.0, 1.0); }
-            let progress_speed = clamp(spd * max(align, 0.0) / 30.0, 0.0, 1.0);
+            if (spd > 0.1) { align = rclamp(div_rn(nf(vx * fx) + nf(vz * fz), spd), -1.0, 1.0); }
+            let progress_speed = rclamp(div_rn(spd * rmax(align, 0.0), 30.0), 0.0, 1.0);
             var sf = -1.0;
             if (vox_here == 1u) { sf = 1.0; } else if (vox_here == 0u) { sf = 0.2; } else if (vox_here == 2u) { sf = -0.5; }
             let joy = progress_speed * sf;
             let jdt = 1.0 / 64.0;
             if (joy > 0.5) {
-                bo.joy_streak = min(bi.joy_streak + jdt, 5.0);
+                bo.joy_streak = rmin(bi.joy_streak + jdt, 5.0);
             } else {
-                bo.joy_streak = max(bi.joy_streak - jdt * 2.0, 0.0);
+                bo.joy_streak = rmax(bi.joy_streak - jdt * 2.0, 0.0);
             }
             bo.joy_tick = joy;
         }
@@ -497,14 +497,14 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let idx = (bi.wp_near + nw + off - 4u) % nw;
                 let dxx = track[2u * idx] - wx;
                 let dzz = track[2u * idx + 1u] - wz;
-                let dd = dxx * dxx + dzz * dzz;
+                let dd = nf(dxx * dxx) + nf(dzz * dzz);
                 if (dd < best_d) { best_d = dd; melhor = idx; }
             }
             bo.wp_near = melhor;
-            let prox = f64(clamp(1.0 - sqrt(best_d) / p.half_track, 0.0, 1.0));
+            let prox = f64(rclamp(1.0 - div_rn(sqrt_rn(best_d), p.half_track), 0.0, 1.0));
             let av64 = f64(avanco);
             if (p.centro_simetrico != 0u || av64 > 0.0lf) {
-                f64s[fb + 11u] = f64s[fb + 11u] + av64 * prox;
+                f64s[fb + 11u] = f64s[fb + 11u] + nf64(av64 * prox);
             }
         }
         // Sector / checkpoint ratchet / laps.
@@ -562,4 +562,26 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     race_out[i] = o;
     f64s[fb] = life;
     f64s[fb + 1u] = fuel;
+}
+
+// gputick S5b: f64 Taylor sin/cos (|x| <= 2 to ~1e-16), rounded to f32 by the caller.
+fn sin64(x: f64) -> f64 {
+    let x2 = x * x;
+    var term = x;
+    var sum = 0.0lf;
+    for (var k = 0u; k < 12u; k = k + 1u) {
+        sum = sum + term;
+        term = (0.0lf - term) * x2 / f64((2u * k + 2u) * (2u * k + 3u));
+    }
+    return sum;
+}
+fn cos64(x: f64) -> f64 {
+    let x2 = x * x;
+    var term = 1.0lf;
+    var sum = 0.0lf;
+    for (var k = 0u; k < 12u; k = k + 1u) {
+        sum = sum + term;
+        term = (0.0lf - term) * x2 / f64((2u * k + 1u) * (2u * k + 2u));
+    }
+    return sum;
 }
