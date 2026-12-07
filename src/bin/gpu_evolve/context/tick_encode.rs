@@ -597,7 +597,6 @@ pub(crate) struct EncodeBrain {
     pub(crate) diagnostic_sample: bool,
     pub(crate) fresh_neural_sample: bool,
     pub(crate) legacy_slow: bool,
-    pub(crate) observed_being: Option<usize>,
 }
 
 impl GpuCtx {
@@ -787,7 +786,7 @@ impl GpuCtx {
             t.mark_end(&mut *enc, t_slow);
         }
 
-        EncodeBrain { brain_fires, diagnostic_sample, fresh_neural_sample, legacy_slow, observed_being }
+        EncodeBrain { brain_fires, diagnostic_sample, fresh_neural_sample, legacy_slow }
     }
 }
 
