@@ -11,6 +11,8 @@ mod brain;
 mod diagnostics;
 #[path = "player_native.rs"]
 mod native;
+#[path = "player_observation.rs"]
+mod observation;
 
 pub struct PlayerOptions {
     pub metadata: Value,
@@ -18,6 +20,8 @@ pub struct PlayerOptions {
     pub brain3d: Option<Value>,
     pub native_brain: Option<Value>,
     pub diagnostics: Option<Value>,
+    /// Packed `observation.jsonl` for the visor panel; `None` keeps the page unchanged.
+    pub observation: Option<Value>,
 }
 
 impl Default for PlayerOptions {
@@ -36,6 +40,7 @@ impl Default for PlayerOptions {
             brain3d: None,
             native_brain: None,
             diagnostics: None,
+            observation: None,
         }
     }
 }
@@ -96,6 +101,17 @@ impl PlayerOptions {
         }
         meta.insert("schema_version".into(), json!(2));
         Ok(result)
+    }
+
+    /// Pack an `observation.jsonl` stream (written by `--driving-diagnostics`) for the
+    /// visor panel. Its body positions must match `frames` at shared ticks.
+    pub fn attach_observation(
+        &mut self,
+        path: &Path,
+        frames: &[Vec<ReplayFrame>],
+    ) -> io::Result<()> {
+        self.observation = Some(observation::load(path, frames, &self.metadata)?);
+        Ok(())
     }
 
     /// Attach the exact native checkpoint topology to one explicitly identified replay
@@ -444,7 +460,37 @@ pub fn generate_html_player_with_options(
             include_str!("../assets/replay_player/study.css"),
         )
         .replacen("</head>", &format!("{data}</head>"), 1);
+    let html = match &options.observation {
+        None => html,
+        Some(observation) => inject_observation(html, observation, frames.len())?,
+    };
     std::fs::write(output, html)
+}
+
+/// Adds the visor panel (data, style and scripts) before the final `</body>`.
+/// Only called with `--observation`, so pages without it stay byte-identical.
+fn inject_observation(mut html: String, observation: &Value, beings: usize) -> io::Result<String> {
+    let being = observation["being"]
+        .as_u64()
+        .ok_or_else(|| invalid("observation is missing its being"))? as usize;
+    if being >= beings {
+        return Err(invalid(
+            "observation being is outside the replay population",
+        ));
+    }
+    let at = html
+        .rfind("</body>")
+        .ok_or_else(|| invalid("player template has no </body>"))?;
+    let panel = format!(
+        "<style>{}</style><script>window.REPLAY_OBSERVATION={};</script><script>{}</script><script>{}</script><script>{}</script>",
+        include_str!("../assets/replay_player/observation.css"),
+        script_json(observation),
+        include_str!("../assets/replay_player/observation_text_pt.js"),
+        include_str!("../assets/replay_player/observation_codec.js"),
+        include_str!("../assets/replay_player/observation.js"),
+    );
+    html.insert_str(at, &panel);
+    Ok(html)
 }
 
 #[cfg(test)]

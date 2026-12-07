@@ -9,6 +9,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut brain = None;
     let mut brain3d = None;
     let mut diagnostics = None;
+    let mut observation = None;
     let mut native_genome = None;
     let mut native_being = None;
     let mut reconstruct_terrain = false;
@@ -17,7 +18,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(flag) = args.next() {
         if flag == "--help" {
             println!(
-                "replay_view --replay FILE --html FILE [--width METRES] [--brain JSON] [--brain3d JSON] [--diagnostics JSON] [--native-genome CHECKPOINT --native-being INDEX] [--reconstruct-terrain]"
+                "replay_view --replay FILE --html FILE [--width METRES] [--brain JSON] [--brain3d JSON] [--diagnostics JSON] [--observation observation.jsonl] [--native-genome CHECKPOINT --native-being INDEX] [--reconstruct-terrain]"
             );
             return Ok(());
         }
@@ -34,6 +35,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--brain" => brain = Some(PathBuf::from(value)),
             "--brain3d" => brain3d = Some(PathBuf::from(value)),
             "--diagnostics" => diagnostics = Some(PathBuf::from(value)),
+            "--observation" => observation = Some(PathBuf::from(value)),
             "--native-genome" => native_genome = Some(PathBuf::from(value)),
             "--native-being" => native_being = Some(value.parse::<usize>()?),
             "--width" => width = value.parse()?,
@@ -113,6 +115,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             serde_json::json!("reconstructed_from_seed_and_recorded_settings");
     }
     let frames = reader.all_frames();
+    if let Some(path) = &observation {
+        options.attach_observation(path, &frames)?;
+        println!(
+            "replay_view: visor panel from {} ({} samples, being {}, {} packed bytes)",
+            path.display(),
+            options.observation.as_ref().unwrap()["samples"],
+            options.observation.as_ref().unwrap()["being"],
+            options.observation.as_ref().unwrap()["blob_bytes"]
+        );
+    }
     let labels: Vec<String> = (0..frames.len())
         .map(|id| format!("Being {id:02}"))
         .collect();
