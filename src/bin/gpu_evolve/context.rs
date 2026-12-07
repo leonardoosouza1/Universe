@@ -116,6 +116,8 @@ pub struct GpuCtx {
     pub path_chain: u64,
     pub path_old: u64,
     pub path_denormal: u64,
+    /// gputick S6c: ticks on which the full GPU-vs-host sensor comparison ran.
+    pub path_sense_cmp: u64,
     /// gputick S5: ticks whose sensors, yaw, odometer, joy and centering ran on the GPU.
     pub path_sensors: u64,
     /// gputick S6: set when this tick's work joined the batch round.
@@ -827,6 +829,7 @@ impl GpuCtx {
             path_chain: 0,
             path_old: 0,
             path_denormal: 0,
+            path_sense_cmp: 0,
             path_sensors: 0,
             batch_arrived: false,
             shadow_tick: 0,
@@ -1293,7 +1296,7 @@ impl GpuCtx {
                         "[gputick] numeric edge in the GPU sensors car {i} tick {}; aborting",
                         self.shadow_tick
                     );
-                    std::process::exit(1);
+                    crate::batch::exit(1);
                 }
             }
             let cmp_ok = !cmp_words.is_empty()
@@ -1305,10 +1308,11 @@ impl GpuCtx {
                 self.sense_skipped += 1;
                 if shadow_host_check() {
                     eprintln!("[shadow] sensor comparison skipped at tick {} (readback missing or shape mismatch)", self.shadow_tick);
-                    std::process::exit(1);
+                    crate::batch::exit(1);
                 }
             }
             if self.cmp_tick && cmp_ok {
+                self.path_sense_cmp += 1;
                 let stride = universe::gpu::perception::TEMPORAL_STRIDE;
                 let hs = universe::gpu::perception::HOST_SLOT_COUNT;
                 for i in 0..n {
@@ -1382,7 +1386,7 @@ impl GpuCtx {
                     "[gputick] numeric edge in the GPU chain (division/sqrt outside the proven range or |yaw step| >= 120 rad) car {i} tick {}; aborting",
                     self.shadow_tick
                 );
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
         }
         // gputick S4b (review M1): host life loop on copies, compared bit for bit.
@@ -1781,6 +1785,11 @@ impl GpuCtx {
         // gputick S6: every tick of a scenario inside a `--batch` tick loop takes part in
         // exactly one round; a tick that did not hand its work to the round (two-submission
         // path, organism, early return) still checks in, with nothing to submit.
+        crate::batch::note_tick(tick_idx);
+        // gputick S6c test hook (`--test-panic-tick`, batch only): panic mid tick loop.
+        if TEST_PANIC_TICK.load(Ordering::Relaxed) == tick_idx as i64 {
+            panic!("--test-panic-tick {tick_idx}: test panic inside the tick loop");
+        }
         self.batch_arrived = false;
         let ok = self.tick_body(states, n, dt, tick_idx, kan_knots);
         if !self.batch_arrived {
@@ -5092,7 +5101,7 @@ impl GpuCtx {
 /// ends the run, naming tick, car and quantity.
 /// True when `--shadow-inject` targets this comparison (tick, car, shadow name).
 pub(crate) fn shadow_inject_hits(tick: usize, car: usize, what: &str) -> bool {
-    if let Some((q, t, c)) = SHADOW_INJECT.lock().unwrap().as_ref() {
+    if let Some((q, t, c)) = shadow_inject().as_ref() {
         let target = match q.as_str() {
             "life" => "life_after_loop",
             "fuel" => "fuel_after_loop",
@@ -5106,7 +5115,7 @@ pub(crate) fn shadow_inject_hits(tick: usize, car: usize, what: &str) -> bool {
 
 /// Tick at which `--shadow-inject` is set (forces the sampled sensor comparison that tick).
 fn shadow_inject_tick() -> Option<usize> {
-    SHADOW_INJECT.lock().unwrap().as_ref().map(|(_, t, _)| *t)
+    shadow_inject().map(|(_, t, _)| t)
 }
 
 pub(crate) fn shadow_eq(tick: usize, car: usize, what: &str, gpu: u64, host: u64) {
@@ -5119,7 +5128,7 @@ pub(crate) fn shadow_eq(tick: usize, car: usize, what: &str, gpu: u64, host: u64
         eprintln!(
             "[shadow] MISMATCH tick {tick} car {car} {what}: gpu bits {gpu:#x} host bits {host:#x}"
         );
-        std::process::exit(1);
+        crate::batch::exit(1);
     }
 }
 
@@ -5178,8 +5187,8 @@ impl GpuCtx {
     /// gputick S4b (review M2/L3): one-line proof of which path the ticks took.
     pub fn path_line(&self) -> String {
         format!(
-            "fused_ticks={} gpu_chain_ticks={} gpu_sensor_ticks={} old_path_ticks={} denormal_fallbacks={} f64_ok={} {}",
-            self.path_fused, self.path_chain, self.path_sensors, self.path_old, self.path_denormal, self.f64_ok,
+            "fused_ticks={} gpu_chain_ticks={} gpu_sensor_ticks={} old_path_ticks={} denormal_fallbacks={} sense_compares={} f64_ok={} {}",
+            self.path_fused, self.path_chain, self.path_sensors, self.path_old, self.path_denormal, self.path_sense_cmp, self.f64_ok,
             crate::libm_probe::summary()
         )
     }
@@ -5198,7 +5207,7 @@ impl GpuCtx {
                 "[shadow] MISMATCH tick {} sensor family {family} (first difference above)",
                 self.shadow_tick
             );
-            std::process::exit(1);
+            crate::batch::exit(1);
         }
     }
 
@@ -5250,7 +5259,7 @@ impl GpuCtx {
                 "[sense-compare] FAIL: families {failed:?}, skipped ticks {}",
                 self.sense_skipped
             );
-            std::process::exit(1);
+            crate::batch::exit(1);
         }
     }
 }

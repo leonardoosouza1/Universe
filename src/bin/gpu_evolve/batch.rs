@@ -27,6 +27,10 @@ pub const PER_SCENARIO: &[&str] = &[
     "--track-held-out",
 ];
 
+/// Test-only per-scenario flags, accepted only when `shared:` carries `--batch-test-hooks`
+/// (that flag itself is removed before the scenarios parse their arguments).
+pub const TEST_HOOKS: &[&str] = &["--shadow-inject", "--test-panic-tick"];
+
 /// Flags refused in a batch (process-wide side effects, panels, test-only hooks).
 pub const REFUSED: &[&str] = &[
     "--batch",
@@ -37,6 +41,16 @@ pub const REFUSED: &[&str] = &[
     "--panel",
     "--kernel-profile",
     "--perfil-kernel",
+    // gputick S6c (review H2, M2, M3): process-wide state or a fixed output path.
+    "--ladder",
+    "--escada",
+    "--retina-road-view",
+    "--observe",
+    "--observar",
+    "--record-wave",
+    "--gravar-onda",
+    "--fly-spiking-trace",
+    "--test-panic-tick",
 ];
 
 type Device = (Arc<wgpu::Device>, Arc<wgpu::Queue>, String);
@@ -81,7 +95,15 @@ impl Batcher {
             std::mem::take(&mut st.arrived).into_values().flatten().collect();
         if !buffers.is_empty() {
             let dev = SHARED_DEVICE.get().and_then(|d| d.as_ref()).expect("shared device");
-            dev.1.submit(buffers);
+            // gputick S6c (review H1/L3): a validation panic here would leave every scenario
+            // waiting on this round; say so on the real stderr and stop the process.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dev.1.submit(buffers))).is_err() {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    format!("[batch] queue.submit of round {} panicked (scenarios {:?}); aborting the batch\n", st.round, st.active).as_bytes(),
+                );
+                std::process::exit(70);
+            }
             st.submits += 1;
         }
         st.round += 1;
@@ -91,17 +113,17 @@ impl Batcher {
     /// One arrival per tick per active scenario: `Some(cb)` from a fused tick, `None` from a
     /// tick that submitted its own work. Returns once the round has been submitted.
     pub fn arrive(&self, id: usize, cb: Option<wgpu::CommandBuffer>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let my_round = st.round;
         st.arrived.insert(id, cb);
         self.try_complete(&mut st);
         while st.round == my_round {
-            st = self.cv.wait(st).unwrap();
+            st = self.cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
-    fn set_active(&self, id: usize, on: bool) {
-        let mut st = self.state.lock().unwrap();
+    pub fn set_active(&self, id: usize, on: bool) {
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if on {
             st.active.insert(id);
         } else {
@@ -111,7 +133,7 @@ impl Batcher {
     }
 
     pub fn submits(&self) -> u64 {
-        self.state.lock().unwrap().submits
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).submits
     }
 }
 
@@ -138,6 +160,10 @@ fn split_args(s: &str) -> Vec<String> {
 /// Parses and validates the batch file. Returns (shared args, [(name, scenario args)]).
 fn parse(text: &str) -> Result<(Vec<String>, Vec<(String, Vec<String>)>), String> {
     let mut shared: Option<Vec<String>> = None;
+    let hooks = text.lines().any(|l| {
+        let l = l.split('#').next().unwrap_or("").trim();
+        l.starts_with("shared:") && l.split_whitespace().any(|a| a == "--batch-test-hooks")
+    });
     let mut scenarios = Vec::new();
     for (ln, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -148,7 +174,7 @@ fn parse(text: &str) -> Result<(Vec<String>, Vec<(String, Vec<String>)>), String
             if shared.is_some() {
                 return Err(format!("line {}: second `shared:` line", ln + 1));
             }
-            shared = Some(split_args(rest));
+            shared = Some(split_args(rest).into_iter().filter(|a| a != "--batch-test-hooks").collect());
         } else if let Some(rest) = line.strip_prefix("scenario ") {
             let (name, args) = rest
                 .split_once(':')
@@ -160,7 +186,8 @@ fn parse(text: &str) -> Result<(Vec<String>, Vec<(String, Vec<String>)>), String
             let args = split_args(args);
             let mut k = 0;
             while k < args.len() {
-                if !PER_SCENARIO.contains(&args[k].as_str()) {
+                let test_hook = hooks && TEST_HOOKS.contains(&args[k].as_str());
+                if !PER_SCENARIO.contains(&args[k].as_str()) && !test_hook {
                     return Err(format!(
                         "line {}: `{}` is not a per-scenario flag (allowed: {}); put it in `shared:` so every scenario has it",
                         ln + 1,
@@ -182,6 +209,9 @@ fn parse(text: &str) -> Result<(Vec<String>, Vec<(String, Vec<String>)>), String
         }
     }
     let shared = shared.ok_or("missing `shared:` line")?;
+    if std::env::var_os("UNIVERSE_RETINA_TELEMETRY").is_some() {
+        return Err("UNIVERSE_RETINA_TELEMETRY is not supported in a batch (one fixed CSV path for every scenario)".into());
+    }
     for a in &shared {
         if REFUSED.contains(&a.as_str()) {
             return Err(format!("`{a}` is not supported in a batch (process-wide side effects or test-only)"));
@@ -245,6 +275,17 @@ pub fn run_batch(file: &str) -> i32 {
         }),
         cv: Condvar::new(),
     });
+    // gputick S6c (review H1/M1): a scenario exit is not an error worth a panic message; a
+    // real panic is written to that scenario's stdout.log and (default hook, thread name =
+    // scenario) to the process stderr.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload().downcast_ref::<ScenarioExit>().is_some() {
+            return;
+        }
+        crate::out_sink::write_sink_only(format_args!("PANIC {info}\n"));
+        default_hook(info);
+    }));
     let exe = std::env::args().next().unwrap_or_else(|| "gpu_evolve".into());
     println!("[batch] {} scenarios from {file}", scenarios.len());
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -268,37 +309,120 @@ pub fn run_batch(file: &str) -> i32 {
         argv.extend(sargs.iter().cloned());
         let out = sargs[sargs.iter().position(|a| a == "--out").unwrap() + 1].clone();
         println!("[batch] scenario {id} `{name}`: {}", argv[1..].join(" "));
+        let name_for_join = name.clone();
         let h = std::thread::Builder::new()
             .name(format!("scenario-{name}"))
             .stack_size(256 << 20)
-            .spawn(move || {
+            .spawn(move || -> i32 {
                 let _ = std::fs::create_dir_all(&out);
                 if let Err(e) = crate::out_sink::set_file(&std::path::Path::new(&out).join("stdout.log")) {
                     eprintln!("ERROR scenario {name}: stdout.log: {e}");
-                    std::process::exit(1);
+                    return 1;
                 }
                 ME.with(|m| m.set(Some(id)));
                 let s = std::time::Instant::now();
-                crate::run(argv);
-                println!("rc=0 secs={}", s.elapsed().as_secs());
+                // gputick S6c (review H1): a panic or `batch::exit` ends only this scenario.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::run(argv)));
+                ACTIVE.with(|a| a.set(false));
+                if let Some(b) = BATCHER.get() {
+                    b.set_active(id, false);
+                }
+                let (rc, why) = match result {
+                    Ok(()) => (0, String::new()),
+                    Err(p) => match p.downcast::<ScenarioExit>() {
+                        Ok(e) => (e.0, "exit".to_string()),
+                        Err(p) => {
+                            let msg = p
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                                .unwrap_or_default();
+                            (101, format!("panic: {msg}"))
+                        }
+                    },
+                };
+                let secs = s.elapsed().as_secs();
+                println!("rc={rc} secs={secs}");
                 crate::out_sink::close();
+                let done = serde_json::json!({
+                    "scenario": name,
+                    "rc": rc,
+                    "end": why,
+                    "secs": secs,
+                    "last_tick": LAST_TICK.with(|c| c.get()),
+                    "binary_sha256": binary_sha256(),
+                    "git_commit": option_env!("UNIVERSE_GIT_COMMIT").unwrap_or("unknown"),
+                    "git_dirty": option_env!("UNIVERSE_GIT_DIRTY").unwrap_or("unknown"),
+                    "source_sha256": option_env!("UNIVERSE_SOURCE_SHA256").unwrap_or("unknown"),
+                });
+                let _ = std::fs::write(std::path::Path::new(&out).join("done.json"), done.to_string());
+                if rc != 0 {
+                    let _ = std::io::Write::write_all(
+                        &mut std::io::stderr(),
+                        format!("[batch] scenario `{name}` ended with rc={rc} ({why}) at tick {}\n", LAST_TICK.with(|c| c.get())).as_bytes(),
+                    );
+                }
+                rc
             })
             .expect("spawn scenario thread");
-        handles.push(h);
+        handles.push((name_for_join, h));
     }
-    let mut failed = 0;
-    for h in handles {
-        if h.join().is_err() {
-            failed += 1;
+    let mut failed: Vec<String> = Vec::new();
+    for (name, h) in handles {
+        match h.join() {
+            Ok(0) => {}
+            Ok(rc) => failed.push(format!("{name}(rc={rc})")),
+            Err(_) => failed.push(format!("{name}(thread lost)")),
         }
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = monitor.join();
     println!(
-        "[batch] done in {:.1} s; rounds submitted: {}; peak process VRAM {:.1} MiB; failed scenarios: {failed}",
+        "[batch] done in {:.1} s; rounds submitted: {}; peak process VRAM {:.1} MiB; failed scenarios: {} {:?}",
         t0.elapsed().as_secs_f64(),
         BATCHER.get().map_or(0, Batcher::submits),
         peak.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1024.0
+        ,
+        failed.len(),
+        failed
     );
-    if failed > 0 { 1 } else { 0 }
+    if failed.is_empty() { 0 } else { 1 }
+}
+
+/// gputick S6c (review H1/M1): `std::process::exit` inside a scenario thread would end every
+/// scenario. The binary calls `crate::batch::exit` instead: in a batch it flushes the
+/// scenario's output and unwinds the scenario thread with this payload (caught in
+/// `run_batch`, which records the code); in a solo run it is `std::process::exit`.
+pub struct ScenarioExit(pub i32);
+
+pub fn exit(code: i32) -> ! {
+    if ME.with(|m| m.get()).is_some() {
+        crate::out_sink::flush();
+        std::panic::panic_any(ScenarioExit(code));
+    }
+    std::process::exit(code)
+}
+
+pub fn in_batch() -> bool {
+    IN_BATCH.get().is_some()
+}
+
+thread_local! {
+    static LAST_TICK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Last tick index this scenario started (for `done.json`).
+pub fn note_tick(t: usize) {
+    LAST_TICK.with(|c| c.set(t));
+}
+
+/// sha256 of the running executable (hex), computed once.
+pub fn binary_sha256() -> &'static str {
+    static SHA: OnceLock<String> = OnceLock::new();
+    SHA.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        std::env::current_exe()
+            .and_then(std::fs::read)
+            .map(|b| format!("{:x}", Sha256::digest(&b)))
+            .unwrap_or_else(|_| "unknown".into())
+    })
 }

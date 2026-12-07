@@ -696,7 +696,16 @@ pub fn sense_compare() -> bool {
 /// QUANTITY:TICK:CAR` flips the lowest bit of ONE GPU-returned value before the shadow
 /// comparison (`life`, `fuel`, `laps`, `impact`, `checkpoint`). Refused unless
 /// `--shadow-host-check` is on. Never changes the simulation itself.
-pub static SHADOW_INJECT: std::sync::Mutex<Option<(String, usize, usize)>> = std::sync::Mutex::new(None);
+/// gputick S6c: per thread (a test inject in one batch scenario must not reach the others).
+thread_local! {
+    static SHADOW_INJECT: std::cell::RefCell<Option<(String, usize, usize)>> = const { std::cell::RefCell::new(None) };
+}
+pub fn shadow_inject() -> Option<(String, usize, usize)> {
+    SHADOW_INJECT.with(|s| s.borrow().clone())
+}
+pub fn set_shadow_inject(v: Option<(String, usize, usize)>) {
+    SHADOW_INJECT.with(|s| *s.borrow_mut() = v);
+}
 
 /// gputick S5d (review M3): under `--shadow-host-check` the full sensor comparison of
 /// `--sense-compare` also runs every N ticks (strict rule: any differing bit exits 1).
@@ -710,3 +719,6 @@ pub const SHADOW_INJECT_NAMES: [&str; 13] = [
     "life", "fuel", "laps", "impact", "checkpoint", "odometer_step", "odometer_total",
     "center_prog", "wp_near", "joy_tick", "joy_streak", "yaw", "sensor",
 ];
+/// gputick S6c (test only, batch only): `--test-panic-tick T` panics at the start of tick T
+/// (proves a failing scenario does not hang the others). -1 = off.
+pub static TEST_PANIC_TICK: crate::tl::TlI64 = crate::tl::TlI64::new(-1);

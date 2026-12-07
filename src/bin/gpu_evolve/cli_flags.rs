@@ -86,6 +86,7 @@ pub const FLAGS: &[Flag] = &[
     flag("--host-sensors", &[], SWITCH, "gputick: keep the host sensor/yaw/odometer path (reproduces the S4/old ruler bit for bit)"),
     flag("--sense-compare", &[], SWITCH, "gputick: also compute the host sensors on the same state and report per-family differences"),
     flag("--shadow-sense-every", &[], VALUE, "gputick: with --shadow-host-check, compare every GPU sensor bit for bit with the host every N ticks (default 64)"),
+    flag("--test-panic-tick", &[], VALUE, "gputick S6c test hook (batch scenario line with --batch-test-hooks): panic at the start of this tick"),
     flag("--slow-kinematics", &[], VALUE, "slow-brain input mapping: canonical (default) | legacy"),
     flag("--wall-probes", &[], VALUE, "CPU wall-distance sampling: continuous (default) | legacy"),
     flag("--vision-being", &[], VALUE, "being index for sensory/brain snapshots (default 0)"),

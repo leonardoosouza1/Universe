@@ -1125,7 +1125,7 @@ fn resolve_world(
 fn bench_value(args: &[String], i: usize, flag: &str) -> String {
     args.get(i).cloned().unwrap_or_else(|| {
         eprintln!("{flag} requires a value");
-        std::process::exit(2);
+        crate::batch::exit(2);
     })
 }
 
@@ -1138,7 +1138,7 @@ fn ghost_layout(
     let stations = ghost_bench::relayout_stations(world, stations, cfg.station_rotation)
         .unwrap_or_else(|e| {
             eprintln!("--ghost-bench station layout: {e}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         });
     universe::organism_scenario::validate_city(world, &stations)
         .expect("ghost bench stations must sit on connected roads");
@@ -1160,11 +1160,18 @@ fn main() {
         );
         return;
     }
+    // Força ICD Vulkan da Radeon (evita SIGSEGV com múltiplos ICDs). Single-threaded here.
+    let icd_radeon = "/usr/share/vulkan/icd.d/radeon_icd.json";
+    if std::path::Path::new(icd_radeon).exists() && std::env::var("VK_ICD_FILENAMES").is_err() {
+        unsafe {
+            std::env::set_var("VK_ICD_FILENAMES", icd_radeon);
+        }
+    }
     // gputick S6: several scenarios in one process (one thread each, one GPU submission
     // per tick for all of them). See `batch.rs`.
     if std::env::args().nth(1).as_deref() == Some("--batch") {
         let file = std::env::args().nth(2).unwrap_or_default();
-        std::process::exit(batch::run_batch(&file));
+        crate::batch::exit(batch::run_batch(&file));
     }
     run(std::env::args().collect());
 }
@@ -1183,13 +1190,7 @@ pub(crate) fn run(argv: Vec<String>) {
     // Collisions have a physical consequence by default. This is a body property,
     // not a driving policy: evolution remains free to discover how to avoid damage.
     DANO_ESCALA.store(1.0, Ordering::Relaxed);
-    // Força ICD Vulkan da Radeon (evita SIGSEGV com múltiplos ICDs).
-    let icd_radeon = "/usr/share/vulkan/icd.d/radeon_icd.json";
-    if std::path::Path::new(icd_radeon).exists() && std::env::var("VK_ICD_FILENAMES").is_err() {
-        unsafe {
-            std::env::set_var("VK_ICD_FILENAMES", icd_radeon);
-        }
-    }
+    // (gputick S6c review L1: the Radeon ICD default is set once in `main`, before threads.)
 
     // ── Parsing de args ────────────────────────────────────────────────────────
     let args: Vec<String> = argv.clone();
@@ -1573,11 +1574,21 @@ pub(crate) fn run(argv: Vec<String>) {
                     let (t, c) = (parts.get(1).and_then(|v| v.parse().ok()), parts.get(2).and_then(|v| v.parse().ok()));
                     match (ok, t, c) {
                         (true, Some(t), Some(c)) => {
-                            *SHADOW_INJECT.lock().unwrap() = Some((parts[0].to_string(), t, c));
+                            set_shadow_inject(Some((parts[0].to_string(), t, c)));
                         }
                         _ => {
                             eprintln!("ERROR --shadow-inject needs QUANTITY:TICK:CAR with QUANTITY in {}", SHADOW_INJECT_NAMES.join("|"));
-                            std::process::exit(2);
+                            crate::batch::exit(2);
+                        }
+                    }
+                }
+                "--test-panic-tick" => {
+                    i += 1;
+                    match args.get(i).and_then(|v| v.parse::<i64>().ok()).filter(|_| crate::batch::in_batch()) {
+                        Some(t) => TEST_PANIC_TICK.store(t, Ordering::Relaxed),
+                        None => {
+                            eprintln!("ERROR --test-panic-tick needs a tick and is a batch test hook (--batch with --batch-test-hooks)");
+                            crate::batch::exit(2);
                         }
                     }
                 }
@@ -1593,7 +1604,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some(v) => SHADOW_SENSE_EVERY.store(v, Ordering::Relaxed),
                         None => {
                             eprintln!("ERROR --shadow-sense-every needs an integer >= 1");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                     }
                 }
@@ -1608,14 +1619,14 @@ pub(crate) fn run(argv: Vec<String>) {
                         .and_then(|v| research_contract::parse_curriculum(v))
                         .unwrap_or_else(|e| {
                             eprintln!("ERROR: {e}");
-                            std::process::exit(2)
+                            crate::batch::exit(2)
                         });
                 }
                 "--school-service-course" => {
                     i += 1;
                     research_service_course = Some(args.get(i).and_then(|v| v.parse::<f32>().ok())
                         .filter(|v| v.is_finite() && (12.0..=96.0).contains(v) && (*v / 3.0).fract() == 0.0)
-                        .unwrap_or_else(|| {eprintln!("--school-service-course requires a whole number of 3m cells in 12..=96 metres"); std::process::exit(2)}));
+                        .unwrap_or_else(|| {eprintln!("--school-service-course requires a whole number of 3m cells in 12..=96 metres"); crate::batch::exit(2)}));
                 }
                 "--school-cross-city" => {
                     school_cross_city = true;
@@ -1628,7 +1639,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             .and_then(|v| research_contract::StartDistanceMetres::parse(v))
                             .unwrap_or_else(|e| {
                                 eprintln!("ERROR: {e}");
-                                std::process::exit(2)
+                                crate::batch::exit(2)
                             }),
                     );
                 }
@@ -1639,7 +1650,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             .and_then(|v| universe::organism_city::CityFamily::parse(v))
                             .unwrap_or_else(|| {
                                 eprintln!("--city-family requires grid, compact or wide");
-                                std::process::exit(2)
+                                crate::batch::exit(2)
                             }),
                     );
                 }
@@ -1652,7 +1663,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some(rule) => universe::organism_city::set_lane_rule(rule),
                         None => {
                             eprintln!("--city-lane-rule requires legacy or consistent");
-                            std::process::exit(2)
+                            crate::batch::exit(2)
                         }
                     }
                 }
@@ -1663,7 +1674,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             .and_then(|v| v.parse::<u64>().ok())
                             .unwrap_or_else(|| {
                                 eprintln!("--city-seed requires an explicit u64 environment seed");
-                                std::process::exit(2)
+                                crate::batch::exit(2)
                             }),
                     );
                 }
@@ -1675,7 +1686,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             .cloned()
                             .unwrap_or_else(|| {
                                 eprintln!("--research-body requires fixed, random or evolved");
-                                std::process::exit(2)
+                                crate::batch::exit(2)
                             }),
                     );
                 }
@@ -1688,11 +1699,11 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some(Ok(ranges)) => ranges,
                         Some(Err(err)) => {
                             eprintln!("--silence-channels: {err}");
-                            std::process::exit(2)
+                            crate::batch::exit(2)
                         }
                         None => {
                             eprintln!("--silence-channels requires lo-hi[,lo-hi]");
-                            std::process::exit(2)
+                            crate::batch::exit(2)
                         }
                     };
                 }
@@ -1703,7 +1714,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("linear") => true,
                         _ => {
                             eprintln!("--research-controller requires native or linear");
-                            std::process::exit(2)
+                            crate::batch::exit(2)
                         }
                     };
                 }
@@ -1714,7 +1725,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .and_then(|v| universe::gpu::evolution::MutationProfile::parse(v).ok())
                         .unwrap_or_else(|| {
                             eprintln!("--mutation-profile requires legacy or head-only");
-                            std::process::exit(2)
+                            crate::batch::exit(2)
                         });
                 }
                 "--school-retain-skills" => {
@@ -1725,7 +1736,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|v| (1..=16).contains(v))
                         .unwrap_or_else(|| {
                             eprintln!("--school-retain-skills requires 1..=16 slots");
-                            std::process::exit(2)
+                            crate::batch::exit(2)
                         });
                 }
                 "--school-service-legacy" => {
@@ -1747,7 +1758,7 @@ pub(crate) fn run(argv: Vec<String>) {
                                 eprintln!(
                                     "--school-stop-shaping-ref-mps requires a positive speed in m/s"
                                 );
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }),
                     );
                 }
@@ -1755,21 +1766,21 @@ pub(crate) fn run(argv: Vec<String>) {
                     i += 1;
                     school_stop_zone_entry_min_mps = Some(args.get(i).and_then(|a| a.parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or_else(|| {
                         eprintln!("--school-stop-zone-entry-min-mps requires a positive speed in m/s");
-                        std::process::exit(2);
+                        crate::batch::exit(2);
                     }));
                 }
                 "--school-stop-envelope-clamp-m" => {
                     i += 1;
                     school_stop_envelope_clamp_m = Some(args.get(i).and_then(|a| a.parse::<f32>().ok()).filter(|c| *c > 0.0).unwrap_or_else(|| {
                         eprintln!("--school-stop-envelope-clamp-m requires a positive distance in metres");
-                        std::process::exit(2);
+                        crate::batch::exit(2);
                     }));
                 }
                 "--school-deadline-frac" => {
                     i += 1;
                     school_deadline_frac = Some(args.get(i).and_then(|a| a.parse::<f32>().ok()).filter(|f| *f > 0.0 && *f <= 1.0).unwrap_or_else(|| {
                         eprintln!("--school-deadline-frac requires a fraction of the horizon in (0, 1]");
-                        std::process::exit(2);
+                        crate::batch::exit(2);
                     }));
                 }
                 "--school-select" => {
@@ -1779,7 +1790,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .and_then(|a| school_batch::SchoolSelection::parse(a))
                         .unwrap_or_else(|| {
                             eprintln!("--school-select requires mean or worst");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--school-start-pool" => {
@@ -1790,7 +1801,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|n| *n > 0)
                         .unwrap_or_else(|| {
                             eprintln!("--school-start-pool requires a positive candidate count");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--organism-legacy-tire-frame" => {
@@ -1823,7 +1834,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .and_then(|a| universe::organism_school::SharedStart::parse(a));
                     if school_shared_start.is_none() {
                         eprintln!("--school-shared-start requires rotate or fixed");
-                        std::process::exit(2);
+                        crate::batch::exit(2);
                     }
                 }
                 "--erase-fast-memory" => {
@@ -1833,7 +1844,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     i += 1;
                     vision_being = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
                         eprintln!("ERROR --vision-being requires a nonnegative integer");
-                        std::process::exit(1)
+                        crate::batch::exit(1)
                     });
                 }
                 "--vision-every" => {
@@ -1844,21 +1855,21 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|v| *v > 0)
                         .unwrap_or_else(|| {
                             eprintln!("ERROR --vision-every requires a positive integer");
-                            std::process::exit(1)
+                            crate::batch::exit(1)
                         });
                 }
                 "--ablate" => {
                     i += 1;
                     ablate_spec = Some(args.get(i).cloned().unwrap_or_else(|| {
                         eprintln!("ERROR --ablate requires cfc:N,l1:N,l2:N targets");
-                        std::process::exit(2)
+                        crate::batch::exit(2)
                     }));
                 }
                 "--ablate-being" => {
                     i += 1;
                     ablate_being = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
                         eprintln!("ERROR --ablate-being requires a nonnegative integer");
-                        std::process::exit(2)
+                        crate::batch::exit(2)
                     });
                 }
                 "--ablate-from-tick" => {
@@ -1866,7 +1877,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     ablate_from_tick =
                         Some(args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
                             eprintln!("ERROR --ablate-from-tick requires a u32 tick");
-                            std::process::exit(2)
+                            crate::batch::exit(2)
                         }));
                 }
                 "--beings" => {
@@ -1973,7 +1984,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             "[ERROR] --tau-bank requires a value: free | log-fixed | spectral.\n\
                              [ERROR] `free` is the default (96 free genes, historical behaviour)."
                         );
-                        std::process::exit(1);
+                        crate::batch::exit(1);
                     }
                     let given = args[i].as_str();
                     let value = cli_flags::resolve_value(arg, given).unwrap_or(given);
@@ -1987,7 +1998,7 @@ pub(crate) fn run(argv: Vec<String>) {
                                  [ERROR] silently swaps the arm under test reports plausible\n\
                                  [ERROR] numbers for a bank you did not ask for."
                             );
-                            std::process::exit(1);
+                            crate::batch::exit(1);
                         }
                     }
                 }
@@ -2018,7 +2029,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     snapshot_every =
                         args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
                             eprintln!("invalid --snapshot-every");
-                            std::process::exit(2)
+                            crate::batch::exit(2)
                         });
                 }
                 "--resume-state" => {
@@ -2035,7 +2046,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("race-v1") => false,
                         _ => {
                             eprintln!("--scenario requires race-v1 or organism-taxi-v1");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                     };
                 }
@@ -2288,7 +2299,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|k| *k > 0)
                         .unwrap_or_else(|| {
                             eprintln!("--ghost-bench requires a positive count of shared starts");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                     ghost_bench = Some(ghost_bench::GhostBenchConfig {
                         starts_per_generation: k,
@@ -2303,7 +2314,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|p| *p > 0)
                         .unwrap_or_else(|| {
                             eprintln!("--ghost-start-pool requires a positive count");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--ghost-start" => {
@@ -2312,7 +2323,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         ghost_bench::parse_start(args.get(i).map_or("", String::as_str))
                             .unwrap_or_else(|e| {
                                 eprintln!("--ghost-start: {e}");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }),
                     );
                 }
@@ -2322,7 +2333,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         ghost_bench::parse_home(args.get(i).map_or("", String::as_str))
                             .unwrap_or_else(|e| {
                                 eprintln!("--ghost-home: {e}");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }),
                     );
                 }
@@ -2333,7 +2344,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or_else(|| {
                             eprintln!("--ghost-station-rotation requires a nonnegative integer");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--frozen-life" => {
@@ -2354,7 +2365,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("new") => true,
                         _ => {
                             eprintln!("--mod-mutate requires all or new");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                     };
                 }
@@ -2366,7 +2377,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|v| (0.0..=1.0).contains(v))
                         .unwrap_or_else(|| {
                             eprintln!("--mod-p requires a probability in [0,1]");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--mod-sigma" => {
@@ -2377,7 +2388,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|v| v.is_finite() && *v >= 0.0)
                         .unwrap_or_else(|| {
                             eprintln!("--mod-sigma requires a nonnegative number");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--mod-intent-dump" => {
@@ -2389,7 +2400,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         ghost_bench::parse_rows(args.get(i).map_or("", String::as_str))
                             .unwrap_or_else(|e| {
                                 eprintln!("--liquid-bypass-rows: {e}");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }),
                     );
                 }
@@ -2399,7 +2410,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         ghost_bench::parse_rows(args.get(i).map_or("", String::as_str))
                             .unwrap_or_else(|e| {
                                 eprintln!("--parked-rows: {e}");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }),
                     );
                 }
@@ -2445,7 +2456,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             .collect::<Result<Vec<_>, _>>()
                             .unwrap_or_else(|_| {
                                 eprintln!("--replay-gens takes comma-separated generations or `none`");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             })
                     });
                 }
@@ -2456,7 +2467,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             .and_then(|a| universe::gpu::school::Lesson::parse(a))
                             .unwrap_or_else(|| {
                                 eprintln!("--school requires move, stop, turn_near, turn_far, approach_passenger, pickup, navigate_with_passenger or delivery");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }),
                     );
                 }
@@ -2469,7 +2480,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("life") => false,
                         _ => {
                             eprintln!("--school-mode requires bench or life");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                     };
                 }
@@ -2480,7 +2491,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("uniform") => Some("uniform"),
                         _ => {
                             eprintln!("--school-curriculum requires adaptive or uniform");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                     };
                 }
@@ -2499,13 +2510,13 @@ pub(crate) fn run(argv: Vec<String>) {
                         .map(|name| {
                             universe::gpu::school::Lesson::parse(name).unwrap_or_else(|| {
                                 eprintln!("--school-lessons: unknown lesson {name}");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             })
                         })
                         .collect();
                     if school_lessons.is_empty() {
                         eprintln!("--school-lessons requires a comma-separated list of lessons");
-                        std::process::exit(2);
+                        crate::batch::exit(2);
                     }
                 }
                 "--school-advance-p" => {
@@ -2516,7 +2527,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|p: &f64| (0.0..=1.0).contains(p))
                         .unwrap_or_else(|| {
                             eprintln!("--school-advance-p requires a probability in 0..=1");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--school-advance-gens" => {
@@ -2527,7 +2538,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|g| *g > 0)
                         .unwrap_or_else(|| {
                             eprintln!("--school-advance-gens requires a positive generation count");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--school-start-fold" => {
@@ -2539,7 +2550,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             eprintln!(
                                 "--school-start-fold requires all, train, validation or test"
                             );
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--feedback-mode" => {
@@ -2550,7 +2561,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("progress") => 2,
                         _ => {
                             eprintln!("--feedback-mode requires legacy, symmetric or progress");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                     };
                 }
@@ -2559,7 +2570,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     plasticity_freeze_after =
                         Some(args.get(i).and_then(|a| a.parse().ok()).unwrap_or_else(|| {
                             eprintln!("--plasticity-freeze-after requires a tick index");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }));
                 }
                 "--school-horizon" => {
@@ -2570,7 +2581,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             .filter(|h| *h > 0)
                             .unwrap_or_else(|| {
                                 eprintln!("--school-horizon requires a positive tick count");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }),
                     );
                 }
@@ -2582,7 +2593,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|starts| *starts > 0)
                         .unwrap_or_else(|| {
                             eprintln!("--school-eval-starts requires a positive count");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                 }
                 "--navigation-observation" => {
@@ -2595,7 +2606,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("v6") => 6,
                         _ => {
                             eprintln!("--navigation-observation requires v2, v3, v4, v5 or v6");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                     };
                     NAVIGATION_OBSERVATION.store(navigation_observation, Ordering::Relaxed);
@@ -2843,7 +2854,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("linear") => 1,
                         _ => {
                             eprintln!("ERROR --motor-head requires spline or linear");
-                            std::process::exit(1)
+                            crate::batch::exit(1)
                         }
                     };
                 }
@@ -2854,7 +2865,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("signed") => 1,
                         _ => {
                             eprintln!("ERROR --throttle-arbitration requires legacy or signed");
-                            std::process::exit(1)
+                            crate::batch::exit(1)
                         }
                     };
                 }
@@ -2871,7 +2882,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("canonical") => true,
                         _ => {
                             eprintln!("ERROR --slow-kinematics requires legacy or canonical");
-                            std::process::exit(1)
+                            crate::batch::exit(1)
                         }
                     };
                 }
@@ -2882,7 +2893,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("continuous") => true,
                         _ => {
                             eprintln!("ERROR --wall-probes requires legacy or continuous");
-                            std::process::exit(1)
+                            crate::batch::exit(1)
                         }
                     };
                 }
@@ -2936,7 +2947,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         .filter(|v| v.is_finite() && (20.0..=300.0).contains(v))
                         .unwrap_or_else(|| {
                             eprintln!("--retina-road-view requires metres in [20, 300]");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         });
                     road_view_range_m = Some(value);
                 }
@@ -3128,7 +3139,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             Ok(spec) => mundos.push(spec),
                             Err(e) => {
                                 eprintln!("{e}");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }
                         }
                     }
@@ -3141,7 +3152,7 @@ pub(crate) fn run(argv: Vec<String>) {
                             Ok(mut specs) => mundos.append(&mut specs),
                             Err(e) => {
                                 eprintln!("{e}");
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }
                         }
                     }
@@ -3164,11 +3175,11 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some(Ok(k)) => tracks_per_gen = Some(k),
                         Some(Err(e)) => {
                             eprintln!("ERROR --tracks-per-gen: {e}");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                         None => {
                             eprintln!("ERROR --tracks-per-gen needs a value (K >= 1 or all)");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                     }
                 }
@@ -3218,7 +3229,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         Some("legacy") => brain_control_direct = false,
                         _ => {
                             eprintln!("[ERROR] --brain-control requires `direct` or `legacy`.");
-                            std::process::exit(2);
+                            crate::batch::exit(2);
                         }
                     }
                 }
@@ -3298,7 +3309,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     )
                     .unwrap_or_else(|error| {
                         eprintln!("[ERROR] {error}");
-                        std::process::exit(2)
+                        crate::batch::exit(2)
                     });
                 }
                 "--fly-reflex-gain" => {
@@ -3311,7 +3322,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     )
                     .unwrap_or_else(|error| {
                         eprintln!("[ERROR] {error}");
-                        std::process::exit(2)
+                        crate::batch::exit(2)
                     });
                 }
                 "--fly-readout-norm" => {
@@ -3328,7 +3339,7 @@ pub(crate) fn run(argv: Vec<String>) {
                              [ERROR] `genome` is the default (the fly block's own \
                              out_pair genes select the readout, as today)."
                         );
-                        std::process::exit(1);
+                        crate::batch::exit(1);
                     }
                     match args[i].as_str() {
                         "genome" => {
@@ -3348,7 +3359,7 @@ pub(crate) fn run(argv: Vec<String>) {
                                  numbers for a\n\
                                  [ERROR] command source nobody asked for."
                             );
-                            std::process::exit(1);
+                            crate::batch::exit(1);
                         }
                     }
                 }
@@ -3362,7 +3373,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     )
                     .unwrap_or_else(|error| {
                         eprintln!("[ERROR] {error}");
-                        std::process::exit(2)
+                        crate::batch::exit(2)
                     });
                 }
                 "--fly-reflex-sign" => {
@@ -3380,7 +3391,7 @@ pub(crate) fn run(argv: Vec<String>) {
                                      (docs/FLY-MAP-BRAIN.md \"Reflex readout\"), so it \
                                      is an experiment arm, not a free gain."
                                 );
-                                std::process::exit(1);
+                                crate::batch::exit(1);
                             }
                         };
                     }
@@ -3407,7 +3418,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 _ => {
                     eprintln!("ERROR unknown argument {raw}; use --help for supported flags");
-                    std::process::exit(2);
+                    crate::batch::exit(2);
                 }
             }
             i += 1;
@@ -3418,24 +3429,24 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "[ERROR] --start-formation uses a fixed grid and cannot be combined with --largada-aleatoria."
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
 
     let ablation_plan = match (ablate_spec.as_deref(), ablate_from_tick) {
         (None, None) => None,
         (Some(_), None) => {
             eprintln!("ERROR --ablate requires --ablate-from-tick");
-            std::process::exit(2)
+            crate::batch::exit(2)
         }
         (None, Some(_)) => {
             eprintln!("ERROR --ablate-from-tick requires --ablate");
-            std::process::exit(2)
+            crate::batch::exit(2)
         }
         (Some(spec), Some(from_tick)) => Some(
             universe::gpu::brain::AblationPlan::parse(spec, ablate_being, from_tick, n_seres)
                 .unwrap_or_else(|error| {
                     eprintln!("ERROR --ablate: {error}");
-                    std::process::exit(2)
+                    crate::batch::exit(2)
                 }),
         ),
     };
@@ -3443,7 +3454,7 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "[ERROR] --ablate targets the native fast brain and cannot be combined with direct fly brain control."
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
 
     if !matches!(
@@ -3454,7 +3465,7 @@ pub(crate) fn run(argv: Vec<String>) {
             "[ERROR] --fitness '{}' is invalid; expected dist, prog, checkpoint, centro, checkpoint-legacy, or centro-legacy",
             modo_fitness
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     FUEL_AUTO_K.store(fuel_auto_k.unwrap_or(0.0), Ordering::Relaxed);
 
@@ -3477,7 +3488,7 @@ pub(crate) fn run(argv: Vec<String>) {
              recording, but it does reset in every generation of the run that produced it). \
              Pass --gens 1, or record each generation into its own file."
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
 
     // ── FLY MAP (docs/FLY-MAP-BRAIN.md §1) ────────────────────────────────────
@@ -3509,7 +3520,7 @@ pub(crate) fn run(argv: Vec<String>) {
             }
             Err(e) => {
                 eprintln!("[ERROR] --fly-map {path}: {e}");
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
         },
     };
@@ -3518,11 +3529,11 @@ pub(crate) fn run(argv: Vec<String>) {
             "[ERROR] --fly-brain/--fly-spiking without --fly-map: there is no map to read commands from.\n\
              [ERROR] Pass --fly-map <flymap v2 file>, or drop the fly driver flag."
         );
-        std::process::exit(1);
+        crate::batch::exit(1);
     }
     if brain_control_direct && !(fly_brain() || fly_spiking()) {
         eprintln!("[ERROR] --brain-control requires --fly-brain or --fly-spiking.");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if brain_control_direct
         && (piloto != 0.0
@@ -3541,13 +3552,13 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "[ERROR] direct brain control cannot combine pilots, fixed motor overrides, hippocampus, native observation/activation, or native brain skipping."
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if fly_brain() && fly_spiking() {
         eprintln!(
             "[ERROR] --fly-brain and --fly-spiking select different fly numerical models; choose one."
         );
-        std::process::exit(1);
+        crate::batch::exit(1);
     }
     if fly_spiking_on
         && fly_map
@@ -3558,20 +3569,20 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "[ERROR] --fly-spiking requires a flymap v2 file with the presynaptic CSR (flags bit 0)."
         );
-        std::process::exit(1);
+        crate::batch::exit(1);
     }
     if fly_spiking_trace_path.is_some() && !fly_spiking_on {
         eprintln!(
             "[ERROR] --fly-spiking-trace requires --fly-spiking: the trace reads the LIF state, not the rate model."
         );
-        std::process::exit(1);
+        crate::batch::exit(1);
     }
     if fly_spiking_trace_being >= n_seres {
         eprintln!(
             "[ERROR] --fly-spiking-trace-being={} is outside the population of {} beings.",
             fly_spiking_trace_being, n_seres
         );
-        std::process::exit(1);
+        crate::batch::exit(1);
     }
     // --fly-eye requires a v2 map that carries the pixel-binding block (docs/FLY-MAP-
     // BRAIN.md "Eye binding") — checked here, not inside `FlyMapGpu`, so a run that asked
@@ -3587,7 +3598,7 @@ pub(crate) fn run(argv: Vec<String>) {
                      [ERROR] Pass --fly-map <flymap v2 file with the pixel-binding block>, \
                      or drop --fly-eye."
                 );
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
             Some(m) if !m.has_pixel_binding() => {
                 eprintln!(
@@ -3596,7 +3607,7 @@ pub(crate) fn run(argv: Vec<String>) {
                      [ERROR] The loaded map carries none — re-export with the Python \
                      side's pixel-binding pass, or drop --fly-eye."
                 );
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
             Some(_) => {}
         }
@@ -3611,7 +3622,7 @@ pub(crate) fn run(argv: Vec<String>) {
     if universe::fly_map::readout_reflex_on() {
         if let Err(msg) = universe::fly_map::readout_reflex_requires_the_block(fly_map.as_ref()) {
             eprintln!("[ERROR] {msg}\n[ERROR] Pass a v3 map, or drop --fly-readout reflex.");
-            std::process::exit(1);
+            crate::batch::exit(1);
         }
         let reflex_out = fly_map
             .as_ref()
@@ -3692,7 +3703,7 @@ pub(crate) fn run(argv: Vec<String>) {
         };
         if let Some(reason) = conflict {
             eprintln!("--ghost-bench {reason}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
     } else if ghost_start_pool != 0
         || !ghost_starts.is_empty()
@@ -3700,43 +3711,43 @@ pub(crate) fn run(argv: Vec<String>) {
         || ghost_station_rotation != 0
     {
         eprintln!("--ghost-start-pool/--ghost-start/--ghost-home/--ghost-station-rotation require --ghost-bench");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if navigation_observation == universe::gpu::taxi::NAVIGATION_OBSERVATION_V6
         && ghost_bench.is_none()
     {
         eprintln!("--navigation-observation v6 requires --ghost-bench (motor bench, no task targets)");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if frozen_life && !organism_taxi {
         eprintln!("--frozen-life requires --scenario organism-taxi-v1");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     let liquid_bypass_mask = liquid_bypass_rows.as_ref().map(|rows| {
         ghost_bench::row_mask(rows, n_seres).unwrap_or_else(|e| {
             eprintln!("--liquid-bypass-rows: {e}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         })
     });
     let parked_mask = parked_rows.as_ref().map(|rows| {
         if !organism_taxi {
             eprintln!("--parked-rows requires --scenario organism-taxi-v1");
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
         ghost_bench::row_mask(rows, n_seres).unwrap_or_else(|e| {
             eprintln!("--parked-rows: {e}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         })
     });
     if liquid_bypass_mask.is_some() && ecology_on {
         eprintln!("--liquid-bypass-rows conflicts with --ecology (slots are reborn)");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     // carro-vivo groups/exam (M4/M8). The bench owns the population, τ and row flags.
     let mut bench = bench_run::Bench::prepare(&bench_args, ghost_bench.as_ref(), n_seres, &mut n_gens)
         .unwrap_or_else(|e| {
             eprintln!("--bench: {e}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         });
     if let Some(b) = bench.as_ref() {
         let conflict = if retomar || resume_state.is_some() {
@@ -3754,14 +3765,14 @@ pub(crate) fn run(argv: Vec<String>) {
         };
         if let Some(reason) = conflict {
             eprintln!("--bench: {reason}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
     }
     if (bench_checkpoint || bench_resume.is_some())
         && !bench.as_ref().is_some_and(|b| b.stage.is_some())
     {
         eprintln!("--bench-checkpoint/--bench-resume require --bench-stage (stage mode only)");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if taxi_reference_witness
         && (!organism_taxi
@@ -3775,13 +3786,13 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "--taxi-reference-witness requires organism-taxi-v1, one being, one generation, --driving-diagnostics, no ecology/resume/snapshots; never an evolution arm"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_lesson.is_some() && (!organism_taxi || ecology_on || resume_state.is_some()) {
         eprintln!(
             "--school requires --scenario organism-taxi-v1 and no ecology or --resume-state (population --resume is allowed)"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_curriculum.is_some() {
         if school_lessons.is_empty() {
@@ -3795,21 +3806,21 @@ pub(crate) fn run(argv: Vec<String>) {
         }
     } else if !school_lessons.is_empty() {
         eprintln!("--school-lessons requires --school-curriculum adaptive|uniform");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_curriculum.is_some() && (!organism_taxi || ecology_on || resume_state.is_some()) {
         eprintln!(
             "--school-curriculum requires --scenario organism-taxi-v1 and no ecology or --resume-state (population --resume is allowed)"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_start_fold != universe::organism_school::LessonFold::All && school_lesson.is_none() {
         eprintln!("--school-start-fold requires --school or --school-curriculum");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_service_legacy && school_lesson.is_none() {
         eprintln!("--school-service-legacy requires a school lesson or curriculum");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if !school_service_legacy
         && school_curriculum == Some("adaptive")
@@ -3818,41 +3829,41 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "adaptive coverage requires --school-eval-starts and a start pool, not --school-shared-start"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_stop_shaping && school_lesson.is_none() {
         eprintln!("--school-stop-shaping requires --school or --school-curriculum");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_stop_envelope_clamp_m.is_some() && !school_stop_envelope {
         eprintln!("--school-stop-envelope-clamp-m requires --school-stop-envelope");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_stop_shaping_ref_mps.is_some() && !school_stop_shaping {
         eprintln!("--school-stop-shaping-ref-mps requires --school-stop-shaping");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     let school_stop_envelope_clamp_m =
         school_stop_envelope_clamp_m.unwrap_or(universe::gpu::school::STOP_ENVELOPE_EXCESS_CLAMP_M);
     if school_deadline_frac.is_some() && school_lesson.is_none() {
         eprintln!("--school-deadline-frac requires --school or --school-curriculum");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_select != school_batch::SchoolSelection::Mean && school_eval_starts < 2 {
         eprintln!("--school-select worst requires --school-eval-starts >= 2");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_start_pool > 0 && school_eval_starts < 2 {
         eprintln!("--school-start-pool requires --school-eval-starts >= 2");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_start_pool > 0 && school_start_pool < school_eval_starts {
         eprintln!("--school-start-pool must be >= --school-eval-starts");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if statics::organism_legacy_tire_frame() && !organism_taxi {
         eprintln!("--organism-legacy-tire-frame requires the organism-taxi-v1 scenario");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if statics::organism_powertrain_v2()
         && (!organism_taxi
@@ -3864,7 +3875,7 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "--organism-powertrain-v2 requires the native organism-taxi-v1 controller (10 active intents)"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if statics::organism_stable_wheels()
         && (!organism_taxi || statics::organism_legacy_tire_frame())
@@ -3872,15 +3883,15 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "--organism-stable-wheels requires organism-taxi-v1 with the corrected tire frame"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if statics::organism_legacy_pedals() && !organism_taxi {
         eprintln!("--organism-legacy-pedals requires the organism-taxi-v1 scenario");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if statics::organism_signed_brake() && !organism_taxi {
         eprintln!("--organism-signed-brake requires the organism-taxi-v1 scenario");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if statics::organism_brake_priority()
         && (!organism_taxi
@@ -3891,15 +3902,15 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "--organism-brake-priority requires native taxi exclusive unsigned pedals; no witness"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if statics::organism_signed_brake() && statics::organism_legacy_pedals() {
         eprintln!("--organism-signed-brake needs the exclusive net; drop --organism-legacy-pedals");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
-    if SHADOW_INJECT.lock().unwrap().is_some() && !shadow_host_check() {
+    if shadow_inject().is_some() && !shadow_host_check() {
         eprintln!("ERROR --shadow-inject is a test of the shadow check and needs --shadow-host-check");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     // gputick S5d (review M2): the GPU sensors copy glibc 2.39; refuse them on another libm.
     if !host_sensors() && !libm_probe::get().ok {
@@ -3908,7 +3919,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 "ERROR [gputick] host libm does not match the glibc 2.39 results the GPU sensors reproduce ({}); --shadow-host-check refuses the run",
                 libm_probe::summary()
             );
-            std::process::exit(1);
+            crate::batch::exit(1);
         }
         eprintln!(
             "WARNING [gputick] host libm does not match glibc 2.39 ({}); using --host-sensors",
@@ -3932,40 +3943,40 @@ pub(crate) fn run(argv: Vec<String>) {
     });
     if school_stop_envelope && school_lesson.is_none() {
         eprintln!("--school-stop-envelope requires --school or --school-curriculum");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_stop_zone_entry_min_mps.is_some() && school_lesson.is_none() {
         eprintln!("--school-stop-zone-entry-min-mps requires --school or --school-curriculum");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_shared_start.is_some() && school_lesson.is_none() {
         eprintln!("--school-shared-start requires --school or --school-curriculum");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_eval_starts > 1 && school_lesson.is_none() {
         eprintln!("--school-eval-starts greater than 1 requires --school or --school-curriculum");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_eval_starts > 1 && school_shared_start.is_some() {
         eprintln!(
             "--school-eval-starts greater than 1 conflicts with --school-shared-start; a batch must contain distinct starts"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_eval_starts > 1 && !school_bench {
         eprintln!(
             "--school-eval-starts greater than 1 requires --school-mode bench so the aggregate has one declared objective"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if let Some(freeze_at) = plasticity_freeze_after {
         if lifetime_flags & 1 == 0 {
             eprintln!("--plasticity-freeze-after requires --plasticity");
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
         if freeze_at >= n_ticks {
             eprintln!("--plasticity-freeze-after {freeze_at} must be below --ticks {n_ticks}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
     }
     // v4 distance fields are station-indexed. Motor lessons publish arbitrary
@@ -3977,7 +3988,7 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "navigation v4/v5 requires station-based service lessons; use --navigation-observation v3 for motor lessons and the full school curriculum"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     let school_contract = universe::gpu::school::LessonContract::default();
     let school_horizon_ticks = school_horizon.unwrap_or(n_ticks as u32);
@@ -3986,7 +3997,7 @@ pub(crate) fn run(argv: Vec<String>) {
             "--school-horizon {} exceeds --ticks {n_ticks}",
             school_horizon_ticks
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     let genome_count = n_seres;
     if school_eval_starts > 1 {
@@ -3994,7 +4005,7 @@ pub(crate) fn run(argv: Vec<String>) {
             .checked_mul(school_eval_starts)
             .unwrap_or_else(|| {
                 eprintln!("school replica population overflows usize");
-                std::process::exit(2);
+                crate::batch::exit(2);
             });
         println!(
             "  [school-batch] {genome_count} genomes × {school_eval_starts} starts = {n_seres} GPU slots"
@@ -4007,15 +4018,15 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "ERROR continuous organism ecology requires --gens 1; use --ticks for the lifetime horizon"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if (snapshot_every > 0 || resume_state.is_some()) && !organism_taxi {
         eprintln!("runtime checkpoints require --scenario organism-taxi-v1");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if evolving_body && !fuel_on && !organism_taxi {
         eprintln!("ERROR --evolving-body requires --fuel to express engine resource costs");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     println!(
         "  Body evolution: {} (capacity_mass_tradeoff_v1)",
@@ -4076,7 +4087,7 @@ pub(crate) fn run(argv: Vec<String>) {
         || motor_sigma < 0.0
     {
         eprintln!("[ERROR] motor mutation requires p in [0,1] and finite sigma >= 0");
-        std::process::exit(1);
+        crate::batch::exit(1);
     }
     println!(
         "  Evolution: sigma={:.3}  p_mutate={:.3}  motor_sigma={:.3}  motor_p={:.3}  n_elite={}  tourney={}  hip_p={:.2}  hip_sigma={:.2}",
@@ -4136,7 +4147,7 @@ pub(crate) fn run(argv: Vec<String>) {
             // stops here with its reason, before any world is built (review item A3).
             if let Err(e) = universe::world::check_track_seed(s) {
                 eprintln!("[challenge] seed {s} rejected: {e}");
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
             // Challenge seeds carry the width their clearance was validated for.
             if let Some(width_m) = universe::challenge_track::band_width_m(s) {
@@ -4180,7 +4191,7 @@ pub(crate) fn run(argv: Vec<String>) {
                  venceria essa pista (achado P1.8). Rode `pista_check --seed <N> --width {track_width}` \
                  para o detalhe completo e ajuste --pistas/--width antes de treinar."
             );
-            std::process::exit(1);
+            crate::batch::exit(1);
         }
     }
 
@@ -4193,7 +4204,7 @@ pub(crate) fn run(argv: Vec<String>) {
             eprintln!(
                 "distance curriculum requires a fresh run, distinct starts and no fixed-distance override"
             );
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
         research_start_distance = research_distance_stages[0];
     }
@@ -4218,7 +4229,7 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "short full-service course requires taxi delivery service-v2 bench, all course starts, fixed city, no prepared dropoff/lesson curriculum/ecology/runtime resume"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if school_cross_city
         && (research_service_course.is_some()
@@ -4243,7 +4254,7 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "cross-city course requires exactly four service-v2 bench delivery starts, navigation v4/v5, fixed city, no short/prepared/curriculum/resume flags"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     let research_head_only =
         research_mutation.scope() == universe::gpu::evolution::MutationScope::ServiceHeadOnly;
@@ -4259,7 +4270,7 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "head-only mutation requires native episodic taxi with fixed body and no lifetime learning; it freezes every other genome block"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if research_city_family.is_some() != research_city_seed.is_some()
         || research_city_family.is_some()
@@ -4272,12 +4283,12 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "city variants require taxi, both --city-family and --city-seed, and external frozen-policy evaluation instead of legacy track-held-out"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if research_body.is_some() {
         if !organism_taxi || ecology_on || resume_state.is_some() {
             eprintln!("body comparison requires episodic taxi, no ecology or runtime resume");
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
         evolving_body = research_body.as_deref() != Some("fixed");
     }
@@ -4294,7 +4305,7 @@ pub(crate) fn run(argv: Vec<String>) {
             ))
     {
         eprintln!("prepared starts require a fixed pickup/delivery service-v2 bench");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if research_retention > 0
         && (escada_on
@@ -4311,7 +4322,7 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "skill retention requires K>=2 common starts, no head-only/random-body, fresh school bench and free offspring slots"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if research_linear
         && (mascara_regioes
@@ -4340,7 +4351,7 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "linear controller requires --no-region-mask, --no-slow and native taxi buffers, no lifetime/hip/fly/ablation or native neural trace; use replay and school metrics"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     // ── Mundo ─────────────────────────────────────────────────────────────────
     // Seed = a pista de TREINO da primeira geração que este processo vai rodar
@@ -4386,18 +4397,18 @@ pub(crate) fn run(argv: Vec<String>) {
             match bench_run::write_exam(path, &world, &organism_stations, cfg) {
                 Ok(sha) => {
                     println!("[bench] S200 written: {path}\n[bench] sha256 (the lock): {sha}");
-                    std::process::exit(0);
+                    crate::batch::exit(0);
                 }
                 Err(e) => {
                     eprintln!("--bench-exam-write: {e}");
-                    std::process::exit(2);
+                    crate::batch::exit(2);
                 }
             }
         }
         if let Some(exam) = bench.as_ref().and_then(|b| b.exam()) {
             bench_run::check_exam_world(exam, &world, &organism_stations, cfg).unwrap_or_else(|e| {
                 eprintln!("--bench-exam: {e}");
-                std::process::exit(2);
+                crate::batch::exit(2);
             });
         }
     }
@@ -4405,14 +4416,14 @@ pub(crate) fn run(argv: Vec<String>) {
         Some(
             cross_city_course::build(&world, &organism_stations).unwrap_or_else(|e| {
                 eprintln!("ERROR: {e}");
-                std::process::exit(2)
+                crate::batch::exit(2)
             }),
         )
     } else {
         research_service_course.map(|distance| {
             service_course::build(&world, distance).unwrap_or_else(|e| {
                 eprintln!("ERROR: {e}");
-                std::process::exit(2)
+                crate::batch::exit(2)
             })
         })
     };
@@ -4456,7 +4467,7 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "--retina-centered-grid and --retina-road-view are separate geometry profiles; select one"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if retina_centered_grid {
         universe::visao::set_centered_legacy_grid();
@@ -4535,7 +4546,7 @@ pub(crate) fn run(argv: Vec<String>) {
         Some(c) => c,
         None => {
             eprintln!("ERRO: sem GPU utilizável. Abortando.");
-            std::process::exit(1);
+            crate::batch::exit(1);
         }
     };
     if let Some(plan) = ablation_plan.as_ref() {
@@ -4597,7 +4608,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     eprintln!(
                         "[ERROR] --fly-spiking: the map lacks a valid presynaptic CSR or does not fit on this device."
                     );
-                    std::process::exit(1);
+                    crate::batch::exit(1);
                 }
             }
         } else {
@@ -4624,7 +4635,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     eprintln!(
                         "[ERROR] --fly-map: the map does not fit on this device (see above)."
                     );
-                    std::process::exit(1);
+                    crate::batch::exit(1);
                 }
             }
         }
@@ -4681,7 +4692,7 @@ pub(crate) fn run(argv: Vec<String>) {
             }
             None => {
                 eprintln!("ERRO: --piloto-formula não carregou {p}");
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
         }
     }
@@ -4729,7 +4740,7 @@ pub(crate) fn run(argv: Vec<String>) {
             }
             Err(e) => {
                 eprintln!("ERRO --observe {path}: {e}");
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
         }
     }
@@ -4745,7 +4756,7 @@ pub(crate) fn run(argv: Vec<String>) {
             }
             Err(e) => {
                 eprintln!("ERROR --record-wave {path}: {e}");
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
         }
     }
@@ -4757,7 +4768,7 @@ pub(crate) fn run(argv: Vec<String>) {
             ),
             Err(e) => {
                 eprintln!("ERROR --fly-spiking-trace {path}: {e}");
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
         }
     }
@@ -4848,7 +4859,7 @@ pub(crate) fn run(argv: Vec<String>) {
                      --fuel-auto. With nothing consuming it, a station is decoration and every \
                      dose would produce the same number."
                 );
-                std::process::exit(2);
+                crate::batch::exit(2);
             }
             // D7 REPLACES the per-sector refill; it does not sit next to it. Leaving
             // both on keeps an infinite fuel source beside a scarce one — the being
@@ -5059,7 +5070,7 @@ pub(crate) fn run(argv: Vec<String>) {
             )
             .unwrap_or_else(|error| {
                 eprintln!("ERROR --driving-diagnostics: {error}");
-                std::process::exit(1)
+                crate::batch::exit(1)
             }),
         );
     }
@@ -5096,7 +5107,7 @@ pub(crate) fn run(argv: Vec<String>) {
         };
         if let Err(e) = universe::gpu::wave_record::write_header(w, &wave_cfg) {
             eprintln!("ERROR --record-wave: failed to write the UWAV config header: {e}");
-            std::process::exit(1);
+            crate::batch::exit(1);
         }
     }
     PILOTO_GANHO.store(piloto, Ordering::Relaxed);
@@ -5228,7 +5239,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 eprintln!(
                     "[ERROR] --resume: invalid checkpoint {path}; refusing to substitute a random population."
                 );
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
         } else {
             // Hard error, not a fallback. Silently swapping the requested champion for a
@@ -5241,7 +5252,7 @@ pub(crate) fn run(argv: Vec<String>) {
                  [ERRO] plausible numbers for a brain you did not ask for.\n\
                  [ERRO] Copy the checkpoint into the directory, or drop --resume."
             );
-            std::process::exit(1);
+            crate::batch::exit(1);
         }
     } else {
         // População aleatória do zero.
@@ -5304,14 +5315,14 @@ pub(crate) fn run(argv: Vec<String>) {
         )
         .unwrap_or_else(|e| {
             eprintln!("--mod-inputs: {e}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         });
         let specs = universe::gpu::modular::LayerSpec::parse_list(
             mod_layers.as_deref().unwrap_or(""),
         )
         .unwrap_or_else(|e| {
             eprintln!("--mod-layers: {e}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         });
         for (i, g) in genomes.iter_mut().enumerate() {
             if g.modular.is_some() {
@@ -5319,14 +5330,14 @@ pub(crate) fn run(argv: Vec<String>) {
                     "[ERROR] genome {i} already carries a modular brain; drop --mod-inputs/--mod-layers \
                      (grow it with mod_plug instead)"
                 );
-                std::process::exit(2);
+                crate::batch::exit(2);
             }
             let seed = population_seed_for(pop_seed, i);
             g.modular = Some(
                 universe::gpu::modular::ModularBrain::random(&inputs, &specs, seed)
                     .unwrap_or_else(|e| {
                         eprintln!("modular brain: {e}");
-                        std::process::exit(2);
+                        crate::batch::exit(2);
                     }),
             );
         }
@@ -5334,14 +5345,14 @@ pub(crate) fn run(argv: Vec<String>) {
     if genomes.iter().any(|g| g.modular.is_some()) {
         let template = genomes[0].modular.clone().unwrap_or_else(|| {
             eprintln!("[ERROR] modular brain present in some genomes but not in genome 0");
-            std::process::exit(2);
+            crate::batch::exit(2);
         });
         if genomes
             .iter()
             .any(|g| !g.modular.as_ref().is_some_and(|m| m.same_shape(&template)))
         {
             eprintln!("[ERROR] every genome must carry a modular brain of the same shape");
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
         let conflict = if organism_taxi || ecology_on {
             Some("organism/ecology paths")
@@ -5356,7 +5367,7 @@ pub(crate) fn run(argv: Vec<String>) {
         };
         if let Some(c) = conflict {
             eprintln!("[ERROR] the modular brain runs only on the race path; it conflicts with {c}");
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
         // #292 review M2/M3: `--mod-mutate new` promises that only the plugged block
         // changes. Refuse every opt-in mechanism that would move something else the car
@@ -5392,7 +5403,7 @@ pub(crate) fn run(argv: Vec<String>) {
                      it cannot run with {}",
                     leaks.join(", ")
                 );
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
             if (template.plugged_at as usize) >= template.layers.len() {
                 eprintln!(
@@ -5402,7 +5413,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     template.plugged_at,
                     template.layers.len()
                 );
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
             universe::gpu::evolution::FREEZE_LEGACY_BLOCKS.store(true, Ordering::Relaxed);
             println!(
@@ -5428,7 +5439,7 @@ pub(crate) fn run(argv: Vec<String>) {
             "[ERROR] --mod-mutate new needs a population with a modular brain and a plugged \
              block (--resume of a mod_plug seed)"
         );
-        std::process::exit(1);
+        crate::batch::exit(1);
     }
     if mod_intent_dump {
         std::fs::create_dir_all(&out_dir).expect("create output directory");
@@ -5552,7 +5563,7 @@ pub(crate) fn run(argv: Vec<String>) {
         let (next_gen, reps) = bench_checkpoint::load(path, &ids, n_seres / b.k)
             .unwrap_or_else(|e| {
                 eprintln!("--bench-resume: {e}");
-                std::process::exit(2);
+                crate::batch::exit(2);
             });
         genomes = school_batch::expand_replicas(&reps, b.k);
         gen_offset = next_gen;
@@ -5609,7 +5620,7 @@ pub(crate) fn run(argv: Vec<String>) {
         && (ctx.brain_control_direct || ctx.fly.is_some() || ctx.fly_spiking.is_some())
     {
         eprintln!("ERROR lifetime development/plasticity currently requires the native brain");
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     if ecology_on
         && ((!fuel_on && !organism_taxi)
@@ -5631,14 +5642,14 @@ pub(crate) fn run(argv: Vec<String>) {
         eprintln!(
             "ERROR ecology requires fuel, native brain without pilot overrides, disabled wiring/sensor subscription costs, finite nonnegative progress, and 1..population founders"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     let mut adaptive = if adaptive_curriculum_on {
         if !mundos.is_empty() || pistas.is_empty() || trocar_ao_completar != 0 {
             eprintln!(
                 "ERROR --adaptive-curriculum needs explicit --tracks and cannot combine with --worlds or the legacy curriculum"
             );
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
         Some(
             universe::adaptive_curriculum::AdaptiveCurriculum::new(
@@ -5648,7 +5659,7 @@ pub(crate) fn run(argv: Vec<String>) {
             )
             .unwrap_or_else(|e| {
                 eprintln!("ERROR adaptive curriculum: {e:?}");
-                std::process::exit(2)
+                crate::batch::exit(2)
             }),
         )
     } else {
@@ -5682,7 +5693,7 @@ pub(crate) fn run(argv: Vec<String>) {
             "ERROR --tracks-per-gen needs --tracks (seeds) and cannot combine with --world, \
              organism/taxi, ecology, school, bench, the adaptive or the legacy curriculum"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     // `--piece-stats` reads one track per generation: a mid-generation track switch or the
     // taxi city would mix two piece tables.
@@ -5691,7 +5702,7 @@ pub(crate) fn run(argv: Vec<String>) {
             "ERROR --piece-stats needs one --tracks seed per generation; it cannot combine with \
              --world, organism/taxi or the switch-on-completion curriculum"
         );
-        std::process::exit(2);
+        crate::batch::exit(2);
     }
     // Held-out fuel: legacy = training track's tank, no refuel. `--held-out-own-tank`
     // (implied by `--tracks-per-gen`) sizes it for the held-out track and refuels.
@@ -5815,7 +5826,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 .reset(gen_abs, &genomes[diagnostics.selected])
                 .unwrap_or_else(|error| {
                     eprintln!("ERROR --driving-diagnostics genome snapshot: {error}");
-                    std::process::exit(1)
+                    crate::batch::exit(1)
                 });
         }
 
@@ -6006,7 +6017,7 @@ pub(crate) fn run(argv: Vec<String>) {
             )
             .unwrap_or_else(|error| {
                 eprintln!("ERROR --replay {}: {error}", replay_path.display());
-                std::process::exit(1);
+                crate::batch::exit(1);
             });
             let metadata_path = replay_path.with_extension("meta.json");
             // organism-taxi-v1: context.rs::sample_organism maps body[29] alive to 1/0;
@@ -6190,14 +6201,14 @@ pub(crate) fn run(argv: Vec<String>) {
                     "ERROR --replay metadata {}: {error}",
                     metadata_path.display()
                 );
-                std::process::exit(1);
+                crate::batch::exit(1);
             });
             std::fs::write(&metadata_path, data).unwrap_or_else(|error| {
                 eprintln!(
                     "ERROR --replay metadata {}: {error}",
                     metadata_path.display()
                 );
-                std::process::exit(1);
+                crate::batch::exit(1);
             });
             Some(writer)
         } else {
@@ -6450,7 +6461,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 .collect();
             if let Err(e) = m.upload(&brains) {
                 eprintln!("[ERROR] modular upload: {e}");
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
         }
 
@@ -6599,7 +6610,7 @@ pub(crate) fn run(argv: Vec<String>) {
         if let (Some(distance), Some(starts)) = (research_start_distance, school_starts.as_mut()) {
             research_contract::prepare_starts(&world, starts, distance).unwrap_or_else(|e| {
                 eprintln!("ERROR: {e}");
-                std::process::exit(2)
+                crate::batch::exit(2)
             });
         }
         if !school_service_legacy
@@ -6611,7 +6622,7 @@ pub(crate) fn run(argv: Vec<String>) {
             eprintln!(
                 "--school-eval-starts exceeds the distinct pool; reduce K to avoid duplicate exam weighting"
             );
-            std::process::exit(2);
+            crate::batch::exit(2);
         }
         let research_context = if research_retention > 0 {
             let shape = serde_json::json!({"service":if school_service_legacy {1}else{2},
@@ -6638,7 +6649,7 @@ pub(crate) fn run(argv: Vec<String>) {
         let ghost_world = ghost_bench.as_ref().map(|cfg| {
             let mut ghost = cfg.prepare(&world, &organism_stations).unwrap_or_else(|e| {
                 eprintln!("--ghost-bench: {e}");
-                std::process::exit(2);
+                crate::batch::exit(2);
             });
             if let Some(b) = bench.as_ref() {
                 b.override_pool(&mut ghost, [world.start_pos.x, world.start_pos.z]);
@@ -7194,7 +7205,7 @@ pub(crate) fn run(argv: Vec<String>) {
                                     "--school-stop-shaping-ref-mps must not be below the contract's v_min ({})",
                                     school.contract.v_min_mps
                                 );
-                                std::process::exit(2);
+                                crate::batch::exit(2);
                             }
                             school.stop_shaping_ref_mps = reference;
                         }
@@ -7485,7 +7496,7 @@ pub(crate) fn run(argv: Vec<String>) {
         }
         if !organism_taxi && !ctx.tick(&mut states, n_seres, 1.0 / 64.0, 0, &kan_knots_global) {
             eprintln!("[ERROR] warmup failed; no valid generation result can be reported");
-            std::process::exit(1);
+            crate::batch::exit(1);
         }
 
         let mut first_tick = 0;
@@ -7604,7 +7615,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     "[gen {:4}] ERROR at tick {}; invalidating the run.",
                     gen_abs, tick_i
                 );
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
             // Odômetro: distância euclidiana entre pos[t-1] e pos[t].
             // Com dt=1/64s e v≤60m/s, passo ≤0.94m → erro ≈ arclength < 0.1%.
@@ -7624,7 +7635,7 @@ pub(crate) fn run(argv: Vec<String>) {
                                 "ERROR --replay: missing/nonfinite raw motor command for being {lider} at tick {}",
                                 tick_i + 1
                             );
-                            std::process::exit(1);
+                            crate::batch::exit(1);
                         }
                         let fuel_norm = if FUEL_ON.load(Ordering::Relaxed) {
                             let tank = (states[lider].fuel_capacity as f32).max(0.01);
@@ -7669,7 +7680,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         };
                         if let Err(error) = rw.write_frame(lider as u8, &rf) {
                             eprintln!("ERROR --replay {}: {error}", replay_path.display());
-                            std::process::exit(1);
+                            crate::batch::exit(1);
                         }
                     }
                 }
@@ -7733,7 +7744,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     if let Some((_, b)) = gpu {
                         if b.flags & universe::gpu::race_action::BODY_CHAIN == 0 {
                             eprintln!("[race-chain] being {i} alive on the host but not on the GPU");
-                            std::process::exit(1);
+                            crate::batch::exit(1);
                         }
                     }
                     if let Some((c, _)) = gpu {
@@ -8157,7 +8168,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         )
                         .unwrap_or_else(|e| {
                             eprintln!("ERROR ecological birth: {e:?}");
-                            std::process::exit(1)
+                            crate::batch::exit(1)
                         })
                 };
                 for birth in births {
@@ -8277,7 +8288,7 @@ pub(crate) fn run(argv: Vec<String>) {
         if let Some(mut writer) = replay_writer.take() {
             if let Err(error) = writer.flush() {
                 eprintln!("ERROR --replay {}: {error}", replay_path.display());
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
         }
 
@@ -9195,7 +9206,7 @@ pub(crate) fn run(argv: Vec<String>) {
             let path = format!("{out_dir}/multitrack_gen{gen_abs:04}.json");
             if let Err(e) = std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()) {
                 eprintln!("ERROR writing {path}: {e}");
-                std::process::exit(1);
+                crate::batch::exit(1);
             }
             let laps_txt: Vec<String> = seeds
                 .iter()
@@ -10408,6 +10419,9 @@ pub(crate) fn run(argv: Vec<String>) {
             "denormal_fallbacks": ctx.path_denormal,
             "f64_ok": ctx.f64_ok,
             "libm": libm_probe::json(),
+            "sense_compares": ctx.path_sense_cmp,
+            "binary_sha256": batch::binary_sha256(),
+            "batch": batch::in_batch(),
         })
         .to_string(),
     );
