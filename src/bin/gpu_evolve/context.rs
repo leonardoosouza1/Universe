@@ -103,6 +103,8 @@ pub struct GpuCtx {
     pub f64_ok: bool,
     /// Set by `main` right before a training tick to run its post-tick chain on the GPU.
     pub chain_request: Option<ChainRequest>,
+    /// gpuloop `--kernel-profile`: timer slot of the whole-command-buffer span.
+    prof_span: Option<usize>,
     chain_active: Option<ChainRequest>,
     /// Results of the GPU post-tick chain of the last tick (consumed by `main`).
     pub chain_out: Option<ChainOut>,
@@ -863,6 +865,7 @@ impl GpuCtx {
             cmp_tick: false,
             f64_ok,
             chain_request: None,
+            prof_span: None,
             chain_active: None,
             chain_out: None,
             chain_track: Vec::new(),
@@ -1197,6 +1200,10 @@ impl GpuCtx {
         if let Some(t) = self.timer.as_mut() {
             t.mark_end(&mut enc, t_post);
         }
+        if let Some(t) = self.timer.as_mut() {
+            let s = self.prof_span.take();
+            t.mark_end(&mut enc, s);
+        }
         if prints_this_tick {
             if let Some(t) = self.timer.as_mut() {
                 t.resolve(&mut enc);
@@ -1395,7 +1402,8 @@ impl GpuCtx {
                 if rows.is_empty() {
                     println!("  [perfil] no GPU-timed labels this tick (see stderr for why)");
                 } else {
-                    let soma: f32 = rows.iter().map(|(_, ms)| ms).sum();
+                    // gpuloop: `span.*` labels enclose other labels (whole command buffer); not summed.
+                    let soma: f32 = rows.iter().filter(|(l, _)| !l.starts_with("span")).map(|(_, ms)| ms).sum();
                     for (label, ms) in &rows {
                         println!("  [perfil] {label:<22} {ms:8.4} ms");
                     }
@@ -3817,6 +3825,19 @@ impl GpuCtx {
                 t.begin_frame();
             }
         }
+        // gpuloop (`--kernel-profile` only): GPU span of the whole command buffer.
+        self.prof_span = if prints_this_tick {
+            self.timer.as_mut().and_then(|t| t.mark_begin(&mut enc, "span.gpu_command_buffer"))
+        } else {
+            None
+        };
+        // gpuloop (`--kernel-profile` only): the passes before the retina were outside every
+        // label (scatter, `race_sense`, reverse); one label so the profile accounts for them.
+        let t_sense = if prints_this_tick {
+            self.timer.as_mut().and_then(|t| t.mark_begin(&mut enc, "sense+reverse"))
+        } else {
+            None
+        };
         // Host slots → buf_temporal, before any pass that reads the temporal state.
         self.percept
             .encode_host_scatter(&mut enc, &self.device, if s5 { 0 } else { n });
@@ -3853,6 +3874,9 @@ impl GpuCtx {
                 .as_mut()
                 .unwrap()
                 .encode_reverse(&mut enc, n, &bindings);
+        }
+        if let Some(t) = self.timer.as_mut() {
+            t.mark_end(&mut enc, t_sense);
         }
 
         // Retina.

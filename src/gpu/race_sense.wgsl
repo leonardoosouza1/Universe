@@ -454,11 +454,55 @@ fn obstacle(cx: i32, cz: i32, holes: bool) -> bool {
 }
 fn pos_of(i: u32) -> vec2<f32> { return vec2<f32>(ph(i, p.off_pos), ph(i, p.off_pos + 2u)); }
 // Pass 1: poses, wall probes, reverse probe, grass voxel.
-@compute @workgroup_size(64)
-fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+// gpuloop: one workgroup of 32 threads per car (dispatch n workgroups). The 22 vision rays
+// and the 3 continuous wall rays (independent DDA walks, ~1 per thread) run in parallel;
+// thread 0 then does the rest of the serial body with those distances. Each ray is the same
+// call with the same arguments as before; only `obst_hit` of the front ray and the OR of
+// every thread's numeric-edge flag cross threads.
+var<workgroup> sp_dist: array<f32, 3>;
+var<workgroup> sp_box_front: u32;
+var<workgroup> sp_edge: array<u32, 32>;
+@compute @workgroup_size(32)
+fn sense_probes(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = wid.x;
+    let t = lid.x;
     if (i >= p.n_beings) { return; }
     obst_being = i;
+    {
+        let px = ph(i, p.off_pos);
+        let pz = ph(i, p.off_pos + 2u);
+        let fx = ph(i, p.off_fwd);
+        let fz = ph(i, p.off_fwd + 2u);
+        if ((p.vision_flags & 3u) != 0u && t < 22u) {
+            let c = bitcast<f32>(RAY_CS[t].x);
+            let s = bitcast<f32>(RAY_CS[t].y);
+            let dx = nf(nf(fx * c) + nf(-fz * s));
+            let dz = nf(nf(fz * c) + nf(fx * s));
+            var hz = 150.0;
+            if (t >= 16u && t < 19u) { hz = 40.0; }
+            vision[i * VISION_STRIDE + t] = ray_distance(px, pz, dx, dz, hz, true);
+        }
+        if (p.continuous != 0u && t >= 22u && t < 25u) {
+            var d = 0.0;
+            if (t == 22u) { d = ray_distance(px, pz, fz, -fx, 40.0, false); }
+            else if (t == 23u) { d = ray_distance(px, pz, -fz, fx, 40.0, false); }
+            else {
+                d = ray_distance(px, pz, fx, fz, 50.0, true);
+                sp_box_front = select(0u, 1u, obst_hit && d < 50.0);
+            }
+            sp_dist[t - 22u] = d;
+        }
+    }
+    sp_edge[t] = select(0u, 1u, numeric_edge);
+    workgroupBarrier();
+    if (t != 0u) { return; }
+    for (var k = 1u; k < 32u; k = k + 1u) {
+        if (sp_edge[k] != 0u) { numeric_edge = true; }
+    }
+    sense_probes_tail(i);
+}
+
+fn sense_probes_tail(i: u32) {
     let px = ph(i, p.off_pos);
     let py = ph(i, p.off_pos + 1u);
     let pz = ph(i, p.off_pos + 2u);
@@ -476,11 +520,12 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     var dist_f = 50.0;
     var box_front = false;
     if (p.continuous != 0u) {
-        dist_l = ray_distance(px, pz, fz, -fx, 40.0, false);
-        dist_r = ray_distance(px, pz, -fz, fx, 40.0, false);
-        dist_f = ray_distance(px, pz, fx, fz, 50.0, true);
+        // gpuloop: walked by threads 22..24 (same calls).
+        dist_l = sp_dist[0];
+        dist_r = sp_dist[1];
+        dist_f = sp_dist[2];
         // visao step B: the front distance was set by the box (its stopping cell).
-        box_front = obst_hit && dist_f < 50.0;
+        box_front = sp_box_front != 0u;
     } else {
         let perp_x = -fz;
         let perp_z = fx;
@@ -525,16 +570,8 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((p.vision_flags & 3u) != 0u) {
         // visao: the 22 rays use the exact DDA of the probes above (host:
         // `wall_probes::vision_row`). dir = fwd*cos + right*sin, right = (-fz, fx).
+        // gpuloop: the 22 rays were written by threads 0..21 of the workgroup.
         let vb = i * VISION_STRIDE;
-        for (var k = 0u; k < 22u; k = k + 1u) {
-            let c = bitcast<f32>(RAY_CS[k].x);
-            let s = bitcast<f32>(RAY_CS[k].y);
-            let dx = nf(nf(fx * c) + nf(-fz * s));
-            let dz = nf(nf(fz * c) + nf(fx * s));
-            var hz = 150.0;
-            if (k >= 16u && k < 19u) { hz = 40.0; }
-            vision[vb + k] = ray_distance(px, pz, dx, dz, hz, true);
-        }
         let vx = ph(i, p.off_vel);
         let vz = ph(i, p.off_vel + 2u);
         vision[vb + 22u] = nf(nf(vx * fx) + nf(vz * fz));
@@ -566,41 +603,198 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         grass | select(0u, 2u, numeric_edge) | select(0u, 4u, box_front));
 }
 
+// ── gpuloop: workgroup-parallel racing-line search (one workgroup of LW threads per car) ──
+// `sense_line` used to walk every racing-line segment in ONE thread per car (corrected f64
+// division per segment, `normalize_or_zero` on every improving one) plus nine more walks for
+// the look-ahead channels: ~1.4 ms per tick. The walks are spread over the workgroup; the
+// scalar remainder is computed by every thread from the same values (identical results) and
+// only thread 0 writes. Exactness of each replacement is argued at the function.
+const LW: u32 = 256u;
+var<workgroup> wl_u: array<u32, 256>;
+var<workgroup> wl_f: array<f32, 256>;
+var<workgroup> wl_h: array<u32, 256>;
+
+// op 0: min, 1: max, 2: sum, 3: or (u32). Called from uniform control flow by all threads.
+fn wg_reduce_u(v: u32, t: u32, op: u32) -> u32 {
+    wl_u[t] = v;
+    workgroupBarrier();
+    for (var s = LW / 2u; s > 0u; s = s >> 1u) {
+        if (t < s) {
+            let a = wl_u[t];
+            let b = wl_u[t + s];
+            var r = a;
+            if (op == 0u) { r = min(a, b); } else if (op == 1u) { r = max(a, b); }
+            else if (op == 2u) { r = a + b; } else { r = a | b; }
+            wl_u[t] = r;
+        }
+        workgroupBarrier();
+    }
+    let r = wl_u[0];
+    workgroupBarrier();
+    return r;
+}
+
+// Segment i of `project_at`: squared distance d and the projection parameter t.
+fn seg_proj(pos: vec2<f32>, i: u32) -> vec2<f32> {
+    let a = pt(i);
+    let ab = sub2(pt(i + 1u), a);
+    let len2 = rmax(dot2(ab, ab), 1e-6);
+    let t = rclamp(dv(dot2(sub2(pos, a), ab), len2), 0.0, 1.0);
+    let q = madd2(a, ab, t);
+    let dq = sub2(pos, q);
+    return vec2<f32>(dot2(dq, dq), t);
+}
+
+// `project_at`. The serial loop takes segment 0 unconditionally, then segment i whenever
+// d_i < best_d (strict; a NaN never replaces, a NaN d_0 is never replaced) and calls
+// `normalize_or_zero` on every segment it takes. Segment i is taken iff d_i < acc(i), acc(i)
+// being that running value before i: d_0 if d_0 is NaN, else the minimum of the non-NaN
+// d_0..d_{i-1}. Threads own contiguous chunks; acc at a chunk start comes from the minimum
+// of the earlier chunks; each thread then replays the serial rule over its chunk (same
+// taken set, so the same `normalize_or_zero` calls and numeric-edge flags), and the result
+// is the last taken segment overall.
+fn project_at_wg(pos: vec2<f32>, t: u32) -> Proj {
+    let nseg = p.n_points - 1u;
+    let chunk = (nseg + LW - 1u) / LW;
+    let lo = min(t * chunk, nseg);
+    let hi = min(lo + chunk, nseg);
+    let d0 = seg_proj(pos, 0u).x;
+    // minimum of the non-NaN d in this chunk (has = any)
+    var m = 0.0;
+    var has = false;
+    for (var i = lo; i < hi; i = i + 1u) {
+        let d = seg_proj(pos, i).x;
+        if (!is_nan32(d) && (!has || d < m)) { m = d; has = true; }
+    }
+    wl_f[t] = m;
+    wl_h[t] = select(0u, 1u, has);
+    workgroupBarrier();
+    var acc = d0;
+    if (!is_nan32(d0)) {
+        for (var k = 0u; k < t; k = k + 1u) {
+            if (wl_h[k] != 0u && wl_f[k] < acc) { acc = wl_f[k]; }
+        }
+    }
+    workgroupBarrier();
+    var last = 0xffffffffu;
+    for (var i = lo; i < hi; i = i + 1u) {
+        let d = seg_proj(pos, i).x;
+        if (i == 0u || d < acc) {
+            acc = d;
+            last = i;
+            let ab = sub2(pt(i + 1u), pt(i));
+            let unused = normalize_or_zero(ab); // numeric-edge flags of the serial call
+        }
+    }
+    let lt = select(last, 0u, last == 0xffffffffu);
+    let win = wg_reduce_u(lt, t, 1u);
+    let a = pt(win);
+    let ab = sub2(pt(win + 1u), a);
+    let tw = seg_proj(pos, win).y;
+    return Proj(win, tw, madd2(a, ab, tw), normalize_or_zero(ab));
+}
+
+// `lookahead_offset`; the search loop takes the FIRST k with arc(k) <= tgt <= arc(k+1)
+// (j = 0 when none): the minimum such k over all threads.
+fn lookahead_offset_wg(pr: Proj, pos: vec2<f32>, s: f32, t: u32) -> f32 {
+    let i = pr.seg;
+    let seg_len = rmax(nf(arc(i + 1u) - arc(i)), 1e-4);
+    let s0 = nf(arc(i) + nf(pr.t * seg_len));
+    let tgt = rem_euclid(nf(s0 + s), rmax(p.total_len, 1e-4));
+    var first = 0xffffffffu;
+    for (var k = t; k + 1u < p.n_points; k = k + LW) {
+        if (first == 0xffffffffu && arc(k) <= tgt && tgt <= arc(k + 1u)) { first = k; }
+    }
+    let f = wg_reduce_u(first, t, 0u);
+    let j = select(f, 0u, f == 0xffffffffu);
+    let seg_l = rmax(nf(arc(j + 1u) - arc(j)), 1e-4);
+    let u = rclamp(dv(nf(tgt - arc(j)), seg_l), 0.0, 1.0);
+    let d = sub2(pt(j + 1u), pt(j));
+    let look = madd2(pt(j), d, u);
+    let tan = tg(j);
+    let nl = vec2<f32>(-tan.y, tan.x);
+    return rclamp(dot2(sub2(pos, look), nl), -p.line_half_width, p.line_half_width);
+}
+
+// `lookahead_heading`; the count of arc(k) <= tgt is a sum over all threads.
+fn lookahead_heading_wg(pr: Proj, forward_in: vec2<f32>, distance: f32, t: u32) -> f32 {
+    if (p.n_points < 2u || p.total_len <= 1e-4) { return 0.0; }
+    let i = pr.seg;
+    let seg_len = rmax(nf(arc(i + 1u) - arc(i)), 1e-4);
+    let current = nf(arc(i) + nf(pr.t * seg_len));
+    let tgt = rem_euclid(nf(current + rmax(distance, 0.0)), p.total_len);
+    var c = 0u;
+    for (var k = t; k < p.n_points; k = k + LW) {
+        if (arc(k) <= tgt) { c = c + 1u; }
+    }
+    let cnt = wg_reduce_u(c, t, 2u);
+    let seg = min(select(0u, cnt - 1u, cnt > 0u), p.n_points - 2u);
+    let tt = normalize_or_zero(sub2(pt(seg + 1u), pt(seg)));
+    let fw = normalize_or_zero(forward_in);
+    var r = 0.0;
+    if (!(dot2(tt, tt) < 1e-6 || dot2(fw, fw) < 1e-6)) {
+        let cross = nf(fw.x * tt.y) - nf(fw.y * tt.x);
+        let d = rclamp(dot2(fw, tt), -1.0, 1.0);
+        r = rclamp(dv(atan2_glibc(cross, d), FRAC_PI_2), -1.0, 1.0);
+    }
+    return r;
+}
+
 // Pass 2: racing-line channels, curve horizons and the curvature risk (temporal 28).
-@compute @workgroup_size(64)
-fn sense_line(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+// gpuloop: one workgroup per car (dispatch n workgroups), see `project_at_wg`.
+@compute @workgroup_size(256)
+fn sense_line(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = wid.x;
+    let t = lid.x;
     if (i >= p.n_beings) { return; }
     let tb = i * p.temporal_stride;
-    for (var k = 0u; k < 6u; k = k + 1u) { temporal[tb + 10u + k] = 0.0; }
-    for (var k = 0u; k < 7u; k = k + 1u) { temporal[tb + 66u + k] = 0.0; }
-    temporal[tb + 28u] = 0.0;
+    if (t == 0u) {
+        for (var k = 0u; k < 6u; k = k + 1u) { temporal[tb + 10u + k] = 0.0; }
+        for (var k = 0u; k < 7u; k = k + 1u) { temporal[tb + 66u + k] = 0.0; }
+        temporal[tb + 28u] = 0.0;
+    }
     if (p.n_points < 2u) { return; }
     let si = sense_in[i];
     let pos2 = pos_of(i);
-    let pr = project_at(pos2);
+    let pr = project_at_wg(pos2, t);
     let hw = p.half_width;
     let dl = temporal[tb + 16u];
     let dr = temporal[tb + 17u];
     let df = temporal[tb + 18u];
-    temporal[tb + 10u] = rclamp(dv(lateral_offset(pr, pos2), hw), -1.0, 1.0);
-    temporal[tb + 12u] = rclamp(dv(lookahead_offset(pr, pos2, 5.0), hw), -1.0, 1.0);
-    temporal[tb + 13u] = rclamp(dv(df, hw * 3.0), 0.0, 1.0);
-    temporal[tb + 14u] = rclamp(dv(dl + dr, hw * 4.0), 0.0, 1.0);
-    temporal[tb + 15u] = rclamp(dv(rmin(dl, dr), hw * 1.5), 0.0, 1.0);
-    temporal[tb + 66u] = lookahead_heading(pr, pr.tangent, si.h0);
-    temporal[tb + 67u] = lookahead_heading(pr, pr.tangent, si.h1);
-    temporal[tb + 68u] = lookahead_heading(pr, pr.tangent, si.h2);
-    temporal[tb + 69u] = lookahead_heading(pr, pr.tangent, 350.0);
-    temporal[tb + 70u] = lookahead_heading(pr, pr.tangent, 200.0);
-    temporal[tb + 71u] = lookahead_heading(pr, pr.tangent, 275.0);
-    temporal[tb + 72u] = lookahead_heading(pr, pr.tangent, 260.0);
-    let kappa = abs(dv(lookahead_heading(pr, pr.tangent, 30.0) * FRAC_PI_2, 30.0));
+    let c10 = rclamp(dv(lateral_offset(pr, pos2), hw), -1.0, 1.0);
+    let c12 = rclamp(dv(lookahead_offset_wg(pr, pos2, 5.0, t), hw), -1.0, 1.0);
+    let c13 = rclamp(dv(df, hw * 3.0), 0.0, 1.0);
+    let c14 = rclamp(dv(dl + dr, hw * 4.0), 0.0, 1.0);
+    let c15 = rclamp(dv(rmin(dl, dr), hw * 1.5), 0.0, 1.0);
+    let c66 = lookahead_heading_wg(pr, pr.tangent, si.h0, t);
+    let c67 = lookahead_heading_wg(pr, pr.tangent, si.h1, t);
+    let c68 = lookahead_heading_wg(pr, pr.tangent, si.h2, t);
+    let c69 = lookahead_heading_wg(pr, pr.tangent, 350.0, t);
+    let c70 = lookahead_heading_wg(pr, pr.tangent, 200.0, t);
+    let c71 = lookahead_heading_wg(pr, pr.tangent, 275.0, t);
+    let c72 = lookahead_heading_wg(pr, pr.tangent, 260.0, t);
+    let kappa = abs(dv(lookahead_heading_wg(pr, pr.tangent, 30.0, t) * FRAC_PI_2, 30.0));
     let vx = ph(i, p.off_vel);
     let vz = ph(i, p.off_vel + 2u);
     let speed_sq = nf(vx * vx) + nf(vz * vz);
-    temporal[tb + 28u] = rclamp(dv(speed_sq * kappa, bitcast<f32>(p.g_mu_bits)), 0.0, 1.0);
-    if (numeric_edge) { sense_out[i].on_grass = sense_out[i].on_grass | 2u; }
+    let c28 = rclamp(dv(speed_sq * kappa, bitcast<f32>(p.g_mu_bits)), 0.0, 1.0);
+    let edge = wg_reduce_u(select(0u, 1u, numeric_edge), t, 3u);
+    if (t == 0u) {
+        temporal[tb + 10u] = c10;
+        temporal[tb + 12u] = c12;
+        temporal[tb + 13u] = c13;
+        temporal[tb + 14u] = c14;
+        temporal[tb + 15u] = c15;
+        temporal[tb + 66u] = c66;
+        temporal[tb + 67u] = c67;
+        temporal[tb + 68u] = c68;
+        temporal[tb + 69u] = c69;
+        temporal[tb + 70u] = c70;
+        temporal[tb + 71u] = c71;
+        temporal[tb + 72u] = c72;
+        temporal[tb + 28u] = c28;
+        if (edge != 0u) { sense_out[i].on_grass = sense_out[i].on_grass | 2u; }
+    }
 }
 
 // Pass 3: proprioception (except the risk slot 28), extra2, body block, derived inputs.

@@ -145,6 +145,8 @@ const F64_STRIDE: u32 = 16u;     // [life, fuel, ec, prog_acum, best, collision_
 @group(0) @binding(9) var<storage, read_write> race_out: array<RaceOut>;
 @group(0) @binding(10) var<storage, read_write> body_out: array<BodyOut>;
 @group(0) @binding(11) var<storage, read_write> f64s: array<f64>;
+// gpuloop: `race_progress` result per being: [cur bits, numeric_edge of that search].
+@group(0) @binding(12) var<storage, read_write> progress: array<u32>;
 
 // ── exactness helpers ────────────────────────────────────────────────────────
 
@@ -299,6 +301,87 @@ fn track_progress(wx: f32, wz: f32) -> f32 {
         }
     }
     return rmax(best - p.start_progress, 0.0);
+}
+
+// gpuloop: `track_progress` for every being, the segment loop spread over one workgroup
+// per being (was one thread walking every segment with corrected f64 div/sqrt: ~1.4 ms per
+// tick on a 1057-waypoint track). Same arithmetic per segment; the reduction keeps the
+// serial loop's choice exactly: the serial loop takes segment i when d < min_dist (strict,
+// min_dist starting at f32::MAX), i.e. the LOWEST index among the segments of minimal d,
+// and never a NaN d or d == f32::MAX. Each thread scans its segments in increasing order
+// with the same strict test, the tree keeps (smaller d) or (equal d, smaller index).
+// Written to `progress` for `race_post`; the numeric edge flag of the search travels with
+// it and is raised by `race_post` only where the serial call would have run.
+const PROG_WG: u32 = 256u;
+var<workgroup> pg_d: array<f32, 256>;
+var<workgroup> pg_i: array<u32, 256>;
+var<workgroup> pg_v: array<f32, 256>;
+var<workgroup> pg_e: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn race_progress(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let car = wid.x;
+    let t_id = lid.x;
+    var bd = 3.40282347e38;
+    var bi = 0xffffffffu;
+    var bv = 0.0;
+    var wx = 0.0;
+    var wz = 0.0;
+    let car_ok = car < p.n_beings;
+    if (car_ok) {
+        let ob = car * p.out_stride_words;
+        wx = bitcast<f32>(phys_out[ob + p.off_out_pos_x]);
+        wz = bitcast<f32>(phys_out[ob + p.off_out_pos_z]);
+        let nw = p.n_waypoints;
+        for (var i = t_id; i + 1u < nw; i = i + PROG_WG) {
+            let p1x = track[2u * i];
+            let p1y = track[2u * i + 1u];
+            let p2x = track[2u * i + 2u];
+            let p2y = track[2u * i + 3u];
+            let seg_len = dist2(p1x, p1y, p2x, p2y);
+            var dirx = p2x - p1x;
+            var diry = p2y - p1y;
+            if (seg_len > 0.0) {
+                dirx = div_rn(dirx, seg_len);
+                diry = div_rn(diry, seg_len);
+            }
+            let vx = wx - p1x;
+            let vy = wz - p1y;
+            let t = rclamp(nf(vx * dirx) + nf(vy * diry), 0.0, seg_len);
+            let projx = p1x + nf(dirx * t);
+            let projy = p1y + nf(diry * t);
+            let d = dist2(wx, wz, projx, projy);
+            if (d < bd) {
+                bd = d;
+                bi = i;
+                bv = track[p.off_arcs + i] + t;
+            }
+        }
+    }
+    pg_d[t_id] = bd;
+    pg_i[t_id] = bi;
+    pg_v[t_id] = bv;
+    pg_e[t_id] = select(0u, 1u, numeric_edge);
+    workgroupBarrier();
+    for (var s = PROG_WG / 2u; s > 0u; s = s >> 1u) {
+        if (t_id < s) {
+            let od = pg_d[t_id + s];
+            let oi = pg_i[t_id + s];
+            if (od < pg_d[t_id] || (od == pg_d[t_id] && oi < pg_i[t_id])) {
+                pg_d[t_id] = od;
+                pg_i[t_id] = oi;
+                pg_v[t_id] = pg_v[t_id + s];
+            }
+            pg_e[t_id] = pg_e[t_id] | pg_e[t_id + s];
+        }
+        workgroupBarrier();
+    }
+    if (t_id == 0u && car_ok) {
+        var best = 0.0;
+        if (pg_i[0] != 0xffffffffu) { best = pg_v[0]; }
+        progress[2u * car] = bitcast<u32>(rmax(best - p.start_progress, 0.0));
+        progress[2u * car + 1u] = pg_e[0];
+    }
 }
 
 fn voxel_at(wx: f32, wz: f32) -> u32 {
@@ -481,7 +564,9 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
             f64s[fb + 10u] = passo;
         }
         // Progress since the previous tick, the finish-line jump handled both ways.
-        let cur = track_progress(wx, wz);
+        // gpuloop: computed by `race_progress` (same position, dispatched just before).
+        let cur = bitcast<f32>(progress[2u * i]);
+        if (progress[2u * i + 1u] != 0u) { numeric_edge = true; }
         let ld = p.lap_dist;
         var d = cur - bi.prog_prev;
         if (d < -ld * 0.5) {
