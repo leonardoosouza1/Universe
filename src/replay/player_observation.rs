@@ -436,6 +436,16 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
     }
     let mut brain = brain_description(dir, genome_file.as_deref(), &diag_meta);
     if brain["net"].is_object() {
+        let genome = brain["genome"].as_str().and_then(|name| {
+            dir.join(name)
+                .to_str()
+                .and_then(crate::gpu::genome_io::load_genome)
+        });
+        match genome.map(|g| net_samples.verify(&g)) {
+            Some(Ok(summary)) => brain["verification"] = summary,
+            Some(Err(why)) => brain["verification_refused"] = json!(why),
+            None => brain["verification_refused"] = json!("genome could not be read again"),
+        }
         brain["net_samples"] = net_samples.pack(&brain["net"], &mut blob);
     }
     let pick = |key: &str| diag_meta.get(key).cloned().unwrap_or(Value::Null);

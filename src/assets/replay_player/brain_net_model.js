@@ -167,5 +167,79 @@
     return [0, 1, 2].map((q) => ({ node: { layer: "o", i: q }, value: model.M[q * model.mi + s.K + n] * s.z[s.K + n], weight: model.M[q * model.mi + s.K + n], activity: s.z[s.K + n] }));
   }
 
-  return { L1, L2, WAVE, prepare, sample, outputTerms, sensorShares, hiddenInputs, sensorTargets, hiddenTargets, top, activation, f32 };
+
+  /** Mean |wave code| / 127 of every channel over all samples: the "typical size" of a sensor. */
+  function typicalInput(bytes, wave, samples) {
+    const out = new Float64Array(WAVE);
+    for (let k = 0; k < samples; k++) { const at = wave.offset + k * wave.len; for (let i = 0; i < WAVE; i++) { const q = bytes[at + i]; out[i] += Math.abs(q > 127 ? q - 256 : q) / 127; } }
+    for (let i = 0; i < WAVE; i++) out[i] /= Math.max(1, samples);
+    return out;
+  }
+  function hiddenCount(model) { return model.kind === "native" ? L1 : model.stateLen; }
+  /** |weight| from sensor channel ch into hidden neuron n (0 when not connected). */
+  function inWeight(model, n, ch) {
+    if (model.kind === "native") return model.w1[n * WAVE + ch];
+    const j = model.inputs.indexOf(ch); if (j < 0) return 0;
+    const { l, m } = locate(model, n), ly = model.layers[l];
+    return ly.w_in[m * ly.in_dim + j];
+  }
+  /** |weight| from hidden neuron n into command q. */
+  function outWeight(model, n, q) { return model.kind === "native" ? model.w2[q * L1 + n] : model.M[q * model.mi + model.inputs.length + n]; }
+  /** Static order of the hidden neurons: each joins the group of the sensor family that
+      feeds it most on average over the run (sum over the family of |weight| x typical
+      |sensor|); groups follow the family order; inside a group, neurons are sorted by
+      the command they push hardest (|weight to command|) and then by that strength. */
+  function hiddenOrder(model, familyOf, nFamilies, typical) {
+    const n = hiddenCount(model), groups = Array.from({ length: nFamilies }, (_, f) => ({ family: f, members: [] })), info = [];
+    for (let h = 0; h < n; h++) {
+      const feed = new Float64Array(nFamilies);
+      for (let ch = 0; ch < WAVE; ch++) feed[familyOf[ch]] += Math.abs(inWeight(model, h, ch)) * typical[ch];
+      let fam = 0; for (let f = 1; f < nFamilies; f++) if (feed[f] > feed[fam]) fam = f;
+      let cmd = 0, strength = -1; for (let q = 0; q < 3; q++) { const w = Math.abs(outWeight(model, h, q)); if (w > strength) { strength = w; cmd = q; } }
+      info.push({ fam, cmd, strength, feed: feed[fam] });
+      groups[fam].members.push(h);
+    }
+    for (const g of groups) g.members.sort((a, b) => info[a].cmd - info[b].cmd || info[b].strength - info[a].strength);
+    return { groups: groups.filter((g) => g.members.length), info };
+  }
+  const LEVEL = { hidden: [0, 8, 14, 24], hiddenModular: [0, 6, 10, 16], inputs: [0, 3, 4, 6], direct: [0, 10, 16, 30], list: [0, 10, 16, 24] };
+  /** The lines to draw for a selection. Every edge is one real term of a sum:
+      kind "in" = sensor (or lower neuron) into a hidden neuron, "out" = hidden neuron into
+      a command, "direct" = sensor straight into a command (exists only in the modular
+      brain), "residual" = total of an unrecorded layer, deduced. The native brain has no
+      sensor -> command term, so no such edge is ever produced for it. */
+  function pathEdges(model, s, sel, level = 1) {
+    const E = [];
+    if (!model || !s || !s.valid || !sel) return E;
+    const lv = Math.max(1, Math.min(3, level | 0));
+    const push = (t, to, kind) => E.push({ from: t.node, to, value: t.value, weight: t.weight, activity: t.activity, kind });
+    if (sel.layer === "o") {
+      const q = sel.i, out = { layer: "o", i: q }, t = outputTerms(model, s, q);
+      for (const h of top(t.terms.filter((x) => x.node.layer === "h"), (model.kind === "modular" ? LEVEL.hiddenModular : LEVEL.hidden)[lv])) {
+        push(h, out, "out");
+        for (const inp of top(hiddenInputs(model, s, h.node.i), LEVEL.inputs[lv])) push(inp, h.node, "in");
+      }
+      if (model.kind === "modular") {
+        for (const d of top(t.terms.filter((x) => x.node.layer === "s"), LEVEL.direct[lv])) push(d, out, "direct");
+        if (t.residual) E.push({ from: { layer: "hblock", i: 0 }, to: out, value: t.residual.value, weight: null, activity: null, kind: "residual" });
+      }
+    } else if (sel.layer === "h") {
+      const node = { layer: "h", i: sel.i };
+      for (const inp of top(hiddenInputs(model, s, sel.i), LEVEL.list[lv])) push(inp, node, "in");
+      for (const o of hiddenTargets(model, s, sel.i).filter((x) => x.node.layer === "o")) if (o.value !== 0 && Number.isFinite(o.value)) push({ ...o, node }, o.node, "out");
+    } else if (sel.layer === "s") {
+      const from = { layer: "s", i: sel.i };
+      const targets = sensorTargets(model, s, sel.i);
+      for (const t of top(targets.filter((x) => x.node.layer === "h"), LEVEL.hidden[lv])) {
+        push({ ...t, node: from }, t.node, "in");
+        // and where that hidden neuron goes: the command it pushes hardest right now
+        const outs = top(hiddenTargets(model, s, t.node.i).filter((x) => x.node.layer === "o"), 1);
+        for (const o of outs) push({ ...o, node: t.node }, o.node, "out");
+      }
+      if (model.kind === "modular") for (const d of targets.filter((x) => x.node.layer === "o")) if (d.value !== 0) push({ ...d, node: from }, d.node, "direct");
+    }
+    return E;
+  }
+
+  return { L1, L2, WAVE, typicalInput, hiddenCount, hiddenOrder, pathEdges, inWeight, outWeight, prepare, sample, outputTerms, sensorShares, hiddenInputs, sensorTargets, hiddenTargets, top, activation, f32 };
 });

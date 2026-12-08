@@ -427,7 +427,7 @@
       const stamp = $("obs-stamp");
       if (k < 0) stamp.textContent = T.stampNone(tick, rows[0]?.tick);
       else { const age = tick - rows[k].tick; stamp.textContent = T.stamp(rows[k].tick, age, fmt(age / hz * 1000, 0), !observed, O.being); }
-      if (prev !== k || force) { if (net) net.update(k, view.wave, tick, k >= 0 ? rows[k].tick : null); drawRetina(); drawSensors(); drawBrain(); updateKeys(); if (k >= 0) drawMotor(rows[k]); else motor.replaceChildren(); }
+      if (prev !== k || force) { if (net) net.update(k, view.wave, tick, k >= 0 ? rows[k].tick : null); if (R.study?.brain && root.REPLAY_NATIVE_BRAIN) R.study.updateBrain(); drawRetina(); drawSensors(); drawBrain(); updateKeys(); if (k >= 0) drawMotor(rows[k]); else motor.replaceChildren(); }
       else if (net) net.update(k, view.wave, tick, k >= 0 ? rows[k].tick : null);
       updateProbes(tick); drawStrip(); writeCheck(tick);
       view.lastTick = tick; view.lastSel = sel;
@@ -455,9 +455,27 @@
     }
   }
   if (hash.has("legend")) legend.classList.add("open");
-  if (net && hash.has("sel")) { const m = /^(o|s|h)(\d+)$/.exec(hash.get("sel")); if (m) net.state.sel = { layer: m[1], i: Number(m[2]) }; }
+  if (net && hash.has("sel")) { const m = /^(o|s|h)(\d+)$/.exec(hash.get("sel") || ""); if (m) net.state.sel = { layer: m[1], i: Number(m[2]) }; }
+  if (net && hash.has("level")) net.setLevel(Number(hash.get("level")));
   if (net && hash.get("view") === "cerebro") setTimeout(() => net.openView(), 0);
+  if (hash.get("view") === "brain") setTimeout(() => R.study?.setView("brain"), 0);
   const focus = { vision, sensors, brain }[hash.get("focus")];
   if (focus) setTimeout(() => focus.scrollIntoView({ block: "start" }), 0);
-  root.__VISOR__ = { refresh, jumpTo, pixelText, channelText };
+  /** The current sample in the shape the 3D view (native_brain.js) reads, built from the
+      packed observation; stage arrays other than l1_to_l2 are the 8-bit quantised copies. */
+  function brainSample() {
+    const k = view.sample; if (k < 0 || !view.wave) return null;
+    const r = rows[k], ns = net?.state.s;
+    const stage = (name) => { const st = stageByName[name]; const v = st ? C.stageValues(bytes, st, k) : null; return v ? Array.from(v.values) : undefined; };
+    const sample = { being: O.being, tick: r.tick, genome_file: O.brain?.genome, wave: Array.from(view.wave),
+      body: { motor_trace: r.trace, raw_motor: r.body.raw, applied_motor: r.body.applied } };
+    if (ns?.kind === "native") {
+      sample.fast_state = stage("cfc_state") || null;
+      sample.stages = { l1_to_l2: Array.from(ns.a), l1_effective: stage("l1_effective"), l2_adapted: stage("l2_adapted"), final_intent: ns.fin };
+    } else if (ns?.kind === "modular") {
+      sample.final = ns.fin; sample.modular_state = ns.hasState ? Array.from(ns.z.slice(ns.K)) : null;
+    }
+    return sample;
+  }
+  root.__VISOR__ = { refresh, jumpTo, pixelText, channelText, brainSample, net };
 })(window);

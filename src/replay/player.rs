@@ -114,6 +114,57 @@ impl PlayerOptions {
         Ok(())
     }
 
+    /// Feed the existing 3D brain view from the observation: the recorder saved the
+    /// observed being's genome next to the samples and named it in every sample; the
+    /// loader recomputed recorded values from it (`brain.verification`). Only then is
+    /// the genome attached, without a replay-level `checkpoint_sha256`. Returns why it
+    /// was not attached otherwise. Never replaces an explicitly attached checkpoint.
+    pub fn attach_observed_brain_3d(&mut self, observation_path: &Path) -> Result<String, String> {
+        if self.native_brain.is_some() {
+            return Err("a native checkpoint is already attached".into());
+        }
+        let brain = self
+            .observation
+            .as_ref()
+            .map(|o| o["brain"].clone())
+            .ok_or("no observation attached")?;
+        if let Some(why) = brain["verification_refused"].as_str() {
+            return Err(format!("genome does not reproduce the recording: {why}"));
+        }
+        let verification = brain["verification"].clone();
+        if !verification.is_object() {
+            return Err("observation has no verified genome".into());
+        }
+        let name = brain["genome"]
+            .as_str()
+            .ok_or("observation names no genome")?;
+        let being = self.observation.as_ref().unwrap()["being"]
+            .as_u64()
+            .ok_or("observation has no being")? as usize;
+        let dir = observation_path.parent().unwrap_or_else(|| Path::new("."));
+        let path = dir.join(name);
+        let association = "genome saved by the driving-diagnostics recorder for the observed being and named by its samples; verified by recomputing recorded values from it (see verification)";
+        let payload = if brain["kind"] == "modular" {
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            json!({"schemaVersion":1,"kind":"modular-controller","checkpoint":name,
+                "checkpointSha256":native::sha256(&bytes),"traceBeing":being,
+                "association":association,"verification":verification})
+        } else {
+            let slow_kinematics = self.metadata["slow_kinematics"]
+                .as_str()
+                .unwrap_or("legacy");
+            let mut payload = native::from_observed_genome(&path, being, slow_kinematics)
+                .map_err(|e| e.to_string())?;
+            apply_motor_head_provenance(&mut payload, &path, &self.metadata)
+                .map_err(|e| e.to_string())?;
+            payload["association"] = json!(association);
+            payload["verification"] = verification;
+            payload
+        };
+        self.native_brain = Some(payload);
+        Ok(format!("{name} (being {being})"))
+    }
+
     /// Attach the exact native checkpoint topology to one explicitly identified replay
     /// being. Checkpoint bytes must match the identity recorded beside the replay.
     pub fn attach_native_checkpoint(&mut self, path: &Path, trace_being: usize) -> io::Result<()> {
@@ -482,7 +533,7 @@ fn inject_observation(mut html: String, observation: &Value, beings: usize) -> i
         .rfind("</body>")
         .ok_or_else(|| invalid("player template has no </body>"))?;
     let panel = format!(
-        "<style>{}</style><script>window.REPLAY_OBSERVATION={};</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script>",
+        "<style>{}</style><script>window.REPLAY_OBSERVATION={};</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script>",
         include_str!("../assets/replay_player/observation.css"),
         script_json(observation),
         include_str!("../assets/replay_player/observation_text_pt.js"),
@@ -490,6 +541,7 @@ fn inject_observation(mut html: String, observation: &Value, beings: usize) -> i
         include_str!("../assets/replay_player/brain_net_model.js"),
         include_str!("../assets/replay_player/brain_net.js"),
         include_str!("../assets/replay_player/observation.js"),
+        include_str!("../assets/replay_player/brain3d_observed.js"),
     );
     html.insert_str(at, &panel);
     Ok(html)

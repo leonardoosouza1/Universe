@@ -124,6 +124,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             options.observation.as_ref().unwrap()["being"],
             options.observation.as_ref().unwrap()["blob_bytes"]
         );
+        match options.attach_observed_brain_3d(path) {
+            Ok(what) => println!(
+                "replay_view: 3D brain view fed with the recorded genome {what}, verified against the recording"
+            ),
+            Err(why) => println!("replay_view: 3D brain view not fed from the observation: {why}"),
+        }
     }
     let labels: Vec<String> = (0..frames.len())
         .map(|id| format!("Being {id:02}"))

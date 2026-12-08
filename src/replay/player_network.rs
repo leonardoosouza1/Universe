@@ -82,6 +82,9 @@ pub(super) struct Samples {
     cfc: Vec<Option<Vec<f32>>>,
     modular: Vec<Option<Vec<f32>>>,
     same_genome: Vec<bool>,
+    waves: Vec<Option<Vec<i8>>>,
+    l1_matmul: Vec<Option<Vec<f32>>>,
+    l2_matmul: Vec<Option<Vec<f32>>>,
 }
 
 fn f32_list(value: &Value) -> Option<Vec<f32>> {
@@ -122,6 +125,145 @@ impl Samples {
         });
         self.modular.push(state);
         self.same_genome.push(same_genome);
+        self.waves.push(
+            row["wave"]
+                .as_array()
+                .filter(|a| a.len() == WAVE)
+                .and_then(|a| {
+                    a.iter()
+                        .map(|v| v.as_i64().and_then(|v| i8::try_from(v).ok()))
+                        .collect()
+                }),
+        );
+        self.l1_matmul
+            .push(f32_list(&stages["l1_matmul"]).filter(|v| v.len() == L1));
+        self.l2_matmul
+            .push(f32_list(&stages["l2_matmul"]).filter(|v| v.len() == L2));
+    }
+
+    /// Ownership check of the saved genome against the recording: recompute recorded
+    /// values from the genome and the recorded inputs. Native: every recorded L1 and L2
+    /// sum (`l1_matmul`, `l2_matmul`). Modular with recorded layer state: every output
+    /// `tanh(b + M . [x, h])`. Modular without it: the deduced layer total of every
+    /// non-saturated output must fit the bound `sum_n |M[k, n]|` (|h| <= 1), a necessary
+    /// condition only. Returns a summary, or why the genome does not reproduce the run.
+    pub(super) fn verify(&self, genome: &Genome) -> Result<Value, String> {
+        const TOL: f32 = 1e-4;
+        let within = |got: f32, want: f32| (got - want).abs() <= TOL * want.abs().max(1.0);
+        let n = self.finals.len();
+        if let Some(m) = &genome.modular {
+            let k_in = m.k();
+            let mi = m.motor_in();
+            let state_len = mi - k_in;
+            let (mut exact, mut bounded, mut worst, mut excess) = (0usize, 0usize, 0f32, 0f32);
+            for k in 0..n {
+                let (Some(wave), Some(fin), true) =
+                    (&self.waves[k], &self.finals[k], self.same_genome[k])
+                else {
+                    continue;
+                };
+                let x: Vec<f32> = m
+                    .inputs
+                    .iter()
+                    .map(|&c| f32::from(wave[c as usize]) / 127.0)
+                    .collect();
+                for (q, &want) in fin.iter().enumerate() {
+                    let row = &m.motor[q * mi..(q + 1) * mi];
+                    let sensors: f32 = m.motor_bias[q]
+                        + row[..k_in].iter().zip(&x).map(|(w, v)| w * v).sum::<f32>();
+                    match self.modular[k].as_ref().filter(|s| s.len() == state_len) {
+                        Some(h) => {
+                            let sum = sensors
+                                + row[k_in..].iter().zip(h).map(|(w, v)| w * v).sum::<f32>();
+                            let got = sum.clamp(-15.0, 15.0).tanh();
+                            worst = worst.max((got - want).abs());
+                            if !within(got, want) {
+                                return Err(format!(
+                                    "modular output {q} at sample {k}: genome gives {got}, recording has {want}"
+                                ));
+                            }
+                            exact += 1;
+                        }
+                        None if want.abs() < 0.9999 => {
+                            let layer = want.atanh() - sensors;
+                            let bound: f32 = row[k_in..].iter().map(|w| w.abs()).sum();
+                            excess = excess.max(layer.abs() - bound);
+                            if layer.abs() > bound + 1e-3 {
+                                return Err(format!(
+                                    "modular output {q} at sample {k}: the layer would need {layer}, more than its maximum {bound}"
+                                ));
+                            }
+                            bounded += 1;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if exact + bounded == 0 {
+                return Err("no sample to check the genome against".into());
+            }
+            return Ok(
+                json!({"kind":"modular","outputs_recomputed":exact,"max_abs_error":worst,
+                "outputs_bound_checked":bounded,"max_bound_excess":excess,
+                "rule": if exact > 0 { "tanh(b + M.[x, recorded h]) reproduces every recorded output" } else { "layer state not recorded: only the bound |atanh(out) - b - M.x| <= sum|M_h| was checked (necessary, not sufficient)" }}),
+            );
+        }
+        let (mut checked, mut worst1, mut worst2) = (0usize, 0f32, 0f32);
+        for k in 0..n {
+            let (Some(wave), Some(a), Some(l1m), Some(l2m), true) = (
+                &self.waves[k],
+                &self.l1_to_l2[k],
+                &self.l1_matmul[k],
+                &self.l2_matmul[k],
+                self.same_genome[k],
+            ) else {
+                continue;
+            };
+            let cfc = self.cfc[k].as_ref();
+            for j in 0..L1 {
+                let mut acc = 0f32;
+                for i in 0..WAVE {
+                    let live = i < L1 && cfc.is_some_and(|c| c[i] != 0.0);
+                    let x = if live {
+                        (cfc.unwrap()[i].tanh() * 127.0)
+                            .clamp(-127.0, 127.0)
+                            .trunc()
+                    } else {
+                        f32::from(wave[i])
+                    };
+                    acc += genome.l1[j * WAVE + i] * x;
+                }
+                let got = acc * (1.0 / 127.0);
+                worst1 = worst1.max((got - l1m[j]).abs());
+                if !within(got, l1m[j]) {
+                    return Err(format!(
+                        "L1 neuron {j} at sample {k}: genome gives {got}, recording has {}",
+                        l1m[j]
+                    ));
+                }
+            }
+            for q in 0..L2 {
+                let acc: f32 = (0..L1)
+                    .map(|j| genome.l2[q * L1 + j] * f32::from(a[j]))
+                    .sum();
+                let got = acc * (1.0 / 127.0);
+                worst2 = worst2.max((got - l2m[q]).abs());
+                if !within(got, l2m[q]) {
+                    return Err(format!(
+                        "L2 neuron {q} at sample {k}: genome gives {got}, recording has {}",
+                        l2m[q]
+                    ));
+                }
+            }
+            checked += 1;
+        }
+        if checked == 0 {
+            return Err("no sample has the recorded stages needed to check the genome".into());
+        }
+        Ok(
+            json!({"kind":"native","samples_recomputed":checked,"max_abs_error_l1":worst1,"max_abs_error_l2":worst2,
+            "rule":"every recorded l1_matmul and l2_matmul recomputed from the genome and the recorded inputs"}),
+        )
     }
 
     /// Appends the exact block to `blob` and returns its description.
@@ -311,5 +453,52 @@ mod tests {
         assert_eq!(packed["f32"]["stride"], 8);
         assert_eq!(f32_at(&blob, f + 4 * 6), -0.5);
         assert!(f32_at(&blob, f + 32 + 4 * 6).is_nan());
+    }
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+
+    fn row_for(genome: &Genome, wave: &[i8]) -> Value {
+        let l1m: Vec<f32> = (0..L1)
+            .map(|j| {
+                let mut acc = 0f32;
+                for (i, &x) in wave.iter().enumerate() {
+                    acc += genome.l1[j * WAVE + i] * f32::from(x);
+                }
+                acc * (1.0 / 127.0)
+            })
+            .collect();
+        let a: Vec<i8> = l1m.iter().map(|v| (v.tanh() * 127.0) as i8).collect();
+        let l2m: Vec<f32> = (0..L2)
+            .map(|q| {
+                (0..L1)
+                    .map(|j| genome.l2[q * L1 + j] * f32::from(a[j]))
+                    .sum::<f32>()
+                    * (1.0 / 127.0)
+            })
+            .collect();
+        json!({"wave": wave, "stages": {"l1_to_l2": a, "l1_matmul": l1m, "l2_matmul": l2m,
+            "final_intent": [0.1, 0.2, 0.3], "l2_std": 1.0, "cfc_state": vec![0.0f32; L1]}})
+    }
+
+    #[test]
+    fn the_recording_genome_passes_and_another_genome_is_refused() {
+        let genome = Genome::random(11);
+        let wave: Vec<i8> = (0..WAVE).map(|i| ((i * 37) % 255) as i8).collect();
+        let mut samples = Samples::default();
+        samples.push(&row_for(&genome, &wave), true);
+        let summary = samples
+            .verify(&genome)
+            .expect("own genome reproduces the recording");
+        assert_eq!(summary["samples_recomputed"], 1);
+        let other = Genome::random(12);
+        let why = samples.verify(&other).unwrap_err();
+        assert!(why.contains("genome gives"), "{why}");
+        // a sample without recorded stages cannot vouch for a genome
+        let mut empty = Samples::default();
+        empty.push(&json!({"wave": wave}), true);
+        assert!(empty.verify(&genome).is_err());
     }
 }

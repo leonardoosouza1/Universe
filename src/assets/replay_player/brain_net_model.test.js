@@ -49,6 +49,11 @@ const close = (a, b, tol, what) => { assert.ok(Math.abs(a - b) <= tol, `${what}:
   close(out[3].value, Math.fround(w1[3 * 192 + 7]) * wave[7] / 127, 1e-12, "sensor target term");
   // invalid sample is flagged
   assert.strictEqual(NM.sample(model, bytes, 1, wave).valid, false); checks++;
+  for (const sel of [{ layer: "o", i: 1 }, { layer: "s", i: 7 }, { layer: "h", i: 3 }]) for (const level of [1, 2, 3]) {
+    const E = NM.pathEdges(model, s, sel, level);
+    assert.strictEqual(E.filter((e) => e.from.layer === "s" && e.to.layer === "o").length, 0); checks++;
+    if (level === 1) { assert.ok(E.length <= 40 && E.length > 0, "default lines " + E.length); checks++; }
+  }
 }
 
 // ── modular ──
@@ -90,6 +95,40 @@ const close = (a, b, tol, what) => { assert.ok(Math.abs(a - b) <= tol, `${what}:
   assert.strictEqual(NM.sensorTargets(model, s0, 11).length, 0); checks++;
   close(NM.hiddenInputs(model, s0, 2)[1].value, Math.fround(w_in[2 * K + 1]) * z[1], 1e-12, "layer input term");
   assert.strictEqual(NM.hiddenTargets(model, s1, 0).length, 0); checks++;
+  const direct = NM.pathEdges(model, s0, { layer: "o", i: 1 }, 1).filter((e) => e.kind === "direct");
+  assert.ok(direct.length > 0 && direct.every((e) => e.from.layer === "s" && e.to.layer === "o")); checks++;
+  assert.strictEqual(NM.pathEdges(model, s1, { layer: "o", i: 1 }, 1).filter((e) => e.kind === "residual").length, 1); checks++;
 }
 assert.strictEqual(NM.prepare({}), null); checks++;
 console.log(`brain_net_model.test.js: ${checks} checks passed`);
+
+// ── the drawn paths: native never links a sensor straight to a command; default <= 40 lines ──
+{
+  const real = process.env.NET_PAGE;
+  const pages = [];
+  if (real) {
+    const fs = require("fs");
+    for (const file of real.split(",")) {
+      const html = fs.readFileSync(file, "utf8"), m = html.match(/window\.REPLAY_OBSERVATION=(\{[\s\S]*?\});<\/script>/);
+      pages.push(JSON.parse(m[1]));
+    }
+  }
+  let pathChecks = 0;
+  for (const O of pages) {
+    const bytes = new Uint8Array(Buffer.from(O.blob, "base64")), model = NM.prepare(O.brain);
+    for (let k = 0; k < O.samples; k += 25) {
+      const wave = new Int8Array(192); for (let i = 0; i < 192; i++) { const q = bytes[O.wave.offset + k * 192 + i]; wave[i] = q > 127 ? q - 256 : q; }
+      const s = NM.sample(model, bytes, k, wave); if (!s.valid) continue;
+      const sels = [{ layer: "o", i: 0 }, { layer: "o", i: 1 }, { layer: "o", i: 2 }, { layer: "s", i: k % 192 }, { layer: "h", i: k % NM.hiddenCount(model) }];
+      for (const sel of sels) for (const level of [1, 2, 3]) {
+        const E = NM.pathEdges(model, s, sel, level);
+        if (model.kind === "native") assert.strictEqual(E.filter((e) => e.from.layer === "s" && e.to.layer === "o").length, 0, "native: no sensor -> command line");
+        if (level === 1) assert.ok(E.length <= 40, `default line count ${E.length} > 40 (${model.kind} ${JSON.stringify(sel)})`);
+        for (const e of E) assert.ok(Number.isFinite(e.value));
+        pathChecks++;
+      }
+    }
+    console.log(`pathEdges on ${O.brain.kind} page: ok`);
+  }
+  console.log(`pathEdges checks: ${pathChecks}${real ? "" : " (set NET_PAGE=page.html[,page2.html] to run on real pages)"}`);
+}
