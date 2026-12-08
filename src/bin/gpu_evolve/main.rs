@@ -5577,7 +5577,11 @@ pub(crate) fn run(argv: Vec<String>) {
         );
         crate::batch::exit(1);
     }
-    if let Some(_) = obstacle_cfg.take() {
+    if obstacle_cfg.is_none() && obstacle_opts != crate::obstacles::ObstacleConfig::default() {
+        eprintln!("[ERROR] --obstacle-seed/-spacing/-warn/-size/-blind need --obstacles");
+        crate::batch::exit(2);
+    }
+    if obstacle_cfg.take().is_some() {
         if organism_taxi || ecology_on || bench.is_some() || !continuous_wall_probes() {
             eprintln!("[ERROR] --obstacles runs on the race path with continuous wall probes only");
             crate::batch::exit(2);
@@ -8446,7 +8450,7 @@ pub(crate) fn run(argv: Vec<String>) {
         let n_ticks = executed_ticks;
         println!("  [gputick] gen {gen_abs} {}", ctx.path_line());
         if let Some(o) = ctx.obstacles.as_mut() {
-            o.flush();
+            o.finish(n_ticks);
             println!("  [obstacles] gen {gen_abs} (cumulative) {}", o.summary());
         }
         if sense_compare() {

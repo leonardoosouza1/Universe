@@ -13,7 +13,9 @@
 //! ≥ 150 m), `T_j = lo + (hi − lo)·v_j`, with `u_j, v_j` from splitmix64 of
 //! (track key, `--obstacle-seed`, generation, j). Event j fires for a car when its
 //! unwrapped racing-line progress `+ d ≥ S_j`, `d = clamp(v·T_j, 10, 45)` m: the box
-//! appears `d` metres ahead on the racing line, at the car's own lateral offset.
+//! appears centred on the point the car reaches after `d` metres if it keeps its current
+//! yaw rate (its own path), only on straight stretches (car and line heading change
+//! < `MAX_TURN_RAD` over `d`), else postponed 6 m at a time (up to 240 m, then skipped).
 
 use std::io::Write;
 
@@ -33,6 +35,9 @@ const D_MAX_M: f32 = 45.0;
 /// Placement only where the car's predicted heading change and the racing line's heading
 /// change over the warning distance are both below this (rad, ≈ 8.6°).
 const MAX_TURN_RAD: f64 = 0.15;
+/// Farthest a body probe point (±2.25 m, ±0.775 m) can be from the car's centre (2.38 m)
+/// plus one tick of travel at 60 m/s and the kernel's mid-state offset (1 m).
+pub const CONTACT_TOL_M: f32 = 3.4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObstacleConfig {
@@ -251,6 +256,8 @@ struct Active {
     hit: bool,
     min_clear: f32,
     postponed_m: f64,
+    /// World rectangle of the box `[x0, z0, x1, z1]` m (cell edges), for the replay.
+    rect_m: [f32; 4],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -293,6 +300,8 @@ pub struct Counts {
     pub expired: u64,
     pub skipped: u64,
     pub missed_busy: u64,
+    /// Box still active when the evaluation pass ended (closed by `finish`).
+    pub unfinished: u64,
 }
 
 pub struct Obstacles {
@@ -305,7 +314,12 @@ pub struct Obstacles {
     pub boxes: Vec<[i32; 4]>,
     pub counts: Counts,
     pub brake_decel: f32,
+    /// Box contacts reported by the GPU for the last tick: (car, distance from the car's
+    /// centre to the box rectangle, m). A contact farther than `CONTACT_TOL_M` is impossible
+    /// for the 4 body probe points (host geometry check under `--shadow-host-check`).
+    pub contact_checks: Vec<(usize, f32)>,
     writer: Option<std::io::BufWriter<std::fs::File>>,
+    last_tick: usize,
 }
 
 fn track_key(line: &RacingLine) -> u64 {
@@ -331,7 +345,9 @@ impl Obstacles {
             boxes: Vec::new(),
             counts: Counts::default(),
             brake_decel: 6.4,
+            contact_checks: Vec::new(),
             writer,
+            last_tick: 0,
         }
     }
 
@@ -354,13 +370,14 @@ impl Obstacles {
     pub fn summary(&self) -> String {
         let c = &self.counts;
         format!(
-            "fired={} hit={} dodged={} stopped={} died={} expired={} skipped={} missed_busy={} hit_rate={:.4}",
+            "fired={} hit={} dodged={} stopped={} died={} expired={} unfinished={} skipped={} missed_busy={} hit_rate={:.4}",
             c.fired,
             c.hit,
             c.dodged,
             c.stopped,
             c.died,
             c.expired,
+            c.unfinished,
             c.skipped,
             c.missed_busy,
             if c.fired > 0 { c.hit as f64 / c.fired as f64 } else { 0.0 }
@@ -374,6 +391,7 @@ impl Obstacles {
             "dodged" => self.counts.dodged += 1,
             "stopped" => self.counts.stopped += 1,
             "died" => self.counts.died += 1,
+            "unfinished" => self.counts.unfinished += 1,
             _ => self.counts.expired += 1,
         }
         if let Some(w) = self.writer.as_mut() {
@@ -383,7 +401,7 @@ impl Obstacles {
                 "d": a.d, "T": a.t_warn, "v_in": a.v_in, "v_min": a.v_min, "v_out": a.v_out,
                 "required_shift_m": a.shift_m, "brake_feasible": a.brake_ok, "dodge_feasible": a.dodge_ok,
                 "latency_ticks": a.latency, "outcome": outcome, "min_clearance_m": a.min_clear,
-                "gap_side": a.gap_side, "cells": a.cells, "postponed_m": a.postponed_m,
+                "gap_side": a.gap_side, "cells": a.cells, "rect_m": a.rect_m, "postponed_m": a.postponed_m,
             });
             let _ = writeln!(w, "{line}");
         }
@@ -404,8 +422,13 @@ impl Obstacles {
     pub fn step(&mut self, tick: usize, states: &[CarIn], track: &Track<'_>) {
         let n = states.len();
         if tick == 0 || self.cars.len() != n || self.schedule.is_none() {
+            // a pass that ended without `finish` (e.g. a second pass in one generation)
+            let end = self.last_tick + 1;
+            self.finish(end);
             self.reset(n, track.line);
         }
+        self.last_tick = tick;
+        self.contact_checks.clear();
         let total = f64::from(track.line.total_len.max(1e-3));
         for i in 0..n {
             let CarIn { pos, fwd, yaw_rate, speed, alive } = states[i];
@@ -431,6 +454,7 @@ impl Obstacles {
                 let cs = track.cell;
                 let a = self.cars[i].active.as_mut().unwrap();
                 a.hit |= fb.box_contact;
+                let contact_now = fb.box_contact;
                 if fb.box_front && a.tick_seen.is_none() {
                     a.tick_seen = Some(tick - 1);
                 }
@@ -450,7 +474,11 @@ impl Obstacles {
                 let (x1, z1) = (a.cells[2] as f32 * cs + cs * 0.5, a.cells[3] as f32 * cs + cs * 0.5);
                 let dx = (x0 - pos[0]).max(pos[0] - x1).max(0.0);
                 let dz = (z0 - pos[1]).max(pos[1] - z1).max(0.0);
-                a.min_clear = a.min_clear.min((dx * dx + dz * dz).sqrt());
+                let centre_dist = (dx * dx + dz * dz).sqrt();
+                a.min_clear = a.min_clear.min(centre_dist);
+                if contact_now {
+                    self.contact_checks.push((i, centre_dist));
+                }
                 let outcome = if !alive {
                     Some(if a.hit { "hit" } else { "died" })
                 } else if prog > a.far_prog + PASS_MARGIN_M {
@@ -543,6 +571,12 @@ impl Obstacles {
                                 hit: false,
                                 min_clear: f32::INFINITY,
                                 postponed_m: c.postpone,
+                                rect_m: [
+                                    (pl.cells[0] as f32 - 0.5) * track.cell,
+                                    (pl.cells[1] as f32 - 0.5) * track.cell,
+                                    (pl.cells[2] as f32 + 0.5) * track.cell,
+                                    (pl.cells[3] as f32 + 0.5) * track.cell,
+                                ],
                             };
                             let c = &mut self.cars[i];
                             c.active = Some(a);
@@ -569,6 +603,18 @@ impl Obstacles {
             self.boxes[i] = self.cars[i].active.as_ref().map_or(NO_BOX, |a| a.cells);
         }
         self.feedback = vec![CarFeedback::default(); n];
+    }
+
+    /// End of an evaluation pass: every box still active gets its line, `hit` when it was
+    /// already hit, else `unfinished`.
+    pub fn finish(&mut self, tick: usize) {
+        for i in 0..self.cars.len() {
+            if let Some(a) = self.cars[i].active.as_ref() {
+                let o = if a.hit { "hit" } else { "unfinished" };
+                self.close(i, tick, o);
+            }
+        }
+        self.flush();
     }
 
     /// Box of car `i` for the host mirrors (`None` = no box).
@@ -690,5 +736,33 @@ mod tests {
         }
         assert!(o.counts.fired >= 2, "{}", o.summary());
         assert_eq!(o.counts.hit, o.counts.fired - u64::from(o.cars[0].active.is_some()), "{}", o.summary());
+    }
+
+    #[test]
+    fn every_appearance_gets_one_outcome_and_contacts_are_checked() {
+        let (line, grid, size) = straight_track(8);
+        let t = Track { line: &line, grid: &grid, size, cell: 3.0 };
+        let mut o = Obstacles::new(ObstacleConfig { spacing_m: 120.0, ..Default::default() }, None);
+        let z = line.points[0].y;
+        let mut st = CarIn { pos: [20.0, z], fwd: [1.0, 0.0], yaw_rate: 0.0, speed: 20.0, alive: true };
+        let mut tick = 0;
+        while o.counts.fired == 0 {
+            st.pos[0] = 20.0 + tick as f32 * 20.0 / 64.0;
+            o.step(tick, std::slice::from_ref(&st), &t);
+            tick += 1;
+        }
+        let b = o.box_of(0).expect("active box");
+        // a contact reported far from the box is recorded with its distance
+        o.feedback[0].box_contact = true;
+        o.step(tick, std::slice::from_ref(&st), &t);
+        assert_eq!(o.contact_checks.len(), 1);
+        assert!(o.contact_checks[0].1 > CONTACT_TOL_M, "{:?} box {b:?}", o.contact_checks);
+        // the pass ends with the box still active: one `hit` line (it was touched)
+        o.finish(tick + 1);
+        assert_eq!(o.counts.hit + o.counts.unfinished, o.counts.fired);
+        assert!(o.cars[0].active.is_none());
+        // a new pass at tick 0 starts clean
+        o.step(0, std::slice::from_ref(&st), &t);
+        assert!(o.box_of(0).is_none());
     }
 }

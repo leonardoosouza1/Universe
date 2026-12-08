@@ -133,6 +133,8 @@ pub struct GpuCtx {
     pub vision_fan_compared: u64,
     /// visao: compared fan values the obstacle box set (step B; 0 without obstacles).
     pub vision_box_compared: u64,
+    /// visao step B: GPU box contacts checked against the host geometry (shadow).
+    pub obstacle_contacts_checked: u64,
     /// visao A2: published wave bytes compared with the host codes (compare ticks).
     pub vision_bytes_compared: u64,
     wave_cmp_staging: Option<wgpu::Buffer>,
@@ -860,6 +862,7 @@ impl GpuCtx {
             vision_host_rows: Vec::new(),
             vision_fan_compared: 0,
             vision_box_compared: 0,
+            obstacle_contacts_checked: 0,
             vision_bytes_compared: 0,
             wave_cmp_staging: None,
             manual_gear_compared: 0,
@@ -2078,6 +2081,7 @@ impl GpuCtx {
         // visao step B: obstacle boxes of this tick (pre-physics pose), uploaded to the
         // physics (collision) and perception (grid samplers) buffers; the sense pass and the
         // retina bind the physics one.
+        let mut obst_contact_checks: Vec<(usize, f32)> = Vec::new();
         if let Some(obst) = self.obstacles.as_mut() {
             let ins: Vec<crate::obstacles::CarIn> = states
                 .iter()
@@ -2101,6 +2105,7 @@ impl GpuCtx {
                 cell: self.cell_size_cpu,
             };
             obst.step(tick_idx, &ins, &track);
+            obst_contact_checks = std::mem::take(&mut obst.contact_checks);
             let words: Vec<i32> = obst.boxes.iter().flatten().copied().collect();
             self.queue
                 .write_buffer(self.phys_gpu.obstacle_buffer(), 0, bytemuck::cast_slice(&words));
@@ -2108,6 +2113,19 @@ impl GpuCtx {
                 .write_buffer(self.percept.obstacle_buffer(), 0, bytemuck::cast_slice(&words));
             self.phys_gpu.obstacles_on = true;
             self.percept.obstacles_on = !obst.cfg.blind;
+        }
+        // Collision is not mirrored on the host (no physics mirror): every GPU box contact of
+        // the last tick must at least be geometrically possible for the 4 body probe points.
+        if shadow_host_check() {
+            for (i, dist) in obst_contact_checks {
+                let mut g = 1.0f32;
+                if shadow_inject_hits(tick_idx, i, "obstacle_contact") {
+                    g = 0.0; // positive control (test only)
+                }
+                let h = if dist <= crate::obstacles::CONTACT_TOL_M { 1.0 } else { 0.0 };
+                self.obstacle_contacts_checked += 1;
+                self.sense_compare_add_at("obstacle.contact_geom", g, h, i, 0);
+            }
         }
         // Box of car i as the sensors see it (None when off or `--obstacle-blind`).
         let sensed_box = |obs: &Option<crate::obstacles::Obstacles>, i: usize| -> Option<[i32; 4]> {
@@ -2444,6 +2462,13 @@ impl GpuCtx {
                     );
                     dists.push(d);
                     self.obst_host_front.push(front_box);
+                    // Host-sensor tick: the host flag is the one the brain's sensors used
+                    // (an S5 tick overwrites it from the GPU readback).
+                    if !s5 {
+                        if let Some(f) = self.obstacles.as_mut().and_then(|o| o.feedback.get_mut(i)) {
+                            f.box_front = front_box;
+                        }
+                    }
                     continue;
                 }
                 let (perp_x, perp_z) = (-fz, fx);
@@ -4895,14 +4920,21 @@ impl GpuCtx {
                 &intents,
             );
         }
+        // visao step B: the box hit bit (contact mask 16) needs the diagnostics outputs.
         if self.driving_diagnostics.is_some()
             || self.collect_contact_metrics
             || self.brain.lifetime_enabled()
+            || self.obstacles.is_some()
         {
             for state in &mut phys_states {
                 state.config_flags |= universe::gpu::physics::CONTACT_DIAGNOSTICS_FLAG;
             }
         }
+        let obst_cmds: Vec<[f32; 3]> = if self.obstacles.is_some() {
+            phys_states.iter().map(|s| [s.throttle, s.steer, s.brake_cmd]).collect()
+        } else {
+            Vec::new()
+        };
         let ok = if let Some(organism) = self.organism.as_ref() {
             self.phys_gpu.step_with_passes(
                 &mut phys_states,
@@ -4949,6 +4981,14 @@ impl GpuCtx {
         }
         // Body moved into `apply_physics_results` (gputick S3 calls the same code).
         self.apply_physics_results(states, &phys_states, n, dt);
+        // visao step B (two-submission path): this tick's command and box contact for the
+        // obstacle metrics (the fused path does the same in `finish_fused_tick`).
+        if let Some(o) = self.obstacles.as_mut() {
+            for i in 0..n.min(o.feedback.len()).min(obst_cmds.len()) {
+                o.feedback[i].cmd = obst_cmds[i];
+                o.feedback[i].box_contact = phys_states[i].contact_diagnostics().contact_mask & 16 != 0;
+            }
+        }
 
         if self.organism.is_some() && (diagnostic_sample || tick_idx % 64 == 0) {
             if let Err(error) = self.sample_organism(states) {
@@ -5593,10 +5633,10 @@ impl GpuCtx {
             "fused_ticks={} gpu_chain_ticks={} gpu_sensor_ticks={} old_path_ticks={} denormal_fallbacks={} sense_compares={} f64_ok={} {}{}",
             self.path_fused, self.path_chain, self.path_sensors, self.path_old, self.path_denormal, self.path_sense_cmp, self.f64_ok,
             crate::libm_probe::summary(),
-            if vision_flags() != 0 || self.manual_gear_compared > 0 {
+            if vision_flags() != 0 || self.manual_gear_compared > 0 || self.obstacles.is_some() {
                 format!(
-                    " vision_fan_compared={} vision_bytes_compared={} vision_box_compared={} manual_gear_compared={}",
-                    self.vision_fan_compared, self.vision_bytes_compared, self.vision_box_compared, self.manual_gear_compared
+                    " vision_fan_compared={} vision_bytes_compared={} vision_box_compared={} obstacle_contacts_checked={} manual_gear_compared={}",
+                    self.vision_fan_compared, self.vision_bytes_compared, self.vision_box_compared, self.obstacle_contacts_checked, self.manual_gear_compared
                 )
             } else {
                 String::new()
