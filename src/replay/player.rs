@@ -482,11 +482,13 @@ fn inject_observation(mut html: String, observation: &Value, beings: usize) -> i
         .rfind("</body>")
         .ok_or_else(|| invalid("player template has no </body>"))?;
     let panel = format!(
-        "<style>{}</style><script>window.REPLAY_OBSERVATION={};</script><script>{}</script><script>{}</script><script>{}</script>",
+        "<style>{}</style><script>window.REPLAY_OBSERVATION={};</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script>",
         include_str!("../assets/replay_player/observation.css"),
         script_json(observation),
         include_str!("../assets/replay_player/observation_text_pt.js"),
         include_str!("../assets/replay_player/observation_codec.js"),
+        include_str!("../assets/replay_player/brain_net_model.js"),
+        include_str!("../assets/replay_player/brain_net.js"),
         include_str!("../assets/replay_player/observation.js"),
     );
     html.insert_str(at, &panel);

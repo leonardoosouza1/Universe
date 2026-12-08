@@ -188,6 +188,8 @@ pub(super) fn base64(bytes: &[u8]) -> String {
 
 #[path = "player_observation_labels.rs"]
 mod labels;
+#[path = "player_network.rs"]
+mod network;
 use labels::{channel_table, families};
 
 // ── loading ────────────────────────────────────────────────────────────────
@@ -206,7 +208,7 @@ fn single_name(name: &str) -> bool {
 }
 
 /// Describe the controller from the genome the writer saved next to the samples.
-fn brain_description(dir: &Path, genome_file: Option<&str>) -> Value {
+fn brain_description(dir: &Path, genome_file: Option<&str>, diag_meta: &Value) -> Value {
     let Some(name) = genome_file.filter(|n| !n.is_empty() && single_name(n)) else {
         return json!({"kind":"unknown","why":labels::NO_GENOME_NAME});
     };
@@ -214,14 +216,19 @@ fn brain_description(dir: &Path, genome_file: Option<&str>) -> Value {
     let Some(genome) = path.to_str().and_then(crate::gpu::genome_io::load_genome) else {
         return json!({"kind":"unknown","why":labels::unreadable_genome(name)});
     };
-    match genome.modular {
+    let net = network::describe(&genome, diag_meta);
+    let mut out = match &genome.modular {
         Some(m) => json!({"kind":"modular","genome":name,"describe":m.describe(),
             "inputs":m.k(),"motor_in":m.motor_in(),
             "layers":m.layers.iter().map(|l| json!({
                 "kind":match l.kind { crate::gpu::modular::LayerKind::Liquid => "liquid", _ => "static" },
                 "width":l.width,"tau_lo":l.tau_lo,"tau_hi":l.tau_hi})).collect::<Vec<_>>()}),
         None => json!({"kind":"native","genome":name}),
+    };
+    if let Some(net) = net {
+        out["net"] = net;
     }
+    out
 }
 
 fn read_contacts(dir: &Path, being: u64, generation: u64) -> Vec<Value> {
@@ -285,6 +292,7 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
     let mut wave_blob: Vec<u8> = Vec::new();
     let mut stage_raw: Vec<Vec<Option<Vec<f32>>>> = vec![Vec::new(); STAGES.len()];
     let mut genome_file: Option<String> = None;
+    let mut net_samples = network::Samples::default();
     let mut matched_positions = 0usize;
     let mut last_tick: Option<u64> = None;
     let mut periphery_copies_centre = true;
@@ -320,6 +328,7 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
         if genome_file.is_none() {
             genome_file = row["genome_file"].as_str().map(str::to_owned);
         }
+        net_samples.push(&row, row["genome_file"].as_str() == genome_file.as_deref());
         // The body was recorded post-physics at the same tick as the replay frame.
         let body_frames = frames
             .get(b as usize)
@@ -425,6 +434,10 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
         }
         stages.push(entry);
     }
+    let mut brain = brain_description(dir, genome_file.as_deref(), &diag_meta);
+    if brain["net"].is_object() {
+        brain["net_samples"] = net_samples.pack(&brain["net"], &mut blob);
+    }
     let pick = |key: &str| diag_meta.get(key).cloned().unwrap_or(Value::Null);
     let meta = json!({
         "fov_degrees": pick("fov_degrees"), "retina_pitch_radians": pick("retina_pitch_radians"),
@@ -441,7 +454,7 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
         "wave": {"offset": wave_offset, "len": WAVE},
         "stages": stages,
         "channels": channel_table(periphery_copies_centre), "families": families(),
-        "brain": brain_description(dir, genome_file.as_deref()),
+        "brain": brain,
         "contacts": read_contacts(dir, being, generation),
         "blob": base64(&blob), "blob_bytes": blob.len(),
     }))

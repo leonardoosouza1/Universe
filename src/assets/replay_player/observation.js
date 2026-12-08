@@ -124,7 +124,12 @@
   const brainRows = el("div", "obs-brain-rows"); brainRows.id = "obs-brain-rows";
   const brainHover = el("p", "obs-hover", T.brainHoverIdle); brainHover.id = "obs-brain-hover";
   const motor = el("div", "obs-motor"); motor.id = "obs-motor";
-  brain.append(brainKind, brainRows, brainHover, el("h3", "obs-h3b", T.motorTitle), motor);
+  // the network drawn as a network (brain_net.js); the per-stage strips stay available below it
+  const net = root.VisorBrainNet ? root.VisorBrainNet.init({ O, bytes, channelText: (i, code) => channelText(i, code), stampText: () => $("obs-stamp")?.textContent || "" }) : null;
+  const stripsBox = el("details", "obs-strips"); stripsBox.append(el("summary", null, T.stripsSummary), brainRows, brainHover);
+  brain.append(brainKind);
+  if (net) brain.append(net.mini);
+  brain.append(stripsBox, el("h3", "obs-h3b", T.motorTitle), motor);
   const check = el("pre", "obs-check"); check.id = "obs-check"; check.hidden = true;
   panel.append(head, legend, vision, sensors, brain, check);
   const workspace = document.querySelector(".workspace");
@@ -165,7 +170,14 @@
     const layers = O.brain.layers || [];
     const chain = layers.map((l) => l.kind === "liquid" ? T.modularLiquid(l.width, fmt(l.tau_lo, 0), fmt(l.tau_hi, 0)) : T.modularStatic(l.width)).join(" → ") || T.modularDirect;
     brainKind.textContent = T.modularKind(O.brain.inputs, chain, O.brain.genome);
-    for (const l of layers) addStrip(l.kind === "liquid" ? T.layerLiquid(fmt(l.tau_lo, 0), fmt(l.tau_hi, 0)) : T.layerStatic, l.width, "missing", null, T.layerMissing);
+    let stateOff = 0;
+    const recorded = (O.brain.net_samples?.state_samples || 0) > 0;
+    for (const l of layers) {
+      const off = stateOff, label = l.kind === "liquid" ? T.layerLiquid(fmt(l.tau_lo, 0), fmt(l.tau_hi, 0)) : T.layerStatic;
+      if (recorded && net) addStrip(label, l.width, "stage", () => { const s = net.state.s; return s && s.hasState ? { values: Array.from(s.z.slice(s.K + off, s.K + off + l.width)), exact: true, note: "" } : null; });
+      else addStrip(label, l.width, "missing", null, T.layerMissing);
+      stateOff += l.width;
+    }
     const quiet = nativeStages.filter((n) => stageByName[n] && !stageByName[n].nonzero).length;
     if (quiet) brainKind.textContent += T.modularQuiet(quiet);
   } else {
@@ -415,11 +427,13 @@
       const stamp = $("obs-stamp");
       if (k < 0) stamp.textContent = T.stampNone(tick, rows[0]?.tick);
       else { const age = tick - rows[k].tick; stamp.textContent = T.stamp(rows[k].tick, age, fmt(age / hz * 1000, 0), !observed, O.being); }
-      if (prev !== k || force) { drawRetina(); drawSensors(); drawBrain(); updateKeys(); if (k >= 0) drawMotor(rows[k]); else motor.replaceChildren(); }
+      if (prev !== k || force) { if (net) net.update(k, view.wave, tick, k >= 0 ? rows[k].tick : null); drawRetina(); drawSensors(); drawBrain(); updateKeys(); if (k >= 0) drawMotor(rows[k]); else motor.replaceChildren(); }
+      else if (net) net.update(k, view.wave, tick, k >= 0 ? rows[k].tick : null);
       updateProbes(tick); drawStrip(); writeCheck(tick);
       view.lastTick = tick; view.lastSel = sel;
     }
     if (changedTick || cam !== view.lastCam) { drawOverlay(); view.lastCam = cam; }
+    if (net) net.tick();
   }
   const CHECK_PIXELS = [[0, 0], [0, 63], [5, 125], [7, 31], [13, 100]];
   function writeCheck(tick) {
@@ -441,6 +455,8 @@
     }
   }
   if (hash.has("legend")) legend.classList.add("open");
+  if (net && hash.has("sel")) { const m = /^(o|s|h)(\d+)$/.exec(hash.get("sel")); if (m) net.state.sel = { layer: m[1], i: Number(m[2]) }; }
+  if (net && hash.get("view") === "cerebro") setTimeout(() => net.openView(), 0);
   const focus = { vision, sensors, brain }[hash.get("focus")];
   if (focus) setTimeout(() => focus.scrollIntoView({ block: "start" }), 0);
   root.__VISOR__ = { refresh, jumpTo, pixelText, channelText };
