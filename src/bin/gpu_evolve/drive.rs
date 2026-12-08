@@ -73,13 +73,18 @@ pub fn rbt_step(gear: u32, timer: f32, target: u32, speed: f32, sp: f32, dz: f32
 /// R1 applied throttle target in `gear` (0 reverse, 1 neutral, >= 2 forward): the engaged
 /// direction takes |sp|; the other sign (and neutral) drives nothing. Nothing here brakes.
 pub fn throttle(sp: f32, gear: u32, cap: f32) -> f32 {
-    if gear == 0 { (0.0 - sp).clamp(0.0, cap) } else { sp.clamp(0.0, cap) }
+    // F5: `max(0)` first drops a NaN (f32::max returns the other operand), as the GPU `rmax`.
+    if gear == 0 { (0.0 - sp).max(0.0).clamp(0.0, cap) } else { sp.max(0.0).clamp(0.0, cap) }
 }
 
 /// R2 forward ratios of internal gears 2..=6 (physics_a.wgsl `gear_ratio_road`).
 pub const ROAD_RATIOS: [f32; 5] = [9.5, 5.95, 4.35, 2.7, 1.95];
-/// Upshift speed (m/s) of internal gear g = 2..=5: 85 % of its redline speed.
-pub const ROAD_UP: [f32; 4] = [7.103, 11.341, 15.513, 24.993];
+/// Upshift speed (m/s) of internal gear g = 2..=5: 85 % of its redline speed; junto-fix F3: 4th
+/// (internal 5) holds to 95 % of its redline, 100.6 km/h ("a quarta marcha vai até 100km/h mas
+/// com o rpm alto"; 5th is needed above, "para chegar a 120 km/h ... já seria a quinta").
+pub const ROAD_UP: [f32; 4] = [7.103, 11.341, 15.513, 27.933];
+/// Fraction of the redline speed at which each gear shifts up (F3: 4th at 0.95).
+pub const ROAD_UP_FRACTION: [f32; 4] = [0.85, 0.85, 0.85, 0.95];
 /// Downshift speed (m/s) of internal gear g = 3..=6: 70 % of gear g-1's redline speed.
 pub const ROAD_DOWN: [f32; 4] = [5.850, 9.340, 12.775, 20.580];
 pub const ROAD_CEILING: u32 = 6;
@@ -96,6 +101,18 @@ pub fn road_request(gear: u32, speed: f32, ceiling: u32) -> i32 {
     } else {
         0
     }
+}
+
+/// junto-fix F3: the forward gear that matches `speed` when forward (re)engages from neutral or
+/// reverse (race_action.wgsl `road_engage`), instead of always 1st.
+pub fn engage_gear(speed: f32, ceiling: u32) -> u32 {
+    let mut g = 2u32;
+    for _ in 0..4 {
+        if g < ceiling && g <= 5 && speed >= ROAD_UP[(g - 2) as usize] {
+            g += 1;
+        }
+    }
+    g
 }
 
 /// Forward gear number for the records: -1 reverse, 0 neutral, 1.. forward.
@@ -167,16 +184,46 @@ mod tests {
     #[test]
     fn wgsl_carries_the_same_rules_and_tables() {
         let ra = include_str!("../../gpu/race_action.wgsl");
-        assert!(ra.contains("switch g { case 2u: {return 7.103;} case 3u: {return 11.341;} case 4u: {return 15.513;} default: {return 24.993;} }"));
+        assert!(ra.contains("switch g { case 2u: {return 7.103;} case 3u: {return 11.341;} case 4u: {return 15.513;} default: {return 27.933;} }"));
         assert!(ra.contains("switch g { case 3u: {return 5.85;} case 4u: {return 9.34;} case 5u: {return 12.775;} default: {return 20.58;} }"));
         assert!(ra.contains("} else if (sp < p.hip_zero - p.rev_pedal) {"));
         assert!(ra.contains("if (sp > p.rev_pedal) {"));
-        assert!(ra.contains("if (gear == 0u) { thr = rclamp(p.hip_zero - sp, 0.0, throttle_cap); }"));
+        assert!(ra.contains("if (gear == 0u) { thr = rclamp(rmax(p.hip_zero - sp, 0.0), 0.0, throttle_cap); }"));
+        assert_eq!(throttle(f32::NAN, 0, 1.0), 0.0, "F5: NaN drives nothing in reverse");
+        assert_eq!(throttle(f32::NAN, 3, 1.0), 0.0);
         let pa = include_str!("../../gpu/physics_a.wgsl");
         assert!(pa.contains("case 2u:{return 9.5;}") && pa.contains("case 3u:{return 5.95;} case 4u:{return 4.35;} case 5u:{return 2.7;}") && pa.contains("default:{return 1.95;}"));
         assert_eq!(ROAD_RATIOS, [9.5, 5.95, 4.35, 2.7, 1.95]);
-        assert_eq!(ROAD_UP, [7.103, 11.341, 15.513, 24.993]);
+        assert_eq!(ROAD_UP, [7.103, 11.341, 15.513, 27.933]);
         assert_eq!(ROAD_DOWN, [5.85, 9.34, 12.775, 20.58]);
+    }
+
+    /// Review M3 (5th unreachable on the GPU survived every test): the exact WGSL shift and engage
+    /// conditions are pinned and the host model of them reaches 5th (internal 6) and comes back.
+    #[test]
+    fn road_box_reaches_fifth_on_the_pinned_wgsl_conditions() {
+        let ra = include_str!("../../gpu/race_action.wgsl");
+        assert!(ra.contains("if (gear >= 2u && gear < teto && gear <= 5u && r.speed >= road_up(gear)) {"));
+        assert!(ra.contains("} else if (gear > 2u && r.speed < road_down(gear)) {"));
+        assert!(ra.contains("if (g < teto && g <= 5u && v >= road_up(g)) { g = g + 1u; }"));
+        assert!(ra.contains("if ((p.honest & HONEST_ROAD_GEARBOX) != 0u && gear == 2u && gear_in <= 1u) {"));
+        let mut g = 2u32;
+        for k in 0..2000 {
+            let v = k as f32 * 0.025; // 0 -> 50 m/s
+            let r = road_request(g, v, ROAD_CEILING);
+            g = (g as i32 + r) as u32;
+        }
+        assert_eq!(g, 6, "5th forward gear reached");
+        assert_eq!(road_request(6, 30.0, ROAD_CEILING), 0, "5th is the top");
+        assert_eq!(road_request(5, 27.0, ROAD_CEILING), 0, "4th holds to 100 km/h");
+        assert_eq!(road_request(5, 27.94, ROAD_CEILING), 1);
+        assert_eq!(road_request(6, 20.0, ROAD_CEILING), -1);
+        // F3: re-engaging forward matches the speed
+        assert_eq!(engage_gear(0.0, 6), 2);
+        assert_eq!(engage_gear(16.7, 6), 5, "60 km/h is above 3rd's upshift (15.5 m/s): 4th forward = internal 5");
+        assert_eq!(engage_gear(10.0, 6), 3);
+        assert_eq!(engage_gear(40.0, 6), 6);
+        assert_eq!(engage_gear(40.0, 4), 4, "ceiling holds");
     }
 
     #[test]
@@ -187,7 +234,7 @@ mod tests {
         assert!((100.0..110.0).contains(&red[3]), "{red:?}");
         assert!(red[4] > 130.0, "{red:?}");
         for k in 0..4 {
-            let up = speed_at(8500.0 * 0.85, ROAD_RATIOS[k]);
+            let up = speed_at(8500.0 * ROAD_UP_FRACTION[k], ROAD_RATIOS[k]);
             assert!((up - ROAD_UP[k]).abs() < 0.01, "up {k}: {up}");
             let down = 0.70 * speed_at(8500.0, ROAD_RATIOS[k]);
             assert!((down - ROAD_DOWN[k]).abs() < 0.01, "down {k}: {down}");

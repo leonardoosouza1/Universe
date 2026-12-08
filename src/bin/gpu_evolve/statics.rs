@@ -766,6 +766,7 @@ pub fn vision_flags() -> u32 {
         | (crate::honest_car::sense_wheel_slip() as u32) * universe::gpu::vision::FLAG_WHEEL_SLIP
         | (crate::honest_car::sense_steer_limit() as u32) * universe::gpu::vision::FLAG_STEER_LIMIT
         | (crate::idle::idle_on() as u32) * universe::gpu::vision::FLAG_IDLE
+        | (crate::drive::reverse_by_throttle() as u32) * universe::gpu::vision::FLAG_RBT
 }
 /// visao A2: `--reverse-shift-time S` (default 0.3 s): a change of direction passes
 /// through neutral (gear 1, no drive torque) for this long. Per scenario (thread-local).

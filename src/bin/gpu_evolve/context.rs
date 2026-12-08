@@ -1631,13 +1631,16 @@ impl GpuCtx {
                 // junto-fix R2: the forward gear the road box chose, against the host rule.
                 if crate::drive::gearbox_road() && alive {
                     let mut ge = g;
-                    if CAMBIO_MODO.load(Ordering::Relaxed) > 0 && g >= 2 {
+                    if g == 2 && ps.current_gear <= 1 {
+                        ge = crate::drive::engage_gear(speed, CAMBIO_TETO.load(Ordering::Relaxed)); // F3
+                    }
+                    if CAMBIO_MODO.load(Ordering::Relaxed) > 0 && ge >= 2 {
                         let cd = (states[i].shift_cooldown - dt).max(0.0);
                         if cd <= 0.0 {
                             let teto = CAMBIO_TETO.load(Ordering::Relaxed);
-                            let req = crate::drive::road_request(g, speed, teto);
+                            let req = crate::drive::road_request(ge, speed, teto);
                             if req != 0 {
-                                ge = (g as i32 + req).clamp(2, teto as i32) as u32;
+                                ge = (ge as i32 + req).clamp(2, teto as i32) as u32;
                             }
                         }
                     }
@@ -2001,7 +2004,7 @@ impl GpuCtx {
                     shadow_eq(t, i, "rbt_signed", u64::from(gb), u64::from(sp.to_bits()));
                     if r.gear == 0 {
                         let cap = 1.0 - mapped.slow_output[1].max(0.0) * 0.8;
-                        thr = (0.0 - sp).clamp(0.0, cap);
+                        thr = crate::drive::throttle(sp, 0, cap);
                     }
                 }
                 if !manual_reverse() {
@@ -2288,8 +2291,14 @@ impl GpuCtx {
                     continue;
                 }
                 let p = &states[i].phys;
-                let Some(s) = crate::idle::arc_of(&self.racing_line, p.pos[0], p.pos[2]) else { continue };
-                if self.idle[i].step(s, total, min_m, window) {
+                let retired = if crate::idle::mode_progress() {
+                    let Some(s) = crate::idle::arc_of(&self.racing_line, p.pos[0], p.pos[2]) else { continue };
+                    self.idle[i].step(s, total, min_m, window)
+                } else {
+                    // junto-fix F1: doing nothing = horizontal speed below 0.3 m/s.
+                    self.idle[i].step_still((p.vel[0] * p.vel[0] + p.vel[2] * p.vel[2]).sqrt(), window)
+                };
+                if retired {
                     states[i].life_left = 0.0;
                     self.idle_retired_total += 1;
                 }
@@ -3690,6 +3699,7 @@ impl GpuCtx {
                         p.current_gear,
                         sensed_box(&self.obstacles, i),
                         [p.wheels[0][1], p.wheels[2][1], p.wheels[4][1], p.wheels[6][1]],
+                        crate::drive::reverse_by_throttle().then_some(st.shift_target_rev == 1),
                     );
                     let mut row = row;
                     row[universe::gpu::vision::IDLE_SLOT] = idle_frac(&self.idle, i);
@@ -3724,6 +3734,7 @@ impl GpuCtx {
                         p.current_gear,
                         sensed_box(&self.obstacles, i),
                         [p.wheels[0][1], p.wheels[2][1], p.wheels[4][1], p.wheels[6][1]],
+                        crate::drive::reverse_by_throttle().then_some(st.shift_target_rev == 1),
                     );
                     let mut line = format!(
                         "{tick_idx},{i},{},{:.3},{:.3},{:.4},{},{},{:.3}",
@@ -4821,6 +4832,7 @@ impl GpuCtx {
                     mapped.command.brake
                 };
 
+                let gear_in = s.current_gear; // junto-fix F3
                 if manual_reverse() {
                     // visao --manual-reverse (host reference of race_action.wgsl): the
                     // brain's pedals and wheel, the reverse gear from its command.
@@ -4855,7 +4867,7 @@ impl GpuCtx {
                     };
                     if rbt && g == 0 {
                         let cap = 1.0 - mapped.slow_output[1].max(0.0) * 0.8;
-                        s.throttle = (0.0 - sp).clamp(0.0, cap);
+                        s.throttle = crate::drive::throttle(sp, 0, cap);
                     }
                     s.current_gear = g;
                     states[i].shift_timer_s = t;
@@ -4926,6 +4938,11 @@ impl GpuCtx {
                     if s.current_gear > 2 && speed_now < 3.0 {
                         s.current_gear -= 1;
                     }
+                }
+                // junto-fix F3 (race_action.wgsl, same rule): forward (re)engaged from neutral or
+                // reverse takes the gear of the speed under the road box.
+                if crate::drive::gearbox_road() && s.current_gear == 2 && gear_in <= 1 {
+                    s.current_gear = crate::drive::engage_gear(speed_now, CAMBIO_TETO.load(Ordering::Relaxed));
                 }
                 // ── D4: HIDDEN DAMAGE (see DANO_ESCALA in statics.rs) ─────────────
                 // Accumulates from high revs and walls; degrades throttle and steering. Applied

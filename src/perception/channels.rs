@@ -219,7 +219,8 @@ pub enum Channel {
     OnGrassOrWheelSlip = 73,
     /// |steer| atual clamped. [0, 127].
     SteerAbsOrStrain = 74,
-    /// Estagnação: stagnation_ticks / 64. [0, 127].
+    /// Estagnação: stagnation_ticks / 64. [0, 127]. junto-fix: with --idle-timeout it carries the
+    /// fraction of the idle window used (floor(127 f), the "doing nothing" clock).
     Estagnacao = 75,
 
     // ── Distância lateral esq/dir (perception.wgsl ch 76-77) ─────────────────

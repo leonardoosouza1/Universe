@@ -146,6 +146,7 @@ pub fn vision_row(
     gear: u32,
     bx: Option<[i32; 4]>,
     slips: [f32; 4],
+    shift_to_reverse: Option<bool>,
 ) -> [f32; universe::gpu::vision::VISION_STRIDE] {
     use universe::gpu::vision as v;
     let mut row = [0.0f32; v::VISION_STRIDE];
@@ -154,11 +155,7 @@ pub fn vision_row(
         *slot = distance_box(grid, size, cell_size_m, position, dir, v::ray_horizon(k), true, bx).0;
     }
     row[v::VLONG_SLOT] = velocity[0] * forward[0] + velocity[1] * forward[1];
-    row[v::DIR_SLOT] = match gear {
-        0 => 1.0,
-        1 => 0.5,
-        _ => 0.0,
-    };
+    row[v::DIR_SLOT] = v::dir_value(gear, shift_to_reverse);
     // junto-fix --sense-wheel-slip / --sense-steer-limit (race_sense.wgsl, same operations)
     row[v::WHEEL_SLIP_SLOT] = v::wheel_slip_value(slips);
     row[v::STEER_LIMIT_SLOT] = v::steer_limit_deg(velocity[0], velocity[1]);
@@ -244,7 +241,7 @@ mod tests {
             let z = 20.0 + (i % 50) as f32 * 5.1;
             let pos = [150.0, z]; // on the mirror axis x = 50 * 3 m
             let fwd = [0.0f32, if i % 2 == 0 { 1.0 } else { -1.0 }];
-            let row = vision_row(&grid, size, 3.0, pos, fwd, [0.0, 3.0], 2, None, [0.0; 4]);
+            let row = vision_row(&grid, size, 3.0, pos, fwd, [0.0, 3.0], 2, None, [0.0; 4], None);
             for k in 0..v::N_RAYS {
                 let d = distance(&grid, size, 3.0, pos, v::ray_dir(fwd[0], fwd[1], k), v::ray_horizon(k), true);
                 assert_eq!(row[k].to_bits(), d.to_bits());
@@ -259,7 +256,7 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 2000);
-        let r = vision_row(&grid, size, 3.0, [150.0, 150.0], [0.0, 1.0], [0.0, -2.5], 0, None, [0.0; 4]);
+        let r = vision_row(&grid, size, 3.0, [150.0, 150.0], [0.0, 1.0], [0.0, -2.5], 0, None, [0.0; 4], None);
         assert_eq!(r[v::VLONG_SLOT], -2.5);
         assert_eq!(r[v::DIR_SLOT], 1.0);
     }

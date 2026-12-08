@@ -539,7 +539,11 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         let vz = ph(i, p.off_vel + 2u);
         vision[vb + 22u] = nf(nf(vx * fx) + nf(vz * fz));
         let g = phys[i * p.phys_stride_words + p.off_gear];
-        vision[vb + 23u] = select(select(0.0, 0.5, g == 1u), 1.0, g == 0u);
+        var dir23 = select(select(0.0, 0.5, g == 1u), 1.0, g == 0u);
+        // junto-fix F5 --reverse-by-throttle: which way the shift goes (race_in carries the shift
+        // target in this mode; host `vision::dir_value`).
+        if ((p.vision_flags & 64u) != 0u && g == 1u) { dir23 = select(0.375, 0.625, race_in[i].rev_failures == 1u); }
+        vision[vb + 23u] = dir23;
     }
     // junto-fix --sense-wheel-slip / --sense-steer-limit (host `wall_probes::vision_row`,
     // `vision::wheel_slip_value` / `steer_limit_deg`, same operations).

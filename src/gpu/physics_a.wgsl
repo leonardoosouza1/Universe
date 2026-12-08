@@ -259,6 +259,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (is_stalled==0u && flag(c.config_flags,1u)) {
         let rr=current_rpm/c.max_rpm;
         var heat = rr * c.throttle * 15.0 * dt_safe;
+        // junto-fix F6 --heat-by-load (bit 18): the fraction of the engine's maximum torque it
+        // delivered last tick (drive torque at the wheels / (max torque x |ratio|)) instead of the
+        // pedal: a spinning wheel at the limiter (torque curve 0) no longer heats at full rate.
+        if (flag(c.config_flags, 18u)) {
+            let load = clamp(abs(c.drive_torque_out) / max(c.max_torque * tra, 1.0), 0.0, 1.0);
+            heat = rr * load * 15.0 * dt_safe;
+        }
         var cooling = (speed * 0.3 + 2.0) * dt_safe;
         if flag(c.config_flags,7u) {
             heat = heat * (c.max_torque / 620.0);

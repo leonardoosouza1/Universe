@@ -185,6 +185,33 @@ pub fn any_on() -> bool {
         || BRAKE_TORQUE.load(Ordering::Relaxed) > 0.0
         || engine_strain_on()
         || no_traction_control()
+        || implicit_wheels()
+        || heat_by_load()
+        || ENGINE_TORQUE_SCALE_SET.load(Ordering::Relaxed)
+}
+
+/// junto-fix F6/G1 `--engine-torque-scale X` (default 1.0; refused without `--honest-car`).
+pub static ENGINE_TORQUE_SCALE_SET: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub static ENGINE_TORQUE_SCALE: AtomicF32 = AtomicF32::new();
+pub fn engine_torque_scale() -> f32 {
+    if ENGINE_TORQUE_SCALE_SET.load(Ordering::Relaxed) { ENGINE_TORQUE_SCALE.load(Ordering::Relaxed) } else { 1.0 }
+}
+/// junto-fix F6 `--heat-by-load` (lead suggestion, off): engine heat ∝ delivered torque fraction x
+/// rpm instead of pedal x rpm (physics bit 18, physics_a.wgsl).
+pub static HEAT_BY_LOAD: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub fn heat_by_load() -> bool {
+    HEAT_BY_LOAD.load(Ordering::Relaxed)
+}
+
+/// junto-fix F4 `--implicit-wheels` (in `--honest-car`): physics bits 11 and 12. Root cause of the
+/// period-2 wheel oscillation below ~10 m/s at zero torque: the explicit wheel step multiplies a
+/// slip error by about dt * 15 mu load r^2 / (I v) per tick (~26 at 3.5 m/s, stable only below 2,
+/// i.e. above ~45 m/s), so the wheel speed flips every tick until the tyre force saturates (slip
+/// 1.0 at zero drive, rpm 800 <-> 8750). Bit 11 is the existing backward-Euler wheel solve; bit 12
+/// filters the traction-control gain (it only acts with traction control on).
+pub static IMPLICIT_WHEELS: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub fn implicit_wheels() -> bool {
+    IMPLICIT_WHEELS.load(Ordering::Relaxed)
 }
 
 /// junto-fix `--no-traction-control` (opt-in, owner decision pending): clears physics bit 4
@@ -232,6 +259,12 @@ pub fn apply_physics_bits(flags: &mut u32) {
     }
     if crate::drive::gearbox_road() {
         *flags |= ph::ROAD_GEARBOX_FLAG;
+    }
+    if implicit_wheels() {
+        *flags |= ph::STABLE_WHEEL_FLAGS;
+    }
+    if heat_by_load() {
+        *flags |= ph::HEAT_BY_LOAD_FLAG;
     }
 }
 

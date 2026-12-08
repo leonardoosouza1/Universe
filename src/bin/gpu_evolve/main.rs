@@ -3158,6 +3158,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     hc::BRAKE_TO_ZERO.store(true, Ordering::Relaxed);
                     hc::BRAKE_TORQUE.store(hc::DEFAULT_BRAKE_TORQUE_NM, Ordering::Relaxed);
                     hc::ENGINE_STRAIN.store(true, Ordering::Relaxed);
+                    hc::IMPLICIT_WHEELS.store(true, Ordering::Relaxed); // junto-fix F4
                     motor_head_mode = 1;
                     out_beta = 0.0;
                     steer_alpha = 1.0;
@@ -3212,6 +3213,17 @@ pub(crate) fn run(argv: Vec<String>) {
                     crate::idle::IDLE_MIN_SET.store(true, Ordering::Relaxed);
                     crate::idle::IDLE_MIN_PROGRESS_M.store(v, Ordering::Relaxed);
                 }
+                "--idle-mode" => {
+                    i += 1;
+                    match args.get(i).map(|s| s.as_str()) {
+                        Some("still") => crate::idle::IDLE_MODE_PROGRESS.store(false, Ordering::Relaxed),
+                        Some("progress") => crate::idle::IDLE_MODE_PROGRESS.store(true, Ordering::Relaxed),
+                        _ => {
+                            eprintln!("ERROR --idle-mode needs still|progress");
+                            crate::batch::exit(2);
+                        }
+                    }
+                }
                 "--end-when-all-dead" => {
                     crate::idle::END_WHEN_ALL_DEAD.store(true, Ordering::Relaxed);
                 }
@@ -3231,6 +3243,22 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 "--gearbox-road" => {
                     crate::drive::GEARBOX_ROAD.store(true, Ordering::Relaxed);
+                }
+                "--implicit-wheels" => {
+                    crate::honest_car::IMPLICIT_WHEELS.store(true, Ordering::Relaxed);
+                }
+                "--engine-torque-scale" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--engine-torque-scale", args.get(i));
+                    if !(v > 0.0 && v <= 2.0) {
+                        eprintln!("ERROR --engine-torque-scale must be in (0, 2]");
+                        crate::batch::exit(2);
+                    }
+                    crate::honest_car::ENGINE_TORQUE_SCALE_SET.store(true, Ordering::Relaxed);
+                    crate::honest_car::ENGINE_TORQUE_SCALE.store(v, Ordering::Relaxed);
+                }
+                "--heat-by-load" => {
+                    crate::honest_car::HEAT_BY_LOAD.store(true, Ordering::Relaxed);
                 }
                 "--brake-torque" => {
                     i += 1;
@@ -5577,6 +5605,10 @@ pub(crate) fn run(argv: Vec<String>) {
     universe::gpu::modular::set_mutation(mod_p, mod_sigma, mod_only_new);
     // junto-fix R1/R2 (owner decisions 12-08): resolved before every check that reads the
     // reverse mode or the gearbox.
+    if crate::honest_car::ENGINE_TORQUE_SCALE_SET.load(Ordering::Relaxed) && !crate::honest_car::UMBRELLA.load(Ordering::Relaxed) {
+        eprintln!("[ERROR] --engine-torque-scale needs --honest-car");
+        crate::batch::exit(2);
+    }
     if crate::drive::reverse_by_throttle() {
         if manual_reverse() {
             eprintln!("[ERROR] --reverse-by-throttle and --manual-reverse are two ways to ask for reverse; give one");
@@ -5649,10 +5681,6 @@ pub(crate) fn run(argv: Vec<String>) {
             Some("--pilot / --pilot-sensor (they drive the car instead of the brain)")
         } else if crate::honest_car::sense_steer_limit() && body_channels_on() {
             Some("--sense-steer-limit with body channels (both own ch124)")
-        } else if crate::idle::idle_on() && body_channels_on() {
-            Some("--idle-timeout with body channels (both own ch124)")
-        } else if crate::idle::idle_on() && crate::honest_car::sense_steer_limit() {
-            Some("--idle-timeout with --sense-steer-limit (both use ch124; the steering lock is a function of the speed already on ch65)")
         } else {
             None
         };
@@ -5731,9 +5759,11 @@ pub(crate) fn run(argv: Vec<String>) {
     }
     if crate::idle::idle_on() || crate::idle::end_when_all_dead() {
         println!(
-            "  [idle] timeout={} s ({} ticks) min_progress={} m (best-so-far centre-line progress; retired = life 0, sensed on ch124) end_when_all_dead={}",
+            "  [idle] timeout={} s ({} ticks) mode={} (still: speed < {} m/s; progress: best centre-line progress + {} m) retired = life 0, sensed on ch75; end_when_all_dead={}",
             crate::idle::IDLE_TIMEOUT_S.load(Ordering::Relaxed),
             if crate::idle::idle_on() { crate::idle::window_ticks() } else { 0 },
+            if crate::idle::mode_progress() { "progress" } else { "still" },
+            crate::idle::STILL_SPEED_MPS,
             crate::idle::min_progress_m(),
             crate::idle::end_when_all_dead()
         );
@@ -5742,12 +5772,15 @@ pub(crate) fn run(argv: Vec<String>) {
         use crate::honest_car as hc;
         if hc::any_on() || hc::sense_wheel_slip() || hc::sense_steer_limit() {
             println!(
-                "  [junto-fix] steering tyre frame power-conjugate (bit 10)={} held-wheel rest (bit 16)={} traction_control={} sense_wheel_slip (ch73)={} sense_steer_limit (ch124)={}",
+                "  [junto-fix] steering tyre frame power-conjugate (bit 10)={} held-wheel rest (bit 16)={} traction_control={} sense_wheel_slip (ch73)={} sense_steer_limit (ch124)={} implicit_wheels (bits 11,12)={} engine_torque_scale={} heat_by_load (bit 18)={}",
                 hc::honest_grip(),
                 hc::brake_to_zero(),
                 if hc::no_traction_control() { "off" } else { "body default" },
                 hc::sense_wheel_slip(),
-                hc::sense_steer_limit()
+                hc::sense_steer_limit(),
+                hc::implicit_wheels(),
+                hc::engine_torque_scale(),
+                hc::heat_by_load()
             );
         }
     }
@@ -9513,7 +9546,9 @@ pub(crate) fn run(argv: Vec<String>) {
             let sd = (f.iter().map(|v| (v - m).powi(2)).sum::<f64>() / f.len() as f64).sqrt();
             let distintos = {
                 let mut u = f.clone();
-                u.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+                // junto-fix F5: relative tolerance (an absolute 0.5 merged every multitrack score, which is
+                // in laps, about 0.005): values within 1e-9 of each other, relatively, are one value.
+                u.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300));
                 u.len()
             };
             println!(

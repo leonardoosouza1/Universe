@@ -166,8 +166,8 @@ pub const INPUT_PRESETS: &[(&str, &[u16])] = &[
     ("wheel-slip", &[73]),
     // junto-fix (needs --sense-steer-limit): current steering lock / 35 deg (124)
     ("steer-limit", &[124]),
-    // junto-fix #317 (needs --idle-timeout): fraction of the stuck-clock window used (124)
-    ("idle", &[124]),
+    // junto-fix #317 (needs --idle-timeout): fraction of the stuck-clock window used (75)
+    ("idle", &[75]),
 ];
 
 /// Parses `--mod-inputs`: presets above, family names from `CHANNEL_FAMILIES`,

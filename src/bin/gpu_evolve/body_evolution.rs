@@ -18,6 +18,12 @@ pub fn at_birth(
         genome.organs.express(&mut state);
         state.config_flags |= 1 << 7;
     }
+    // junto-fix F6/G1 `--engine-torque-scale X` (owner 12-08: about 40 % with the road box): a
+    // weaker engine, same torque curve. Unset = the body's torque (bit-identical).
+    let k = crate::honest_car::engine_torque_scale();
+    if k != 1.0 {
+        state.max_torque *= k;
+    }
     state
 }
 

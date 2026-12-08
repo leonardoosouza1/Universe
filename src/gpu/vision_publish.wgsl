@@ -58,7 +58,9 @@ fn vision_publish(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (manual) {
         let dir = vision[b + 23u];
-        set_channel(i, 89u, select(select(0, 64, dir > 0.25), 127, dir > 0.75));
+        // junto-fix F5: 96 / 32 = shifting toward reverse / forward (only --reverse-by-throttle
+        // writes 0.625 / 0.375; --manual-reverse's 0.5 keeps 64). vision.rs `dir_code`.
+        set_channel(i, 89u, select(select(select(select(0, 32, dir > 0.25), 64, dir > 0.45), 96, dir > 0.55), 127, dir > 0.75));
         set_channel(i, 91u, clamp(i32(floor(vision[b + 22u] * 4.0 + 0.5)), -127, 127));
     }
     // junto-fix --sense-wheel-slip: max |wheel slip ratio| (vision.rs `wheel_slip_code`).
@@ -69,8 +71,8 @@ fn vision_publish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((p.flags & 16u) != 0u) {
         set_channel(i, 124u, clamp(i32(floor(vision[b + 25u] * 3.6285715)), 0, 127));
     }
-    // junto-fix #317 --idle-timeout: fraction of the idle window used (vision.rs `idle_code`).
+    // junto-fix #317 --idle-timeout: fraction of the idle window used, ch75 (vision.rs `idle_code`).
     if ((p.flags & 32u) != 0u) {
-        set_channel(i, 124u, clamp(i32(floor(vision[b + 26u] * 127.0)), 0, 127));
+        set_channel(i, 75u, clamp(i32(floor(vision[b + 26u] * 127.0)), 0, 127));
     }
 }

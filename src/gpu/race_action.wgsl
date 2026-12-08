@@ -132,7 +132,15 @@ const HONEST_ROAD_GEARBOX: u32 = 32u;    // junto-fix R2: speed-based five-gear 
 // junto-fix R2 upshift (85 % of the gear's redline speed) and downshift (70 % of the lower
 // gear's redline speed) speeds, m/s, of internal gear g (host `drive::ROAD_UP`/`ROAD_DOWN`).
 fn road_up(g: u32) -> f32 {
-    switch g { case 2u: {return 7.103;} case 3u: {return 11.341;} case 4u: {return 15.513;} default: {return 24.993;} }
+    switch g { case 2u: {return 7.103;} case 3u: {return 11.341;} case 4u: {return 15.513;} default: {return 27.933;} }
+}
+// junto-fix F3: the forward gear that matches `v` when forward (re)engages from neutral or reverse.
+fn road_engage(v: f32, teto: u32) -> u32 {
+    var g = 2u;
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        if (g < teto && g <= 5u && v >= road_up(g)) { g = g + 1u; }
+    }
+    return g;
 }
 fn road_down(g: u32) -> f32 {
     switch g { case 3u: {return 5.85;} case 4u: {return 9.34;} case 5u: {return 12.775;} default: {return 20.58;} }
@@ -342,6 +350,7 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let pb = i * p.phys_stride_words;
     var gear = phys_in[pb + p.off_gear];
+    let gear_in = gear;
 
     // gputick S4: the life loop ran on the GPU (`race_body.wgsl` `race_life`) just before
     // this pass. bit0: !(life_left <= 0) (mapping gate); bit1: life_left > 0 (D4 gate).
@@ -432,7 +441,8 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (gear <= 1u) { gear = 2u; }
                     if (gear > 2u && r.speed < 3.0) { gear = gear - 1u; }
                 }
-                if (gear == 0u) { thr = rclamp(p.hip_zero - sp, 0.0, throttle_cap); }
+                // F5: rmax first drops a NaN like the forward path (host `drive::throttle`).
+                if (gear == 0u) { thr = rclamp(rmax(p.hip_zero - sp, 0.0), 0.0, throttle_cap); }
             } else if (timer > 0.0) {
                 timer = rmax(timer - p.dt, 0.0);
                 if (timer <= 0.0) { gear = select(2u, 0u, shift_to == 1u); } else { gear = 1u; }
@@ -474,6 +484,10 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             brake = m_brake;
             if (gear <= 1u) { gear = 2u; }
             if (gear > 2u && r.speed < 3.0) { gear = gear - 1u; }
+        }
+        // junto-fix F3: forward (re)engaged from neutral or reverse takes the gear of the speed.
+        if ((p.honest & HONEST_ROAD_GEARBOX) != 0u && gear == 2u && gear_in <= 1u) {
+            gear = road_engage(r.speed, p.gear_ceiling);
         }
         // ── D4 hidden damage ──
         if (p.damage_scale > 0.0 && life_pos && (p.honest & HONEST_NO_DAMAGE) == 0u) {

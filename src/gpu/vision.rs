@@ -65,12 +65,13 @@ pub const WHEEL_SLIP_SLOT: usize = 24;
 /// junto-fix `--sense-steer-limit`: current steering lock in degrees (12..=35).
 pub const STEER_LIMIT_SLOT: usize = 25;
 /// junto-fix #317 `--idle-timeout`: fraction of the idle window used (host value, written
-/// into the buffer by the host on every tick).
+/// into the buffer by the host on every tick), published on ch75.
 pub const IDLE_SLOT: usize = 26;
 /// Last slot written by any flag (the compare loop runs 0..=LAST_SLOT).
 pub const LAST_SLOT: usize = IDLE_SLOT;
-/// Wave channel of the idle clock (shared with `--sense-steer-limit`: refused together).
-pub const IDLE_CH: usize = 124;
+/// Wave channel of the idle clock (junto-fix F2: ch75, whose stagnation signal 'ticks below
+/// 1.5 m/s, saturating at 1 s' the still clock supersedes; ch124 stays with the steering lock).
+pub const IDLE_CH: usize = 75;
 /// Wave channel of the wheel slip (replaces on_grass, constant 0 on walled race tracks).
 pub const WHEEL_SLIP_CH: usize = 73;
 /// Wave channel of the steering lock (replaces the is_spinning flag).
@@ -128,8 +129,10 @@ pub const FLAG_OBSTACLES: u32 = 4;
 pub const FLAG_WHEEL_SLIP: u32 = 8;
 /// junto-fix `--sense-steer-limit` (slot 25 → ch124).
 pub const FLAG_STEER_LIMIT: u32 = 16;
-/// junto-fix #317 `--idle-timeout` (slot 26 → ch124).
+/// junto-fix #317 `--idle-timeout` (slot 26 → ch75).
 pub const FLAG_IDLE: u32 = 32;
+/// junto-fix F5 `--reverse-by-throttle`: ch89 also tells which way a shift is going.
+pub const FLAG_RBT: u32 = 64;
 /// Bits that need the 22 DDA rays (fan or manual reverse).
 pub const FLAGS_RAYS: u32 = FLAG_FAN | FLAG_MANUAL_REVERSE;
 
@@ -224,14 +227,32 @@ pub fn speed_code(v_long: f32) -> i32 {
     ((v_long * 4.0 + 0.5).floor() as i32).clamp(-127, 127)
 }
 
-/// Direction code of ch89: 127 reverse, 64 shifting, 0 forward.
+/// Direction code of ch89: 127 reverse, 64 shifting, 0 forward. junto-fix F5 (under
+/// `--reverse-by-throttle` the slot carries 0.625 / 0.375 while shifting): 96 = shifting toward
+/// reverse, 32 = shifting toward forward; `--manual-reverse` (0.5) keeps 64.
 pub fn dir_code(dir: f32) -> i32 {
     if dir > 0.75 {
         127
-    } else if dir > 0.25 {
+    } else if dir > 0.55 {
+        96
+    } else if dir > 0.45 {
         64
+    } else if dir > 0.25 {
+        32
     } else {
         0
+    }
+}
+
+/// junto-fix F5: direction slot value of `gear` (0 reverse, 1 neutral, >= 2 forward);
+/// `shift_to_reverse` = Some(target) under `--reverse-by-throttle`.
+pub fn dir_value(gear: u32, shift_to_reverse: Option<bool>) -> f32 {
+    match (gear, shift_to_reverse) {
+        (0, _) => 1.0,
+        (1, Some(true)) => 0.625,
+        (1, Some(false)) => 0.375,
+        (1, None) => 0.5,
+        _ => 0.0,
     }
 }
 
@@ -527,6 +548,19 @@ mod junto_fix_sense_tests {
         assert_eq!(steer_limit_code(35.0), 127);
         assert_eq!(steer_limit_code(12.0), 43);
         assert_eq!(steer_limit_code(31.0), 112);
+    }
+
+    #[test]
+    fn ch89_tells_the_shift_direction_under_reverse_by_throttle_only() {
+        assert_eq!(dir_code(dir_value(0, None)), 127);
+        assert_eq!(dir_code(dir_value(1, None)), 64, "--manual-reverse unchanged");
+        assert_eq!(dir_code(dir_value(1, Some(true))), 96);
+        assert_eq!(dir_code(dir_value(1, Some(false))), 32);
+        assert_eq!(dir_code(dir_value(4, Some(true))), 0);
+        let p = include_str!("vision_publish.wgsl");
+        assert!(p.contains("select(select(select(select(0, 32, dir > 0.25), 64, dir > 0.45), 96, dir > 0.55), 127, dir > 0.75)"));
+        let s = include_str!("race_sense.wgsl");
+        assert!(s.contains("dir23 = select(0.375, 0.625, race_in[i].rev_failures == 1u);"));
     }
 
     #[test]
