@@ -210,6 +210,9 @@ pub struct DrivingDiagnostics {
     slow_captured: std::cell::Cell<bool>,
     /// Layers of the modular state copied into this sample: `(kind, width, offset)`.
     modular_captured: std::cell::RefCell<Option<Vec<(&'static str, usize, usize)>>>,
+    /// visor-junto: `Some(slot)` under `--manual-reverse`: the host intent slot holding the
+    /// reverse command; the sample then carries `body.manual_reverse` (absent otherwise).
+    pub manual_reverse_intent: Option<usize>,
 }
 
 impl DrivingDiagnostics {
@@ -357,6 +360,7 @@ impl DrivingDiagnostics {
             service_events: Vec::new(),
             slow_captured: std::cell::Cell::new(false),
             modular_captured: std::cell::RefCell::new(None),
+            manual_reverse_intent: None,
         })
     }
 
@@ -424,6 +428,12 @@ impl DrivingDiagnostics {
             sample["body"]["engine_off"] = json!(p.is_stalled != 0);
             sample["body"]["starter_progress_s"] = json!(p.starter_timer);
             sample["body"]["shift_remaining_s"] = json!(p.shift_timer);
+            if let Some(slot) = self.manual_reverse_intent {
+                // visor-junto: the 4th command (reverse) and the direction state the race
+                // kernel keeps for it (timer through neutral, target 1 = reverse).
+                sample["body"]["manual_reverse"] = json!({"command": raw[i][slot], "intent_slot": slot,
+                    "shift_timer_s": states[i].shift_timer_s, "shift_target": states[i].shift_target_rev});
+            }
             sample["body"]["starter_requested"] = json!(powertrain.then_some(raw[i][9] > 0.5));
             sample["body"]["starter_authorized"] = json!(powertrain.then_some(p._pad_wind == 1.0));
             sample["body"]["starter_paid_this_tick_j"] =

@@ -296,6 +296,12 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
     let mut matched_positions = 0usize;
     let mut last_tick: Option<u64> = None;
     let mut periphery_copies_centre = true;
+    // visor-junto follow-up: the 4th command (reverse) per sample, see `reverse_payload`.
+    let rev_slot = replay_meta["manual_reverse_rule"]["intent_slot"]
+        .as_u64()
+        .unwrap_or(5) as usize;
+    let mut rev_rows: Vec<Value> = Vec::new();
+    let mut rev_recorded = false;
     for (line_no, line) in reader.lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
@@ -384,6 +390,26 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
             stage_raw[k].push(parsed);
         }
         let body = &row["body"];
+        {
+            let mr = &body["manual_reverse"];
+            rev_recorded |= mr.is_object();
+            let (command, exact) = match mr["command"].as_f64() {
+                Some(c) => (Some(c), true),
+                None => (
+                    row["stages"]["final_intent"]
+                        .get(rev_slot)
+                        .and_then(Value::as_f64),
+                    false,
+                ),
+            };
+            rev_rows.push(json!([
+                command,
+                mr["shift_timer_s"],
+                mr["shift_target"],
+                body["rpm_fraction"],
+                exact
+            ]));
+        }
         let trace = &body["motor_trace"];
         let pose = &row["sensor_pose"];
         let mut packed_trace = if trace.is_object() {
@@ -460,6 +486,27 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
         }
         brain["net_samples"] = net_samples.pack(&brain["net"], &mut blob);
     }
+    // visor-junto follow-up: the reverse command (4th brain output under --manual-reverse).
+    let reverse_on = rev_recorded
+        || replay_meta["manual_reverse_rule"].is_object()
+        || replay_meta["vision_channels"]["manual_reverse"].as_bool() == Some(true);
+    let reverse = if reverse_on {
+        let genome = brain["genome"].as_str().and_then(|name| {
+            dir.join(name)
+                .to_str()
+                .and_then(crate::gpu::genome_io::load_genome)
+        });
+        reverse_payload(
+            &mut brain,
+            genome.as_ref(),
+            rev_slot,
+            &rev_rows,
+            rev_recorded,
+            replay_meta,
+        )
+    } else {
+        Value::Null
+    };
     // visor-junto: channels the run's flags re-purposed. The vision flags are read from the
     // replay metadata (`vision_channels`); `--engine-strain` from `honest_car`, or, for
     // recordings made before that key existed, detected: ch70 then carries the damage, so
@@ -501,7 +548,7 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
         "sample_every": pick("sample_every"), "motor_head": pick("motor_head"),
         "retina_encoding": pick("retina_encoding"), "diagnostics_meta_present": !diag_meta.is_null(),
     });
-    Ok(json!({
+    let mut out = json!({
         "version": 1,
         "source": path.file_name().and_then(|n| n.to_str()).unwrap_or("observation"),
         "being": being, "generation": generation, "samples": n,
@@ -513,7 +560,50 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
         "brain": brain,
         "contacts": read_contacts(dir, being, generation),
         "blob": base64(&blob), "blob_bytes": blob.len(),
-    }))
+    });
+    // only for runs with --manual-reverse, so every other page keeps its bytes
+    if !reverse.is_null() {
+        out["reverse"] = reverse;
+    }
+    Ok(out)
+}
+
+/// visor-junto follow-up: page data for the 4th command under `--manual-reverse` (the
+/// reverse request, `race_action.wgsl` `raw_rev`). Rows: `[command, shift timer s, shift
+/// target (1 = reverse), rpm fraction, exact]`; `exact` is false when the command is read
+/// from the 8-bit quantised `final_intent` stage of a recording made before
+/// `body.manual_reverse` existed. Also gives the drawn network its 4th output: the old
+/// brain's layer-2 neuron `slot`, or the modular brain's reverse motor row.
+fn reverse_payload(
+    brain: &mut Value,
+    genome: Option<&crate::gpu::evolution::Genome>,
+    slot: usize,
+    rows: &[Value],
+    exact: bool,
+    replay_meta: &Value,
+) -> Value {
+    let rule = &replay_meta["manual_reverse_rule"];
+    if brain["net"].is_object() {
+        match genome.and_then(|g| g.modular.as_ref()) {
+            Some(m) => {
+                if let Some(rev) = &m.rev {
+                    brain["net"]["rev"] = json!(network::f32_b64(rev));
+                }
+            }
+            None if genome.is_some() && slot < 48 => brain["net"]["rev_l2"] = json!(slot),
+            None => {}
+        }
+        if brain["net"]["rev"].is_string() || brain["net"]["rev_l2"].is_number() {
+            brain["net_samples"]["rev_fin"] =
+                json!(rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>());
+        }
+    }
+    json!({
+        "slot": slot,
+        "exact": exact,
+        "rule": if rule.is_object() { rule.clone() } else { Value::Null },
+        "rows": rows,
+    })
 }
 
 #[cfg(test)]
@@ -582,6 +672,24 @@ mod tests {
         assert_eq!(scale, 2.0);
         assert_eq!(q, vec![0, -127, 64, 127]);
         assert_eq!(quantise(&[0.0, 0.0]), (0.0, vec![0, 0]));
+    }
+
+    #[test]
+    fn reverse_payload_names_the_old_brain_neuron_and_ships_the_commands() {
+        let genome = crate::gpu::evolution::Genome::random(7);
+        let mut brain = json!({"net": {"kind": "native"}, "net_samples": {}});
+        let rows = vec![json!([0.62, 0.0, 0, 0.3, true]), json!([null, 0.1, 1, 0.2, false])];
+        let meta = json!({"manual_reverse_rule": {"engage_above": 0.5}});
+        let out = reverse_payload(&mut brain, Some(&genome), 5, &rows, true, &meta);
+        assert_eq!(brain["net"]["rev_l2"], 5);
+        assert_eq!(brain["net_samples"]["rev_fin"], json!([0.62, null]));
+        assert_eq!(out["rule"]["engage_above"], 0.5);
+        assert_eq!(out["rows"].as_array().unwrap().len(), 2);
+        // without a genome the network gets no 4th output, the panel data stays
+        let mut bare = json!({"net": {"kind": "native"}, "net_samples": {}});
+        let out = reverse_payload(&mut bare, None, 5, &rows, false, &json!({}));
+        assert!(bare["net"]["rev_l2"].is_null() && bare["net_samples"]["rev_fin"].is_null());
+        assert!(out["rule"].is_null());
     }
 
     #[test]

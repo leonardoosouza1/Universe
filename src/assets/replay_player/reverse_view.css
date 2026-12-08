@@ -1,0 +1,11 @@
+/* visor-junto follow-up: the reverse request (4th command), only on --manual-reverse pages. */
+.rev-chain{margin-top:6px;border-top:1px dashed #3d5570;padding-top:6px}
+.rev-row strong{color:#ffd28a}
+.rev-row output{font-weight:700;color:#fff}
+.rev-reason{color:#ffcf8a!important;font-weight:650}
+.rev-words{color:#a9d4ff!important}
+.rev-section .rev-big{margin:2px 0 4px;font-size:17px;font-weight:700;color:#ffd28a;font-variant-numeric:tabular-nums}
+.rev-section{padding:14px 0 12px;border-bottom:1px solid var(--line)}
+.rev-section h2{margin:0 0 8px;font-size:11px;font-weight:760;letter-spacing:.1em;text-transform:uppercase;color:#fff}
+.rev-section .tv-line{margin:3px 0;color:#d4e0ec;font-size:12px;line-height:1.4}
+.rev-section .tv-line.dim{color:#9fb2c6}

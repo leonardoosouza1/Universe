@@ -13,6 +13,8 @@ mod diagnostics;
 mod native;
 #[path = "player_observation.rs"]
 mod observation;
+#[path = "player_reverse.rs"]
+mod reverse;
 #[path = "player_track.rs"]
 mod track;
 
@@ -550,17 +552,44 @@ fn inject_observation(mut html: String, observation: &Value, beings: usize) -> i
     let at = html
         .rfind("</body>")
         .ok_or_else(|| invalid("player template has no </body>"))?;
-    let panel = format!(
+    // visor-junto follow-up: runs with --manual-reverse get the 4th command (patched network
+    // copies, text and the reverse panel); every other page keeps its bytes.
+    let reverse_on = observation["reverse"].is_object();
+    let (model_js, net_js) = if reverse_on {
+        reverse::network_scripts()?
+    } else {
+        (
+            include_str!("../assets/replay_player/brain_net_model.js").to_string(),
+            include_str!("../assets/replay_player/brain_net.js").to_string(),
+        )
+    };
+    let text_js = if reverse_on {
+        format!(
+            "{}</script><script>{}",
+            include_str!("../assets/replay_player/observation_text_pt.js"),
+            include_str!("../assets/replay_player/reverse_text_pt.js")
+        )
+    } else {
+        include_str!("../assets/replay_player/observation_text_pt.js").to_string()
+    };
+    let mut panel = format!(
         "<style>{}</style><script>window.REPLAY_OBSERVATION={};</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script><script>{}</script>",
         include_str!("../assets/replay_player/observation.css"),
         script_json(observation),
-        include_str!("../assets/replay_player/observation_text_pt.js"),
+        text_js,
         include_str!("../assets/replay_player/observation_codec.js"),
-        include_str!("../assets/replay_player/brain_net_model.js"),
-        include_str!("../assets/replay_player/brain_net.js"),
+        model_js,
+        net_js,
         include_str!("../assets/replay_player/observation.js"),
         include_str!("../assets/replay_player/brain3d_observed.js"),
     );
+    if reverse_on {
+        panel.push_str(&format!(
+            "<style>{}</style><script>{}</script>",
+            include_str!("../assets/replay_player/reverse_view.css"),
+            include_str!("../assets/replay_player/reverse_view.js")
+        ));
+    }
     html.insert_str(at, &panel);
     Ok(html)
 }

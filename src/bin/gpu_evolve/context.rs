@@ -5270,7 +5270,11 @@ impl GpuCtx {
                 return false;
             }
         }
+        // visor-junto: the reverse command's slot in the host intents (the modular brain's
+        // out[3] is copied there too, see the intents readback above).
+        let manual_rev_intent = manual_reverse().then_some(MANUAL_REVERSE_INTENT);
         if let Some(diagnostics) = self.driving_diagnostics.as_mut() {
+            diagnostics.manual_reverse_intent = manual_rev_intent;
             if let Err(error) = diagnostics.after_physics(
                 tick_idx,
                 states,

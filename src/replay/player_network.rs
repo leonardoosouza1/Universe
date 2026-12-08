@@ -21,7 +21,7 @@ const L1: usize = 96;
 const L2: usize = 48;
 const WAVE: usize = 192;
 
-fn f32_b64(values: &[f32]) -> String {
+pub(super) fn f32_b64(values: &[f32]) -> String {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     base64(&bytes)
 }

@@ -6591,6 +6591,26 @@ pub(crate) fn run(argv: Vec<String>) {
                     "manual_reverse": manual_reverse(),
                 });
             }
+            // visor-junto follow-up: the reverse and gearbox rules the page explains (only
+            // with --manual-reverse, so every other run keeps its metadata bytes).
+            if manual_reverse() {
+                let mode = CAMBIO_MODO.load(Ordering::Relaxed);
+                metadata["manual_reverse_rule"] = serde_json::json!({
+                    "intent_slot": MANUAL_REVERSE_INTENT,
+                    "modular_output": 3,
+                    "engage_above": MANUAL_REVERSE_ENGAGE,
+                    "release_below": MANUAL_REVERSE_RELEASE,
+                    "speed_below_mps": MANUAL_REVERSE_ENGAGE_SPEED,
+                    "shift_time_s": reverse_shift_time(),
+                    "gear_codes": "0 = reverse, 1 = neutral, 2.. = forward (2 = first)",
+                    "gearbox": {
+                        "mode": match mode { 0 => "locked", 1 => "auto", _ => "neural" },
+                        "ceiling_code": CAMBIO_TETO.load(Ordering::Relaxed),
+                        "up_above_rpm_fraction": 0.85,
+                        "down_below_rpm_fraction": 0.30,
+                    },
+                });
+            }
             // visor-junto: the honest-car chain as configured (only when one of its switches
             // is on), so the page labels the command chain with what really ran.
             if crate::honest_car::any_on() {
