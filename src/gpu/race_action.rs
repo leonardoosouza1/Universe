@@ -737,7 +737,8 @@ pub struct SenseParams {
     pub continuous: u32,
     pub zero_bits: u32,
     pub g_mu_bits: u32,
-    /// visao: bit0 forward fan, bit1 manual-reverse senses (`gpu::vision`); 0 = off.
+    /// visao: bit0 forward fan, bit1 manual-reverse senses (`gpu::vision`), bit2 obstacle
+    /// boxes (step B); 0 = off.
     pub vision_flags: u32,
     pub cell_size: f32,
     pub half_width: f32,
@@ -796,6 +797,9 @@ pub struct SenseBindings<'a> {
     /// visao: per-car vision rows (`gpu::vision::VisionGpu::buf_vision`), or `None`
     /// (a small internal buffer is bound; nothing writes it while `vision_flags == 0`).
     pub vision: Option<&'a wgpu::Buffer>,
+    /// visao step B: per-car obstacle boxes (`PhysicsGpu::obstacle_buffer`), or `None`
+    /// (a zero buffer is bound; nothing reads it while `vision_flags & 4 == 0`).
+    pub obst: Option<&'a wgpu::Buffer>,
 }
 
 pub struct RaceSenseGpu {
@@ -832,6 +836,7 @@ impl RaceSenseGpu {
         for b in 6..=11u32 {
             entries.push(storage_entry(b, false));
         }
+        entries.push(storage_entry(12, true));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("race-sense-layout"),
             entries: &entries,
@@ -925,6 +930,7 @@ impl RaceSenseGpu {
 
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, n: usize, b: &SenseBindings<'_>) {
         let vision = b.vision.unwrap_or(&self.buf_vision_none).clone();
+        let obst = b.obst.unwrap_or(&self.buf_vision_none).clone();
         let key = vec![
             b.phys.clone(),
             b.grid.clone(),
@@ -935,6 +941,7 @@ impl RaceSenseGpu {
             b.poses_percept.clone(),
             self.buf_line.clone(),
             vision.clone(),
+            obst.clone(),
         ];
         if !matches!(&self.group, Some((k, _)) if *k == key) {
             fn e(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -959,6 +966,7 @@ impl RaceSenseGpu {
                     e(9, b.poses_percept),
                     e(10, &self.buf_out),
                     e(11, &vision),
+                    e(12, &obst),
                 ],
             });
             self.group = Some((key, group));

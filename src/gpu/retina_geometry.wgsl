@@ -13,6 +13,7 @@ fn geometry_ground_voxel(wx: f32, wz: f32) -> u32 {
     let x = geometry_cell_index(wx);
     let z = geometry_cell_index(wz);
     let n = i32(params.grid_size);
+    if (obst_cell(x, z)) { return 2u; } // visao step B: obstacle box = wall
     if (x >= 0 && z >= 0 && x < n && z < n) {
         return grid[u32(z * n + x)];
     }

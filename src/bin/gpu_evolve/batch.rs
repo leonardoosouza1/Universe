@@ -25,6 +25,8 @@ pub const PER_SCENARIO: &[&str] = &[
     "--width",
     "--tracks-per-gen",
     "--track-held-out",
+    // visao step B: each scenario may draw its own obstacle schedule.
+    "--obstacle-seed",
 ];
 
 /// Test-only per-scenario flags, accepted only when `shared:` carries `--batch-test-hooks`
@@ -216,7 +218,7 @@ fn parse(text: &str) -> Result<(Vec<String>, Vec<(String, Vec<String>)>), String
         if REFUSED.contains(&a.as_str()) {
             return Err(format!("`{a}` is not supported in a batch (process-wide side effects or test-only)"));
         }
-        if PER_SCENARIO.contains(&a.as_str()) && a != "--width" && a != "--tracks-per-gen" && a != "--track-held-out" {
+        if PER_SCENARIO.contains(&a.as_str()) && a != "--width" && a != "--tracks-per-gen" && a != "--track-held-out" && a != "--obstacle-seed" {
             return Err(format!("`{a}` belongs on the scenario lines, not in `shared:`"));
         }
     }

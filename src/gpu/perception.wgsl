@@ -111,7 +111,7 @@ struct Params {
     // this same `buf_params`.
     body_on:    f32,
     _pad0:      f32,
-    _pad1:      f32,
+    _pad1:      f32,  // visao step B: 1.0 = obstacle boxes (binding 8) are walls
     _pad2:      f32,
 }
 
@@ -167,6 +167,10 @@ struct Pose {
 // lê exatamente os hardcodes de hoje.
 const N_SENSOR_GENES: u32 = 6u;
 @group(0) @binding(7) var<storage, read> sensors: array<f32>;
+// visao step B: per-car obstacle box (cx0, cz0, cx1, cz1) grid cells, inclusive; read
+// only when `params._pad1 > 0.5`. Every grid sampler below sees a box cell as wall (2).
+@group(0) @binding(8) var<storage, read> obst_boxes: array<vec4<i32>>;
+var<private> obst_being: u32 = 0u;
 
 // ─── Constantes ────────────────────────────────────────────────────────────────
 
@@ -204,6 +208,10 @@ fn voxel_at(wx: f32, wz: f32) -> u32 {
     let x = i32(round(wx / params.cell_size));
     let y = i32(round(wz / params.cell_size));
     let n = i32(params.grid_size);
+    if params._pad1 > 0.5 {
+        let b = obst_boxes[obst_being];
+        if x >= b.x && x <= b.z && y >= b.y && y <= b.w { return 2u; } // visao step B
+    }
     if x >= 0 && x < n && y >= 0 && y < n {
         return grid[u32(y * n + x)];
     }
@@ -339,6 +347,7 @@ fn main(
 ) {
     let being = wgid.x;
     if being >= params.n_beings { return; }
+    obst_being = being;
 
     let tid = lid.x;
     let p = poses[being];

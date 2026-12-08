@@ -111,7 +111,7 @@ struct WorldParams {
     grid_size: u32,
     n_beings:  u32,
     cell_size: f32,
-    _pad:      f32,
+    _pad:      f32,  // visao step B: 1.0 = per-car obstacle boxes (binding 7) collide
     // D5: climate mirror (uniform layout; c does not consume it).
     clima_mu:   f32,
     vento_x:    f32,
@@ -126,6 +126,8 @@ struct WorldParams {
 @group(0) @binding(4) var<storage, read>       mid:     array<MidState>;
 @group(0) @binding(5) var<storage, read>       mid2:    array<MidState2>;
 @group(0) @binding(6) var<storage, read_write> output:  array<CarOutput>;
+// visao step B: per-car obstacle box (cx0, cz0, cx1, cz1) grid cells, inclusive.
+@group(0) @binding(7) var<storage, read>       obst_boxes: array<vec4<i32>>;
 
 const RHO_AR:       f32 = 1.225;
 const FRONTAL_AREA: f32 = 2.2;
@@ -138,6 +140,16 @@ fn voxel_at(wx: f32, wz: f32) -> u32 {
     let n = i32(params.grid_size);
     if (x>=0 && x<n && z>=0 && z<n) { return grid[u32(z*n+x)]; }
     return 2u;
+}
+
+// visao step B: the probe point lies in this car's obstacle box (same cell rounding as
+// `voxel_at`). Never true while `params._pad` is 0.
+fn in_box(being: u32, wx: f32, wz: f32) -> bool {
+    if (params._pad < 0.5) { return false; }
+    let x = i32(cell_round(wx / params.cell_size));
+    let z = i32(cell_round(wz / params.cell_size));
+    let b = obst_boxes[being];
+    return x >= b.x && x <= b.z && z >= b.y && z <= b.w;
 }
 
 fn height_at(wx: f32, wz: f32) -> f32 {
@@ -192,8 +204,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p3 = c.pos - rgt * htw;
 
     // Probe 0
-    if (voxel_at(p0.x, p0.z) == 2u) {
-        if (contact_diag) { contact_mask |= 1u; }
+    let box0 = in_box(being, p0.x, p0.z);
+    if (voxel_at(p0.x, p0.z) == 2u || box0) {
+        if (contact_diag) { contact_mask |= 1u; if (box0) { contact_mask |= 16u; } }
         let pd = nor0(p0 - c.pos);
         let vi = dot(vel_col, pd);
         if (vi > 0.0) {
@@ -206,8 +219,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     // Probe 1
-    if (voxel_at(p1.x, p1.z) == 2u) {
-        if (contact_diag) { contact_mask |= 2u; }
+    let box1 = in_box(being, p1.x, p1.z);
+    if (voxel_at(p1.x, p1.z) == 2u || box1) {
+        if (contact_diag) { contact_mask |= 2u; if (box1) { contact_mask |= 16u; } }
         let pd = nor0(p1 - c.pos);
         let vi = dot(vel_col, pd);
         if (vi > 0.0) {
@@ -220,8 +234,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     // Probe 2
-    if (voxel_at(p2.x, p2.z) == 2u) {
-        if (contact_diag) { contact_mask |= 4u; }
+    let box2 = in_box(being, p2.x, p2.z);
+    if (voxel_at(p2.x, p2.z) == 2u || box2) {
+        if (contact_diag) { contact_mask |= 4u; if (box2) { contact_mask |= 16u; } }
         let pd = nor0(p2 - c.pos);
         let vi = dot(vel_col, pd);
         if (vi > 0.0) {
@@ -234,8 +249,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     // Probe 3
-    if (voxel_at(p3.x, p3.z) == 2u) {
-        if (contact_diag) { contact_mask |= 8u; }
+    let box3 = in_box(being, p3.x, p3.z);
+    if (voxel_at(p3.x, p3.z) == 2u || box3) {
+        if (contact_diag) { contact_mask |= 8u; if (box3) { contact_mask |= 16u; } }
         let pd = nor0(p3 - c.pos);
         let vi = dot(vel_col, pd);
         if (vi > 0.0) {

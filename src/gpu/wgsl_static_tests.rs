@@ -88,6 +88,10 @@ fn runtime_shader_modules() -> Vec<(&'static str, &'static str)> {
             "RETINA_SHADER (retina_geometry + retina)",
             super::RETINA_SHADER,
         ),
+        (
+            "RETINA_SHADER_OBST (retina_obst + retina_geometry + retina)",
+            super::RETINA_SHADER_OBST,
+        ),
         ("vision_publish.wgsl", include_str!("vision_publish.wgsl")),
         ("retina_digest.wgsl", include_str!("retina_digest.wgsl")),
         ("retina_metrics.wgsl", include_str!("retina_metrics.wgsl")),
@@ -125,6 +129,8 @@ fn every_wgsl_file_is_either_validated_or_declared_a_fragment() {
     const FRAGMENTS_OR_UNUSED: &[&str] = &[
         "retina_geometry.wgsl", // concatenated into RETINA_SHADER
         "retina.wgsl",          // concatenated into RETINA_SHADER
+        "retina_obst.wgsl",     // visao: prelude of RETINA_SHADER_OBST
+        "retina_obst_none.wgsl", // visao: prelude of RETINA_SHADER
         "physics.wgsl",         // not included by any module
         "physics_minimal.wgsl", // fisica_bisect fragments
         "physics_phase_integ.wgsl",
