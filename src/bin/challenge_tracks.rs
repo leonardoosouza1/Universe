@@ -42,6 +42,8 @@ fn colour(k: Kind) -> &'static str {
         Kind::SChain => "#f48fb1",
         Kind::SGrow => "#80deea",
         Kind::Filler => "#78909c",
+        // gauntlet kinds are drawn by `gauntlet_tracks`
+        _ => "#bdbdbd",
     }
 }
 
