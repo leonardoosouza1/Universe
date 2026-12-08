@@ -167,13 +167,14 @@ impl Spec {
             act: self.get(car, "act", d.act),
             lock: self.get(car, "lock", d.lock),
             hole: self.get(car, "hole", d.hole),
+            half: self.get(car, "half", d.half),
         }
     }
 }
 
 const KNOWN: &[&str] = &[
     "ab", "margin", "vmax", "vmin", "alat", "kp", "ff", "kb", "hyst", "ks", "kc", "ssign",
-    "gapfrac", "look", "stuck_t", "back_t", "back_thr", "v", "thr", "hold", "act", "lock", "hole",
+    "gapfrac", "look", "stuck_t", "back_t", "back_thr", "v", "thr", "hold", "act", "lock", "hole", "half",
 ];
 
 /// Rule parameters (one car). Units: m, m/s, m/s^2, s; commands in [-1, 1].
@@ -214,6 +215,8 @@ pub struct Params {
     pub lock: f32,
     /// 1 = slow down when ch57/58 shows a hole straight ahead (P1/P2).
     pub hole: f32,
+    /// Half-width of the straight corridor that counts as "the way ahead" (m).
+    pub half: f32,
 }
 
 impl Default for Params {
@@ -242,6 +245,7 @@ impl Default for Params {
             act: 0.0,
             lock: 1.0,
             hole: 0.0,
+            half: 1.3,
         }
     }
 }
@@ -284,7 +288,7 @@ const REV_OFF: f32 = -1.0;
 /// Free distance in a straight corridor of half-width 1.3 m, the open-gap angle and
 /// a lookahead distance along it.
 fn geometry(s: &Sense, p: &Params) -> (f32, f32, f32) {
-    let half = 1.3f32;
+    let half = p.half;
     let mut free = s.centre;
     for k in 0..16 {
         let a = fan_angle(k);
