@@ -560,7 +560,7 @@ mod junto_fix_sense_tests {
         let p = include_str!("vision_publish.wgsl");
         assert!(p.contains("select(select(select(select(0, 32, dir > 0.25), 64, dir > 0.45), 96, dir > 0.55), 127, dir > 0.75)"));
         let s = include_str!("race_sense.wgsl");
-        assert!(s.contains("dir23 = select(0.375, 0.625, race_in[i].rev_failures == 1u);"));
+        assert!(s.contains("dir23 = select(0.375, 0.625, race_in[i].shift_target == 1u);"));
     }
 
     #[test]

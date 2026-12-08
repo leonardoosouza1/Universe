@@ -48,7 +48,7 @@ struct RaceIn {
     rev_remaining: f32, rev_lockout: f32,
     rev_failures: u32, rev_since: f32,
     fwd_dist: f32,       // written
-    stagnation: u32, _p0: u32, _p1: u32,
+    stagnation: u32, shift_timer: f32, shift_target: u32, // race_action.wgsl RaceIn (A2 shift state)
 }
 
 // Host → GPU per being (8 words): values that live in the host state.
@@ -542,7 +542,7 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         var dir23 = select(select(0.0, 0.5, g == 1u), 1.0, g == 0u);
         // junto-fix F5 --reverse-by-throttle: which way the shift goes (race_in carries the shift
         // target in this mode; host `vision::dir_value`).
-        if ((p.vision_flags & 64u) != 0u && g == 1u) { dir23 = select(0.375, 0.625, race_in[i].rev_failures == 1u); }
+        if ((p.vision_flags & 64u) != 0u && g == 1u) { dir23 = select(0.375, 0.625, race_in[i].shift_target == 1u); }
         vision[vb + 23u] = dir23;
     }
     // junto-fix --sense-wheel-slip / --sense-steer-limit (host `wall_probes::vision_row`,
