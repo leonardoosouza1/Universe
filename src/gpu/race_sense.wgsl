@@ -30,6 +30,8 @@ struct SenseParams {
     off_pos: u32, off_fwd: u32, off_lat: u32, off_vel: u32,
     off_av_y: u32, off_wheels: u32, off_rpm: u32, off_max_rpm: u32,
     off_gear: u32, off_steer: u32, off_brake: u32, off_engine_temp: u32,
+    strain_on: u32,          // #313: ch70 = damage, ch74 = engine strain
+    off_drive: u32, off_brake_max: u32, _ps: u32,
 }
 
 // Mirror of race_action.wgsl RaceIn (fields written here are marked).
@@ -181,6 +183,11 @@ fn rmin(a: f32, b: f32) -> f32 {
     if (is_nan32(a)) { return b; }
     if (is_nan32(b)) { return a; }
     return select(a, b, b < a);
+}
+// #313 (host `honest_car::engine_strain`, race_body.wgsl): engine torque held by the brakes / 4000 N m.
+fn engine_strain(drive: f32, brake: f32, bmax: f32) -> f32 {
+    if (brake > 0.05 && drive > 0.0) { return nf(rmin(drive, nf(brake * bmax)) * 0.00025); }
+    return 0.0;
 }
 fn rclamp(x: f32, lo: f32, hi: f32) -> f32 {
     var y = x;
@@ -586,10 +593,22 @@ fn sense_prop(@builtin(global_invocation_id) gid: vec3<u32>) {
     temporal[tb + 23u] = rmin(time_life, 1.0 - rclamp(r.dano, 0.0, 1.0));
     temporal[tb + 24u] = rpm_r;
     temporal[tb + 25u] = f32(phys[i * p.phys_stride_words + p.off_gear]);
-    temporal[tb + 26u] = rclamp(tt, 0.0, 1.0);
+    // #313 --engine-strain: ch70 carries the damage (the tyre temperature it carried is a
+    // constant 0.5 without the thermal model) and ch74 the engine strain (|steer| it
+    // carried is already ch121).
+    if (p.strain_on != 0u) {
+        temporal[tb + 26u] = rclamp(r.dano, 0.0, 1.0);
+    } else {
+        temporal[tb + 26u] = rclamp(tt, 0.0, 1.0);
+    }
     temporal[tb + 27u] = temp_motor;
     temporal[tb + 29u] = select(0.0, 1.0, (sense_out[i].on_grass & 1u) != 0u);
-    temporal[tb + 30u] = rclamp(abs(steer), 0.0, 1.0);
+    if (p.strain_on != 0u) {
+        let es = engine_strain(ph(i, p.off_drive), ph(i, p.off_brake), ph(i, p.off_brake_max));
+        temporal[tb + 30u] = rclamp(es, 0.0, 1.0);
+    } else {
+        temporal[tb + 30u] = rclamp(abs(steer), 0.0, 1.0);
+    }
     temporal[tb + 31u] = rclamp(f32(r.stagnation) * 0.015625, 0.0, 1.0);
     for (var k = 33u; k < 49u; k = k + 1u) { temporal[tb + k] = 0.0; }
     var slip = 0.0;

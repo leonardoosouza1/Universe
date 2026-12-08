@@ -104,6 +104,8 @@ fn main() {
             meta["no_holes"].as_bool().unwrap_or(false),
             std::sync::atomic::Ordering::Relaxed,
         );
+        // carro C5: the recorded hole density (absent = 1.0).
+        universe::world::set_hole_density(meta["hole_density"].as_f64().unwrap_or(1.0) as f32);
     }
     let out = build_track_json(seed, width);
 

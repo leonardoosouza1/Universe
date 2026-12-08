@@ -3074,7 +3074,6 @@ pub(crate) fn run(argv: Vec<String>) {
                 "--honest-car" => {
                     use crate::honest_car as hc;
                     hc::NO_CONTROL_DAMAGE.store(true, Ordering::Relaxed);
-                    hc::SINGLE_PEDAL.store(true, Ordering::Relaxed);
                     hc::STEER_RATE.store(hc::DEFAULT_STEER_RATE, Ordering::Relaxed);
                     hc::THROTTLE_RATE.store(hc::DEFAULT_THROTTLE_RATE, Ordering::Relaxed);
                     hc::BRAKE_RATE.store(hc::DEFAULT_BRAKE_RATE, Ordering::Relaxed);
@@ -3082,6 +3081,11 @@ pub(crate) fn run(argv: Vec<String>) {
                     hc::NO_LIFE_REGEN.store(true, Ordering::Relaxed);
                     hc::DAMAGE_KILLS.store(true, Ordering::Relaxed);
                     hc::HOLE_PHYSICS.store(true, Ordering::Relaxed);
+                    hc::UMBRELLA.store(true, Ordering::Relaxed);
+                    hc::HONEST_GRIP.store(true, Ordering::Relaxed);
+                    hc::BRAKE_TO_ZERO.store(true, Ordering::Relaxed);
+                    hc::BRAKE_TORQUE.store(hc::DEFAULT_BRAKE_TORQUE_NM, Ordering::Relaxed);
+                    hc::ENGINE_STRAIN.store(true, Ordering::Relaxed);
                     motor_head_mode = 1;
                     out_beta = 0.0;
                     steer_alpha = 1.0;
@@ -3100,6 +3104,20 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 "--hole-physics" => {
                     crate::honest_car::HOLE_PHYSICS.store(true, Ordering::Relaxed);
+                }
+                "--honest-grip" => {
+                    crate::honest_car::HONEST_GRIP.store(true, Ordering::Relaxed);
+                }
+                "--brake-to-zero" => {
+                    crate::honest_car::BRAKE_TO_ZERO.store(true, Ordering::Relaxed);
+                }
+                "--engine-strain" => {
+                    crate::honest_car::ENGINE_STRAIN.store(true, Ordering::Relaxed);
+                }
+                "--brake-torque" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--brake-torque", args.get(i));
+                    crate::honest_car::BRAKE_TORQUE.store(v, Ordering::Relaxed);
                 }
                 "--steer-rate" => {
                     i += 1;
@@ -3126,6 +3144,26 @@ pub(crate) fn run(argv: Vec<String>) {
                     let v = crate::honest_car::parse_value("--hole-life-cost", args.get(i));
                     crate::honest_car::HOLE_LIFE_SET.store(true, Ordering::Relaxed);
                     crate::honest_car::HOLE_LIFE_FRACTION.store(v, Ordering::Relaxed);
+                }
+                // carro C5 (#311): harder world.
+                "--fuel-rate" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--fuel-rate", args.get(i));
+                    if v <= 0.0 {
+                        eprintln!("ERROR --fuel-rate needs a number > 0 (1 = historical consumption)");
+                        crate::batch::exit(2);
+                    }
+                    crate::honest_car::FUEL_RATE_SET.store(true, Ordering::Relaxed);
+                    crate::honest_car::FUEL_RATE.store(v, Ordering::Relaxed);
+                }
+                "--hole-density" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--hole-density", args.get(i));
+                    if v > universe::world::HOLE_DENSITY_MAX {
+                        eprintln!("ERROR --hole-density must be in [0, {}]", universe::world::HOLE_DENSITY_MAX);
+                        crate::batch::exit(2);
+                    }
+                    universe::world::set_hole_density(v);
                 }
                 // M4: maestro de regiões (lento→gates com reserva). Ver statics.rs.
                 "--neuromod-regions" => {
@@ -4875,7 +4913,9 @@ pub(crate) fn run(argv: Vec<String>) {
     let mut elite_reprod: Vec<f64> = Vec::new();
     WALL_LIFE_DRAIN.store(wall_life, Ordering::Relaxed);
     STAG_LIFE_DRAIN.store(stag_life, Ordering::Relaxed);
-    LIFE_EARN.store(life_earn, Ordering::Relaxed);
+    // carro `--no-life-regen` (#307/#311): life is never added (no progress earning);
+    // the budget is the whole episode, the historical `--life-earn 0` path.
+    LIFE_EARN.store(if crate::honest_car::no_life_regen() { 0.0 } else { life_earn }, Ordering::Relaxed);
     STEER_ALPHA.store(steer_alpha.clamp(0.05, 1.0), Ordering::Relaxed);
     FUEL_ON.store(fuel_on, Ordering::Relaxed);
     REFUEL_LAPS.store(refuel_laps, Ordering::Relaxed);
@@ -5125,8 +5165,8 @@ pub(crate) fn run(argv: Vec<String>) {
     SLOW_STEER_AUTH.store(slow_steer_auth, Ordering::Relaxed);
     if life_cap_arg > 0 {
         LIFE_CAP_TICKS.store(life_cap_arg, Ordering::Relaxed);
-    } else if life_earn <= 0.0 {
-        // Fixed-life episodes initialize `life_left` with `n_ticks`. The body sensor
+    } else if life_earn <= 0.0 || crate::honest_car::no_life_regen() {
+        // Fixed-life episodes (also `--no-life-regen`, which forces life_earn 0) initialize `life_left` with `n_ticks`. The body sensor
         // must use the same capacity; the old 1,920 denominator kept ch67 saturated
         // at 1.0 through most long episodes and hid the organism's real remaining life.
         LIFE_CAP_TICKS.store(n_ticks.max(1) as i64, Ordering::Relaxed);
@@ -5460,6 +5500,14 @@ pub(crate) fn run(argv: Vec<String>) {
             || STEER_ESCALA.load(Ordering::Relaxed) > 0.0
         {
             Some("pilots / fixed or scaled commands (they drive the car after the actuators)")
+        } else if (crate::honest_car::single_pedal() || crate::honest_car::UMBRELLA.load(Ordering::Relaxed)) && hippocampus_on() {
+            Some("the hippocampus bias (it adds to the pedals/wheel after the brain's outputs)")
+        } else if crate::honest_car::engine_strain_on() && body_channels_on() {
+            Some("--interoception (it owns ch70; --engine-strain publishes the damage there)")
+        } else if crate::honest_car::UMBRELLA.load(Ordering::Relaxed) && !manual_reverse() {
+            Some("the automatic reverse maneuver (--honest-car needs --manual-reverse: the automatic one drives the pedals and wheel for the brain)")
+        } else if (crate::honest_car::no_life_regen() && (fantasma_on || escada_on)) || (crate::honest_car::any_on() && escada_on) {
+            Some("--ladder / the ghost life bonus (they change the body or add life during the run)")
         } else {
             None
         };
@@ -5469,7 +5517,7 @@ pub(crate) fn run(argv: Vec<String>) {
         }
         use crate::honest_car as hc;
         println!(
-            "  [carro] no_control_damage={} single_pedal={} rates thr/steer/brake={}/{}/{} per s impact_life_cost={} ticks/kJ hole_life_fraction={:.4} no_life_regen={} damage_kills={} hole_physics={} (ch120 = applied throttle: {})",
+            "  [carro] no_control_damage={} single_pedal={} rates thr/steer/brake={}/{}/{} per s impact_life_cost={} ticks/kJ hole_life_fraction={:.4} no_life_regen={} damage_kills={} hole_physics={} honest_grip={} hole_density={} fuel_rate={} life_earn={} brake_to_zero={} brake_torque_nm={} engine_strain={} (ch70 = damage, ch74 = strain: {}) (ch120 = applied throttle: {}; pedal: {})",
             hc::no_control_damage(),
             hc::single_pedal(),
             hc::THROTTLE_RATE.load(Ordering::Relaxed),
@@ -5480,7 +5528,23 @@ pub(crate) fn run(argv: Vec<String>) {
             hc::no_life_regen(),
             hc::damage_kills(),
             hc::hole_physics(),
-            hc::pedal_sense_on()
+            hc::honest_grip(),
+            universe::world::hole_density(),
+            hc::fuel_rate(),
+            LIFE_EARN.load(Ordering::Relaxed),
+            hc::brake_to_zero(),
+            hc::BRAKE_TORQUE.load(Ordering::Relaxed),
+            hc::engine_strain_on(),
+            hc::engine_strain_on(),
+            hc::pedal_sense_on(),
+            if hc::single_pedal() { "ONE signed pedal on output row 0 (+ throttle, - brake), output row 2 not read" } else { "two pedals (rows 0 and 2)" }
+        );
+    }
+    if crate::honest_car::FUEL_RATE_SET.load(Ordering::Relaxed) || universe::world::hole_density() != 1.0 {
+        println!(
+            "  [carro C5] fuel_rate={} (consumption multiplier) hole_density={} (intentional holes per lap x this; 1 = historical)",
+            crate::honest_car::fuel_rate(),
+            universe::world::hole_density()
         );
     }
     if mod_inputs.is_some() || mod_layers.is_some() {
@@ -5625,6 +5689,15 @@ pub(crate) fn run(argv: Vec<String>) {
             n_seres.max(genomes.len()),
             &template,
         ));
+    }
+    // carro #312: with the signed single pedal the slow brain may not sit between the
+    // brain's pedal and the applied pedal (brain A needs --no-slow; modular has none).
+    if (crate::honest_car::single_pedal() || crate::honest_car::UMBRELLA.load(Ordering::Relaxed))
+        && ctx.modular.is_none()
+        && !slow_ablated()
+    {
+        eprintln!("[ERROR] --single-pedal / --honest-car with brain A needs --no-slow (the slow brain adds to the pedals and the wheel outside the motor outputs: asked would differ from applied)");
+        crate::batch::exit(2);
     }
     if mod_only_new && ctx.modular.is_none() {
         eprintln!(
@@ -6396,6 +6469,16 @@ pub(crate) fn run(argv: Vec<String>) {
             metadata["refuel_each_sector"] = serde_json::json!(SETOR_PAGA.load(Ordering::Relaxed));
             metadata["refuel_laps"] = serde_json::json!(REFUEL_LAPS.load(Ordering::Relaxed));
             metadata["hole_damage_fraction"] = serde_json::json!(crate::honest_car::hole_life_fraction());
+            // carro C5: only when changed, so every other run keeps its metadata bytes.
+            if universe::world::hole_density() != 1.0 {
+                metadata["hole_density"] = serde_json::json!(universe::world::hole_density());
+            }
+            if crate::honest_car::FUEL_RATE_SET.load(Ordering::Relaxed) {
+                metadata["fuel_rate"] = serde_json::json!(crate::honest_car::fuel_rate());
+            }
+            if crate::honest_car::single_pedal() {
+                metadata["pedal_mode"] = serde_json::json!("signed_single_pedal_row0");
+            }
             // `--piece-stats` (#292): which lap interval is which piece (absent without it,
             // so the metadata of every other run keeps its bytes).
             if piece_stats_on {
@@ -7883,9 +7966,20 @@ pub(crate) fn run(argv: Vec<String>) {
                             dist_wall_l: states[lider].dist_wall_l,
                             dist_wall_r: states[lider].dist_wall_r,
                             dist_wall_f: states[lider].dist_wall_f,
-                            intent_thr: raw[0],
+                            // carro #312: with the signed single pedal (linear head) the
+                            // brain asks ONE pedal on row 0; the replay shows what it asked
+                            // of each pedal (row 2 is not read; metadata pedal_mode).
+                            intent_thr: if crate::honest_car::single_pedal() && motor_head_linear() {
+                                crate::honest_car::signed_pedal(raw[0].clamp(-1.0, 1.0)).0
+                            } else {
+                                raw[0]
+                            },
                             intent_str: raw[1],
-                            intent_brk: raw[2],
+                            intent_brk: if crate::honest_car::single_pedal() && motor_head_linear() {
+                                crate::honest_car::signed_pedal(raw[0].clamp(-1.0, 1.0)).1
+                            } else {
+                                raw[2]
+                            },
                             ..Default::default()
                         };
                         if let Err(error) = rw.write_frame(lider as u8, &rf) {

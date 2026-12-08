@@ -55,8 +55,12 @@ struct BodyParams {
     off_out_av_y: u32,
     dt: f32,
     half_track: f32,          // max(track_width·0.5, 1)
-    honest_life: u32,         // carro: bit0 hits lower the life capacity, bit1 damage >= 1 kills
-    _pad1: u32,
+    honest_life: u32,         // carro: bit0 hits lower the life capacity, bit1 damage >= 1 kills, bit2 engine strain
+    off_brake: u32,           // #313: applied brake (physics input)
+    off_brake_max: u32,       // #313: brake torque at full pedal (physics input)
+    off_out_drive: u32,       // #313: drive torque at the wheels (physics output)
+    _pad2: u32,
+    _pad3: u32,
 }
 
 // Host → GPU, one per being (12 words).
@@ -124,7 +128,7 @@ const BODY_LAP: u32 = 16u;       // closed a lap
 const BODY_EDGE: u32 = 32u;      // a corrected division/sqrt left its proven range (L1)
 
 // f64 per being: stride F64_STRIDE, after F64_HEAD constants.
-const F64_HEAD: u32 = 8u;        // [wall_drain, stag_drain, life_cap, hole_drain, ganho, 0, 0, 0]
+const F64_HEAD: u32 = 8u;        // [wall_drain, stag_drain, life_cap, hole_drain, ganho, impact_life, fuel_rate, 0]
 const F64_STRIDE: u32 = 16u;     // [life, fuel, ec, prog_acum, best, collision_energy,
                                  //  life_after_tick, fuel_after_tick, fuel_capacity, (9-11 S5),
                                  //  life_after_loop, fuel_after_loop, 0, 0]
@@ -344,7 +348,10 @@ fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.fuel_on != 0u && fuel > 0.0lf) {
         let thr = f64(abs(bitcast<f32>(phys_in[i * p.phys_stride_words + p.off_throttle])));
         let ec = f64s[fb + 2u];
-        fuel = fuel - (0.002lf + nf64(nf64(thr * thr) * 0.004lf * ec)) * 0.015625lf;
+        var use_f = (0.002lf + nf64(nf64(thr * thr) * 0.004lf * ec)) * 0.015625lf;
+        // carro C5 `--fuel-rate` (head slot 6; 0 = historical, no multiply).
+        if (f64s[6] > 0.0lf) { use_f = nf64(use_f * f64s[6]); }
+        fuel = fuel - use_f;
         if (fuel <= 0.0lf) {
             life = 0.0lf;
             bits = bits | LIFE_DRY;
@@ -362,6 +369,12 @@ fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
     f64s[fb + 1u] = fuel;
     f64s[fb + 12u] = life;
     f64s[fb + 13u] = fuel;
+}
+
+// #313 (host `honest_car::engine_strain`): engine torque held by the applied brakes / 4000 N m.
+fn engine_strain(drive: f32, brake: f32, bmax: f32) -> f32 {
+    if (brake > 0.05 && drive > 0.0) { return nf(rmin(drive, nf(brake * bmax)) * 0.00025); }
+    return 0.0;
 }
 
 // Rust `survival::impact_damage`.
@@ -428,6 +441,19 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
             let cost = nf64(f64(e) * kj);
             life = rmax64(life - cost, 0.0lf);
             if (cap_mode) { cap_loss = cap_loss + cost; }
+        }
+    }
+    // #313 --engine-strain: the engine torque the applied brakes hold strains the drivetrain
+    // (host `honest_car::engine_strain` / `strain_damage`, same operations).
+    if ((p.honest_life & 4u) != 0u && life > 0.0lf) {
+        let pb = i * p.phys_stride_words;
+        let s = engine_strain(bitcast<f32>(phys_out[ob + p.off_out_drive]),
+            bitcast<f32>(phys_in[pb + p.off_brake]), bitcast<f32>(phys_in[pb + p.off_brake_max]));
+        if (s > 0.0) {
+            let before = o.dano;
+            o.dano = rmin(before + nf(s * nf(0.2 * p.dt)), 1.0);
+            o.lap_damage = o.lap_damage + (o.dano - before);
+            if (o.dano >= 1.0) { life = 0.0lf; }
         }
     }
     f64s[fb + 15u] = cap_loss;

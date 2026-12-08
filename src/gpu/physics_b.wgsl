@@ -119,11 +119,12 @@ fn flag(flags: u32, bit: u32) -> bool { return (flags>>bit&1u)!=0u; }
 // carro --hole-physics (config bit 14). Host mirror of the constants and of the side:
 // src/bin/gpu_evolve/honest_car.rs (HOLE_*, hole_side). Only active over a hole cell.
 const HOLE_GRIP: f32 = 0.4;          // grip multiplier (skid)
-const HOLE_DRAG: f32 = 0.2;          // horizontal drag a = -k v (1/s): 4 m/s^2 at 20 m/s
-const HOLE_YAW_ACC: f32 = 1.0;       // yaw angular acceleration toward the side (rad/s^2)
-const HOLE_STEER_PULL: f32 = 0.05;   // front wheel angle pulled toward the side (rad)
+const HOLE_DRAG: f32 = 0.5;          // horizontal drag a = -k v (1/s): 12.5 m/s^2 at 25 m/s
+const HOLE_YAW_ACC: f32 = 3.0;       // yaw angular acceleration toward the side (rad/s^2)
+const HOLE_STEER_PULL: f32 = 0.08;   // front wheel angle pulled toward the side (rad; a negative
+                                     // wheel angle yaws +av_y, so the pull is -side: same way as the kick)
 fn hole_cell_round(v: f32) -> f32 { return sign(v) * floor(abs(v) + 0.5); }
-// 0 = not over a hole; +1 / -1 = deterministic side from the hole cell and the car slot.
+// 0 = not over a hole; +1 / -1 = deterministic yaw side (+1 = +av_y, counter-clockwise from above) from the hole cell and the car slot.
 fn hole_side(wx: f32, wz: f32, being: u32) -> f32 {
     let x = i32(hole_cell_round(wx / params.cell_size));
     let z = i32(hole_cell_round(wz / params.cell_size));
@@ -257,7 +258,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let wls = om[i] * c.wheel_radius;
         let rfwd = fwd_vel + c.av_y * wtp[i];
         let rlat = lat_vel - c.av_y * wlp[i];
-        let ws  = select(c.steer * msr, c.steer * msr + hside * HOLE_STEER_PULL, hole_on);
+        let ws  = select(c.steer * msr, c.steer * msr - hside * HOLE_STEER_PULL, hole_on);
         let cs  = cos(ws); let ss = sin(ws);
         let cf  = rfwd*cs + rlat*ss;
         let cl  = -rfwd*ss + rlat*cs;
@@ -304,7 +305,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let wls = om[i] * c.wheel_radius;
         let rfwd = fwd_vel + c.av_y * wtp[i];
         let rlat = lat_vel - c.av_y * wlp[i];
-        let ws  = select(c.steer * msr, c.steer * msr + hside * HOLE_STEER_PULL, hole_on);
+        let ws  = select(c.steer * msr, c.steer * msr - hside * HOLE_STEER_PULL, hole_on);
         let cs  = cos(ws); let ss = sin(ws);
         let cf  = rfwd*cs + rlat*ss;
         let cl  = -rfwd*ss + rlat*cs;

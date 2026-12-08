@@ -7,6 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Difficulty flags — main.rs sets via CLI. Default OFF (full difficulty).
 pub static NO_HOLES: AtomicBool = AtomicBool::new(false);
 pub static EASY_TRACK: AtomicBool = AtomicBool::new(false);
+/// carro C5 `--hole-density X` (#311): f32 bits of the multiplier on the number of
+/// intentional holes of a track (1.0 = historical, the seed's own list untouched).
+/// Applies only to the training world (`honour_no_holes`), never to the challenge-track
+/// gate, so the accepted layout stays a function of the seed alone.
+pub static HOLE_DENSITY_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+pub const HOLE_DENSITY_MAX: f32 = 16.0;
+pub fn hole_density() -> f32 {
+    f32::from_bits(HOLE_DENSITY_BITS.load(Ordering::Relaxed))
+}
+pub fn set_hole_density(x: f32) {
+    HOLE_DENSITY_BITS.store(x.to_bits(), Ordering::Relaxed);
+}
 /// Silencia o despejo de 129 waypoints que `VoxelWorld::new` faz no stdout.
 ///
 /// O mapa impresso é útil UMA vez, para conferir o traçado. Em ferramentas que constroem
@@ -231,6 +243,13 @@ impl VoxelWorld {
             Vec::new()
         } else if let Some(density) = holes_density {
             track_holes_with_density(&waypoints, track_width / cell_size, density)
+        } else if honour_no_holes && hole_density() != 1.0 {
+            scale_holes(
+                track_holes_for_seed(_seed, &waypoints, track_width / cell_size),
+                &waypoints,
+                track_width / cell_size,
+                hole_density(),
+            )
         } else {
             track_holes_for_seed(_seed, &waypoints, track_width / cell_size)
         };
@@ -2031,6 +2050,36 @@ pub fn track_holes_with_density(waypoints: &[Vec2], largura_cells: f32, density:
         .take(n_holes)
         .map(|(i, _)| hole_position(waypoints, *i, largura_cells))
         .collect()
+}
+
+/// carro C5 `--hole-density X`: the seed's own holes scaled to `round(n0 * X)`. Fewer:
+/// the first ones of the seed's list are kept. More: the seed's holes stay where they are
+/// and new ones go to the sharpest remaining turns (`scored_turns`, the same apex rule
+/// as `hole_position`), skipping any turn closer than `MIN_GAP_CELLS` to a hole already
+/// placed, so the extra holes spread over the lap instead of piling into one curve.
+/// If every turn is used, the count stops there (never a random hole). A seed with no
+/// holes (n0 = 0) stays without holes.
+pub fn scale_holes(base: Vec<Vec2>, waypoints: &[Vec2], largura_cells: f32, density: f32) -> Vec<Vec2> {
+    const MIN_GAP_CELLS: f32 = 8.0;
+    let n0 = base.len();
+    let n = (n0 as f32 * density.max(0.0)).round() as usize;
+    if n <= n0 {
+        return base.into_iter().take(n).collect();
+    }
+    if waypoints.len() < 4 {
+        return base;
+    }
+    let mut out = base;
+    for (i, _) in scored_turns(waypoints) {
+        if out.len() >= n {
+            break;
+        }
+        let h = hole_position(waypoints, i, largura_cells);
+        if out.iter().all(|o| o.distance(h) >= MIN_GAP_CELLS) {
+            out.push(h);
+        }
+    }
+    out
 }
 
 pub fn track_start_for_seed(seed: u64) -> Vec2 {

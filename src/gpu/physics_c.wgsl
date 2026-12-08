@@ -299,10 +299,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         final_vel.z = 0.0;
     }
 
-    // Lateral scrub friction (CPU lines 727-735)
+    // Lateral scrub friction (CPU lines 727-735). carro `--honest-grip` (config bit 15):
+    // off. It removed 3/s of sideways velocity OUTSIDE the tyre force limit (free
+    // cornering grip: 2.4-3.3 g measured against a ~1.8 g tyre limit); with the bit set the
+    // tyres (kernel B, mu and load) are the only sideways force.
     let fwd_spd = dot(final_vel, fwd);
     let lat_v   = final_vel - fwd*fwd_spd;
-    if (length(lat_v) > 0.5) {
+    if (length(lat_v) > 0.5 && !flag(c.config_flags, 15u)) {
         let scrub = max(1.0-3.0*dt_safe, 0.85);
         final_vel = fwd*fwd_spd + lat_v*scrub;
     }

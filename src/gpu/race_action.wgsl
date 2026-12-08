@@ -126,6 +126,7 @@ struct RaceOut {
 const HONEST_NO_DAMAGE: u32 = 1u;
 const HONEST_SINGLE_PEDAL: u32 = 2u;
 const HONEST_ACTUATORS: u32 = 4u;
+const HONEST_NO_BRAKE_GATE: u32 = 8u;   // #313: the brake works at every speed
 
 // carro: actuator travel toward the target, at most `step` (host `honest_car::toward`).
 fn toward(cur: f32, tgt: f32, step: f32) -> f32 {
@@ -370,9 +371,15 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
         let bb = rmin(fast_brake + nf(slow_inh * 0.8), 1.0);
         let filtered = rclamp(nf(r.prev_steer * (1.0 - p.steer_alpha)) + nf(m_steer * p.steer_alpha), -1.0, 1.0);
         var m_brake = bb;
-        if (bb <= 0.0) {
+        if ((p.honest & HONEST_SINGLE_PEDAL) != 0u) {
+            // carro C3 (#312): ONE signed pedal on output row 0 (the slow brain and the
+            // hippocampus are refused with it, so m_thr = max(ah0, 0)): its negative half
+            // is the brake, at every speed. Output row 2 is not read. `0 - ah0` with a
+            // uniform zero keeps +0 (host `honest_car::signed_pedal`).
+            m_brake = rmax(p.hip_zero - ah0, 0.0);
+        } else if (bb <= 0.0) {
             m_brake = 0.0;
-        } else if (r.speed < 2.0 && (p.honest & HONEST_SINGLE_PEDAL) == 0u) {
+        } else if (r.speed < 2.0 && (p.honest & HONEST_NO_BRAKE_GATE) == 0u) {
             m_brake = 0.0;
         }
         let is_reversing = rs.remaining > 0.0;

@@ -1431,6 +1431,13 @@ impl GpuCtx {
                         if k == 0 && shadow_inject_hits(self.shadow_tick, i, "sensor") {
                             g = f32::from_bits(g.to_bits() ^ 1); // positive control (test only)
                         }
+                        // carro #313: positive controls of the damage (slot 26, ch70) and strain
+                        // (slot 30, ch74) senses.
+                        if (slot == 26 && shadow_inject_hits(self.shadow_tick, i, "damage_sense"))
+                            || (slot == 30 && shadow_inject_hits(self.shadow_tick, i, "strain_sense"))
+                        {
+                            g = f32::from_bits(g.to_bits() ^ 1);
+                        }
                         let h = f32::from_bits(cmp_host.0[i * hs + k]);
                         self.sense_compare_add_at(slot_family(slot), g, h, i, slot);
                     }
@@ -1748,6 +1755,7 @@ impl GpuCtx {
                     }
                     crate::honest_car::impact_life(e, &mut life, &mut cap);
                 }
+                crate::honest_car::apply_strain(&mut dano, &mut lapd, &mut life, outs[i].drive_torque_out, race[i].brake, states[i].phys.brake_torque_max, dt);
                 if crate::honest_car::no_life_regen() || crate::honest_car::impact_life_per_j() > 0.0 {
                     shadow_eq(t, i, "cap_loss", f64s[fb + f64slot::CAP_LOSS_AFTER_IMPACT].to_bits(), cap.to_bits());
                     self.honest_cap_compared += 1;
@@ -1882,8 +1890,12 @@ impl GpuCtx {
                         ThrottleArbitration::Legacy
                     },
                 });
-                // C3 removes the low-speed brake gate: the brake before the gate.
+                // C3 (#312): the brake is the negative half of the signed pedal (row 0),
+                // at every speed; row 2 is not read.
                 let m_brake = if single {
+                    crate::honest_car::signed_pedal(mapped.after_head[0]).1
+                } else if crate::honest_car::brake_to_zero() {
+                    // #313: no low-speed gate; a nonpositive brake is still "foot off".
                     let bb = mapped.after_modulation[2];
                     if bb <= 0.0 { 0.0 } else { bb }
                 } else {
@@ -1975,6 +1987,13 @@ impl GpuCtx {
                 }
                 let st = &mut states[i];
                 crate::honest_car::impact_life(contact.energy_loss_j, &mut st.life_left, &mut st.life_cap_loss);
+            }
+            if host_impact && self.organism.is_none() {
+                let p = phys_states[i];
+                let mut lap = self.lap_damage[i];
+                let st = &mut states[i];
+                crate::honest_car::apply_strain(&mut st.dano, &mut lap, &mut st.life_left, p.drive_torque_out, p.brake_cmd, p.brake_torque_max, dt);
+                self.lap_damage[i] = lap;
             }
             states[i].phys = phys_states[i];
             // ── Rotação de yaw: aplica av_y * dt à orientação do ser ─────────
@@ -2081,7 +2100,7 @@ impl GpuCtx {
         if FUEL_ON.load(Ordering::Relaxed) && v.fuel > 0.0 {
             let thr = phys.throttle.abs() as f64;
             let engine_cost = universe::gpu::body::fuel_load_scale(phys);
-            v.fuel -= (0.002 + thr * thr * 0.004 * engine_cost) / 64.0;
+            v.fuel -= crate::honest_car::fuel_use((0.002 + thr * thr * 0.004 * engine_cost) / 64.0);
             if v.fuel <= 0.0 {
                 v.life_left = 0.0;
                 // Tank-empty CROSSING (the `fuel > 0.0` guard above makes it one).
@@ -2110,6 +2129,14 @@ impl GpuCtx {
         // exactly one round; a tick that did not hand its work to the round (two-submission
         // path, organism, early return) still checks in, with nothing to submit.
         crate::batch::note_tick(tick_idx);
+        // #313 `--brake-torque`: the brakes of every car (a physical body constant, applied
+        // before any path reads the state; host and GPU see the same value).
+        let bt = crate::honest_car::BRAKE_TORQUE.load(Ordering::Relaxed);
+        if bt > 0.0 && self.organism.is_none() {
+            for st in states.iter_mut() {
+                st.phys.brake_torque_max = bt;
+            }
+        }
         // gputick S6c test hook (`--test-panic-tick`, batch only): panic mid tick loop.
         if TEST_PANIC_TICK.load(Ordering::Relaxed) == tick_idx as i64 {
             panic!("--test-panic-tick {tick_idx}: test panic inside the tick loop");
@@ -2751,11 +2778,22 @@ impl GpuCtx {
                     vida_frac,
                     rpm_r,
                     p.current_gear as f32,
-                    tt.clamp(0.0, 1.0),
+                    // #313 --engine-strain: ch70 = damage, ch74 = engine strain
+                    // (race_sense.wgsl, same values).
+                    if crate::honest_car::engine_strain_on() {
+                        states[i].dano.clamp(0.0, 1.0)
+                    } else {
+                        tt.clamp(0.0, 1.0)
+                    },
                     temp_motor,
                     risco_cinetico,
                     on_grass,
-                    p.steer.abs().clamp(0.0, 1.0),
+                    if crate::honest_car::engine_strain_on() {
+                        crate::honest_car::engine_strain(p.drive_torque_out, p.brake_cmd, p.brake_torque_max)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        p.steer.abs().clamp(0.0, 1.0)
+                    },
                     estagnado,
                 ]);
                 // BODY BLOCK slots 6-7 — the body half, filled HERE because the values
@@ -3164,6 +3202,9 @@ impl GpuCtx {
                 if crate::honest_car::hole_physics() {
                     s.config_flags |= universe::gpu::physics::HOLE_PHYSICS_FLAG;
                 }
+                if crate::honest_car::honest_grip() {
+                    s.config_flags |= universe::gpu::physics::HONEST_GRIP_FLAG;
+                }
                 fused_phys.push(s);
             }
             let off = |field: usize| (field / 4) as u32;
@@ -3246,6 +3287,7 @@ impl GpuCtx {
             f64s[f64head::WALL_DRAIN] = WALL_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
             f64s[f64head::STAG_DRAIN] = STAG_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
             f64s[f64head::IMPACT_LIFE] = crate::honest_car::impact_life_per_j();
+            f64s[f64head::FUEL_RATE] = crate::honest_car::fuel_rate_slot();
             if let Some(c) = chain.as_ref() {
                 f64s[f64head::LIFE_CAP] = c.life_cap;
                 f64s[f64head::HOLE_DRAIN] = c.hole_drain;
@@ -3339,7 +3381,11 @@ impl GpuCtx {
                 dt,
                 half_track: chain.as_ref().map_or(1.0, |c| c.half_track),
                 honest_life: crate::honest_car::life_bits(),
-                _pad1: 0,
+                off_brake: off(std::mem::offset_of!(PhysicsStateGpu, brake_cmd)),
+                off_brake_max: off(std::mem::offset_of!(PhysicsStateGpu, brake_torque_max)),
+                off_out_drive: out_off(std::mem::offset_of!(Po, drive_torque_out)),
+                _pad2: 0,
+                _pad3: 0,
             };
             self.race_body
                 .as_mut()
@@ -3412,6 +3458,10 @@ impl GpuCtx {
                     off_steer: po(std::mem::offset_of!(Ps, steer)),
                     off_brake: po(std::mem::offset_of!(Ps, brake_cmd)),
                     off_engine_temp: po(std::mem::offset_of!(Ps, engine_temp)),
+                    strain_on: crate::honest_car::engine_strain_on() as u32,
+                    off_drive: po(std::mem::offset_of!(Ps, drive_torque_out)),
+                    off_brake_max: po(std::mem::offset_of!(Ps, brake_torque_max)),
+                    _ps: 0,
                 };
                 self.race_sense.as_mut().unwrap().upload(&sp, &sin, &line);
             }
@@ -4523,10 +4573,25 @@ impl GpuCtx {
                 let mut motor_trace =
                     (diagnostic_being == Some(i)).then(|| MotorTrace::from_mapping(mapped));
                 let mut override_cause = OverrideCause::None;
-                // carro C3: the single pedal removes the low-speed brake gate.
+                // carro C3 (#312): one signed pedal on row 0; its negative half is the
+                // brake at every speed (no low-speed gate); row 2 is not read.
                 let m_brake = if crate::honest_car::single_pedal() {
+                    if let Some(t) = motor_trace.as_mut() {
+                        t.brake_suppression = crate::native_action::BrakeSuppression::SinglePedal;
+                        t.after_modulation[2] = crate::honest_car::signed_pedal(mapped.after_head[0]).1;
+                    }
+                    crate::honest_car::signed_pedal(mapped.after_head[0]).1
+                } else if crate::honest_car::brake_to_zero() {
+                    // #313: the brake works at every speed (no 2 m/s gate).
                     let bb = mapped.after_modulation[2];
-                    if bb <= 0.0 { 0.0 } else { bb }
+                    if bb <= 0.0 {
+                        0.0
+                    } else {
+                        if let Some(t) = motor_trace.as_mut() {
+                            t.brake_suppression = crate::native_action::BrakeSuppression::None;
+                        }
+                        bb
+                    }
                 } else {
                     mapped.command.brake
                 };
@@ -4666,7 +4731,13 @@ impl GpuCtx {
                     let o = crate::honest_car::actuate(prev, tgt, crate::honest_car::steps(dt), single);
                     (s.throttle, s.steer, s.brake_cmd) = (o[0], o[1], o[2]);
                     if let Some(trace) = motor_trace.as_mut() {
-                        trace.actuator = Some(crate::native_action::ActuatorTrace { previous: prev, target: tgt, applied: o });
+                        trace.actuator = Some(crate::native_action::ActuatorTrace {
+                            pedal_mode: if single { "signed_single_pedal" } else { "two_pedals" },
+                            pedal_command: if single { trace.after_head[0] } else { tt - tb },
+                            previous: prev,
+                            target: tgt,
+                            applied: o,
+                        });
                     }
                 }
                 // ── GEARBOX (parity with motor.rs:2451-2494) ───────────────────────
@@ -4996,6 +5067,11 @@ impl GpuCtx {
         if crate::honest_car::hole_physics() && self.organism.is_none() {
             for state in &mut phys_states {
                 state.config_flags |= universe::gpu::physics::HOLE_PHYSICS_FLAG;
+            }
+        }
+        if crate::honest_car::honest_grip() && self.organism.is_none() {
+            for state in &mut phys_states {
+                state.config_flags |= universe::gpu::physics::HONEST_GRIP_FLAG;
             }
         }
         let ok = if let Some(organism) = self.organism.as_ref() {

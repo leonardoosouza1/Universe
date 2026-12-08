@@ -103,6 +103,9 @@ pub enum BrakeSuppression {
     LowSpeedGate,
     ThrottleCancellation,
     ReverseOverride,
+    /// carro `--single-pedal` (#312): the brake is the negative half of the signed pedal
+    /// (output row 0); output row 2 is not read.
+    SinglePedal,
 }
 
 /// Names the final command override observed before physics.
@@ -164,6 +167,11 @@ pub struct MotorTrace {
 /// (throttle, steer, brake).
 #[derive(Clone, Copy, Serialize)]
 pub struct ActuatorTrace {
+    /// "signed_single_pedal" (row 0 = pedal, + throttle, - brake; row 2 ignored) or
+    /// "two_pedals".
+    pub pedal_mode: &'static str,
+    /// The pedal the brain asked (row 0 after the head; meaningful in single-pedal mode).
+    pub pedal_command: f32,
     pub previous: [f32; 3],
     pub target: [f32; 3],
     pub applied: [f32; 3],

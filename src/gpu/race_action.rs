@@ -67,6 +67,8 @@ pub struct RaceParams {
 pub const HONEST_NO_DAMAGE: u32 = 1;
 pub const HONEST_SINGLE_PEDAL: u32 = 2;
 pub const HONEST_ACTUATORS: u32 = 4;
+/// #313: the brake works at every speed (no 2 m/s gate).
+pub const HONEST_NO_BRAKE_GATE: u32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -388,10 +390,14 @@ pub mod f64head {
     pub const GANHO: usize = 4;
     /// carro `--impact-life-cost`: life ticks lost per joule of impact energy (0 = off).
     pub const IMPACT_LIFE: usize = 5;
+    /// carro C5 `--fuel-rate`: consumption multiplier (0 = historical, no multiply).
+    pub const FUEL_RATE: usize = 6;
 }
 /// `BodyParams::honest_life` bits.
 pub const HONEST_CAP_LOSS: u32 = 1;
 pub const HONEST_DAMAGE_KILLS: u32 = 2;
+/// #313 `--engine-strain`: throttle against the brakes adds damage (race_post).
+pub const HONEST_ENGINE_STRAIN: u32 = 4;
 
 pub const LIFE_ALIVE: u32 = 1;
 pub const LIFE_POS: u32 = 2;
@@ -450,7 +456,13 @@ pub struct BodyParams {
     /// carro: bit0 hits lower the life capacity (`--no-life-regen`), bit1 damage >= 1
     /// kills (`--damage-kills`); 0 = historical.
     pub honest_life: u32,
-    pub _pad1: u32,
+    /// #313 engine strain: word offsets of the applied brake and the brake torque in the
+    /// physics input, and of the drive torque in the physics output.
+    pub off_brake: u32,
+    pub off_brake_max: u32,
+    pub off_out_drive: u32,
+    pub _pad2: u32,
+    pub _pad3: u32,
 }
 
 #[repr(C)]
@@ -743,6 +755,11 @@ pub struct SenseParams {
     pub off_steer: u32,
     pub off_brake: u32,
     pub off_engine_temp: u32,
+    /// #313: 1 = ch70 carries the damage and ch74 the engine strain.
+    pub strain_on: u32,
+    pub off_drive: u32,
+    pub off_brake_max: u32,
+    pub _ps: u32,
 }
 
 #[repr(C)]

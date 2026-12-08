@@ -100,11 +100,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("--reconstruct-terrain requires metadata.no_holes boolean")?;
         universe::world::NO_HOLES.store(no_holes, std::sync::atomic::Ordering::Relaxed);
     }
+    let previous_density = universe::world::hole_density();
+    if reconstruct_terrain {
+        universe::world::set_hole_density(options.metadata["hole_density"].as_f64().unwrap_or(1.0) as f32);
+    }
     let world = {
         let _quiet = universe::world::silence_map_diag();
         universe::world::VoxelWorld::new(reader.header.world_seed, width)
     };
     universe::world::NO_HOLES.store(previous_no_holes, std::sync::atomic::Ordering::Relaxed);
+    universe::world::set_hole_density(previous_density);
     let track: Vec<[f32; 2]> = world.waypoints_world.iter().map(|p| [p.x, p.y]).collect();
     options.metadata["lap_distance"] = serde_json::json!(world.lap_distance);
     if reconstruct_terrain {
