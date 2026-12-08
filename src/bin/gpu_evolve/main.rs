@@ -110,6 +110,7 @@ mod visual_telemetry;
 mod wall_probes;
 mod obstacles;
 mod idle;
+mod abuse;
 mod drive;
 mod dyn_holes;
 
@@ -381,6 +382,10 @@ struct TrackEval {
     laps_closed: Vec<u32>,
     lap_m: f64,
     tank: f32,
+    /// junto7: final damage of every car (`--score-intact`).
+    damage: Vec<f32>,
+    /// junto7: (abuse deaths, overheat deaths) of this pass.
+    abuse_deaths: (usize, usize),
 }
 
 /// `--piece-stats` (#292): the piece table of a challenge / drill world in progress
@@ -652,7 +657,7 @@ fn evaluate_on_world(
                 // Vida CHEIA (ver doc da função: held-out mede rota, não orçamento de fôlego),
                 // unless the training life budget was asked for (`EvalRules::earned_life`).
                 life_left: if earned_life {
-                    LIFE_START as f64
+                    life_start() as f64
                 } else {
                     n_ticks as f64
                 },
@@ -855,6 +860,13 @@ fn evaluate_on_world(
         println!("  [ticks] pass {} track {} simulated {ticks_simulated}/{n_ticks}", ctx.pass_label.0, ctx.pass_label.1);
         ctx.pass_ticks.push(serde_json::json!({"kind": ctx.pass_label.0, "track": ctx.pass_label.1, "simulated": ticks_simulated, "horizon": n_ticks}));
     }
+    // junto7: abuse / overheat deaths of this pass (abuse.rs).
+    let abuse_deaths = if crate::abuse::on() {
+        println!("  {}", crate::abuse::pass_line(ctx.pass_label.0, ctx.pass_label.1, &ctx.abuse));
+        crate::abuse::deaths(&ctx.abuse)
+    } else {
+        (0, 0)
+    };
 
     let mut fitness_ho: Vec<f64> = match modo_fitness {
         "dist" => dist_acum,
@@ -964,6 +976,8 @@ fn evaluate_on_world(
     }
 
     TrackEval {
+        damage: states.iter().map(|s| s.dano).collect(),
+        abuse_deaths,
         alive: states.iter().map(|s| s.life_left > 0.0).collect(),
         fitness: fitness_ho,
         laps_closed,
@@ -1588,6 +1602,12 @@ pub(crate) fn run(argv: Vec<String>) {
     let mut held_out_cada: usize = 5;
     // `--tracks-per-gen K|all` (multitrack.rs): None = one track per generation, unchanged.
     let mut tracks_per_gen: Option<multitrack::TracksPerGen> = None;
+    // junto7: `--skip-train-pass` (the train pass serves as multitrack track 0), `--score-intact`
+    // (per-track fitness x (1 - final damage)), `--life-earn` given explicitly (re-enables life
+    // regen under `--honest-car`).
+    let mut skip_train_pass = false;
+    let mut score_intact = false;
+    let mut life_earn_explicit = false;
     // `--held-out-own-tank`: held-out with its own tank and the training refuel.
     let mut held_out_own_tank = false;
     // `--piece-stats` (#292, piece_stats.rs): per piece type of a challenge/drill track.
@@ -2918,6 +2938,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     i += 1;
                     if i < args.len() {
                         life_earn = args[i].parse().unwrap_or(0.0);
+                        life_earn_explicit = true;
                     }
                 }
                 "--width" => {
@@ -3240,6 +3261,32 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 "--end-when-all-dead" => {
                     crate::idle::END_WHEN_ALL_DEAD.store(true, Ordering::Relaxed);
+                }
+                // junto7 (opt-in): abuse / overheat cost life (abuse.rs); birth budget; passes; score.
+                "--abuse-kill-s" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--abuse-kill-s", args.get(i));
+                    crate::abuse::ABUSE_KILL_S.store(v, Ordering::Relaxed);
+                }
+                "--overheat-kill-s" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--overheat-kill-s", args.get(i));
+                    crate::abuse::OVERHEAT_KILL_S.store(v, Ordering::Relaxed);
+                }
+                "--life-start-s" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--life-start-s", args.get(i));
+                    if v <= 0.0 {
+                        eprintln!("ERROR --life-start-s needs seconds > 0");
+                        crate::batch::exit(2);
+                    }
+                    LIFE_START_TICKS.store(((v * 64.0).round() as i64).max(1), Ordering::Relaxed);
+                }
+                "--skip-train-pass" => {
+                    skip_train_pass = true;
+                }
+                "--score-intact" => {
+                    score_intact = true;
                 }
                 // junto-fix owner decisions 12-08 (opt-in).
                 "--reverse-by-throttle" => {
@@ -3727,6 +3774,20 @@ pub(crate) fn run(argv: Vec<String>) {
             }
             i += 1;
         }
+    }
+    // junto7: an explicit `--life-earn E` (E > 0) means "life must be earned": it overrides
+    // the `--no-life-regen` that `--honest-car` implies (an explicit `--no-life-regen` loses too).
+    if life_earn_explicit && life_earn > 0.0 && crate::honest_car::no_life_regen() {
+        crate::honest_car::NO_LIFE_REGEN.store(false, Ordering::Relaxed);
+        println!(
+            "  [life] --life-earn {life_earn} given: life regen ON (overrides the no-life-regen of --honest-car); birth {} ticks, cap {}",
+            life_start(),
+            if life_cap_arg > 0 { format!("{life_cap_arg} ticks") } else { "default".to_string() }
+        );
+    }
+    if (skip_train_pass || score_intact) && tracks_per_gen.is_none() {
+        eprintln!("ERROR --skip-train-pass / --score-intact need --tracks-per-gen");
+        crate::batch::exit(2);
     }
 
     if start_formation && largada_aleatoria {
@@ -7481,7 +7542,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     // Earned-life runs start with a finite 30-second exploration budget.
                     // New ordered progress must buy every additional second.
                     life_left: if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
-                        LIFE_START as f64
+                        life_start() as f64
                     } else {
                         n_ticks as f64
                     },
@@ -8767,7 +8828,7 @@ pub(crate) fn run(argv: Vec<String>) {
 
             if let Some(ecology) = ecology.as_mut() {
                 let birth_life = if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
-                    LIFE_START as f64
+                    life_start() as f64
                 } else {
                     n_ticks.max(1) as f64
                 };
@@ -8959,6 +9020,14 @@ pub(crate) fn run(argv: Vec<String>) {
         // junto-fix #317: the training pass's clocks (later passes reuse ctx.idle).
         let idle_train = ctx.idle.clone();
         let noprog_train = ctx.noprog.clone(); // junto-fix H2
+        // junto7: the training pass's abuse accounts (later passes reuse ctx.abuse).
+        let abuse_train = ctx.abuse.clone();
+        let train_abuse_deaths = crate::abuse::deaths(&abuse_train);
+        // junto7: abuse / overheat deaths of the passes that produce the selection score.
+        let mut gen_abuse_deaths = if tracks_per_gen.is_some() { (0, 0) } else { train_abuse_deaths };
+        if crate::abuse::on() {
+            println!("  {}", crate::abuse::pass_line("train", world_seed_atual, &abuse_train));
+        }
         let ticks_simulated = executed_ticks;
         let executed_ticks = if episode_end_reason == "all_dead" { n_ticks } else { executed_ticks };
         if crate::idle::end_when_all_dead() || crate::idle::idle_on() || crate::idle::noprog_on() {
@@ -8967,7 +9036,11 @@ pub(crate) fn run(argv: Vec<String>) {
                 ctx.idle_retired_total,
                 if crate::idle::noprog_on() { format!(" no_progress_retired_total {}", ctx.noprog_retired_total) } else { String::new() }
             );
-            ctx.pass_ticks.push(serde_json::json!({"gen": gen_abs, "kind": ctx.pass_label.0, "track": ctx.pass_label.1, "simulated": ticks_simulated, "horizon": n_ticks, "end": episode_end_reason}));
+            let mut entry = serde_json::json!({"gen": gen_abs, "kind": ctx.pass_label.0, "track": ctx.pass_label.1, "simulated": ticks_simulated, "horizon": n_ticks, "end": episode_end_reason});
+            if skip_train_pass {
+                entry["serves_as"] = serde_json::json!("multitrack track 0 (--skip-train-pass)");
+            }
+            ctx.pass_ticks.push(entry);
         }
         let n_ticks = executed_ticks;
         println!("  [gputick] gen {gen_abs} {}", ctx.path_line());
@@ -9476,7 +9549,62 @@ pub(crate) fn run(argv: Vec<String>) {
                 };
                 let mut per_track: Vec<Vec<f64>> = Vec::new();
                 let mut laps_m: Vec<f64> = Vec::new();
-                for &s in &seeds {
+                // junto7 `--skip-train-pass`: the training pass just ran on `seeds[0]` from
+                // the canonical start with the multitrack rules (state reset, own tank,
+                // training refuel and life), so it IS that track's evaluation: its fitness
+                // (after the same cost discount) is taken and the pass is not simulated twice.
+                // Every condition under which the two passes could differ is refused.
+                let train_is_track0 = if skip_train_pass {
+                    let mut why: Vec<&str> = Vec::new();
+                    if seeds.first() != Some(&world_seed_atual) { why.push("train track != first multitrack track"); }
+                    if organism_taxi { why.push("organism"); }
+                    if fantasma_on { why.push("--ghost"); }
+                    if hippocampus_on() { why.push("hippocampus"); }
+                    if ecology.is_some() { why.push("ecology"); }
+                    if PORTAL_CURVA.load(Ordering::Relaxed) { why.push("--curve-portal"); }
+                    if !same_start || largada_aleatoria || start_formation { why.push("start is not the canonical --same-start"); }
+                    if ctx.obstacles.is_some() { why.push("--obstacles"); }
+                    if !ctx.stations.is_empty() || ctx.predator.is_some() || !ctx.thermal.is_empty() || !ctx.sensor_cost.is_empty() {
+                        why.push("hostile world (stations/predator/tyre thermal/sensor cost)");
+                    }
+                    if resume_state.is_some() { why.push("--resume-state"); }
+                    if !why.is_empty() {
+                        eprintln!("ERROR --skip-train-pass: the training pass cannot stand for multitrack track 0 here: {}", why.join(", "));
+                        crate::batch::exit(2);
+                    }
+                    true
+                } else {
+                    false
+                };
+                for (t_idx, &s) in seeds.iter().enumerate() {
+                    if train_is_track0 && t_idx == 0 {
+                        gen_abuse_deaths.0 += train_abuse_deaths.0;
+                        gen_abuse_deaths.1 += train_abuse_deaths.1;
+                        let mut f = fitness[..n_seres].to_vec();
+                        if score_intact {
+                            for (x, st) in f.iter_mut().zip(&states) {
+                                *x *= (1.0 - f64::from(st.dano)).max(0.0);
+                            }
+                        }
+                        let laps: Vec<f64> = f.iter().map(|x| x / lap_dist).collect();
+                        println!(
+                            "  [multitrack] gen {gen_abs:4} seed {s} (lap {:.0} m, tank {:.4}): \
+                             median {:.0} m ({:.3} laps) max {:.0} m ({:.3} laps) · alive {}/{} \
+                             · closed >=1 lap {} · from the train pass (--skip-train-pass)",
+                            lap_dist,
+                            FUEL_TANK.load(Ordering::Relaxed),
+                            multitrack::median(&f),
+                            multitrack::median(&laps),
+                            multitrack::max(&f),
+                            multitrack::max(&laps),
+                            states[..n_seres].iter().filter(|st| st.life_left > 0.0).count(),
+                            n_seres,
+                            voltas_reais[..n_seres].iter().filter(|l| **l >= 1).count()
+                        );
+                        per_track.push(f);
+                        laps_m.push(lap_dist);
+                        continue;
+                    }
                     let w = multitrack_worlds.entry(s).or_insert_with(|| {
                         let _q = universe::world::silence_map_diag();
                         VoxelWorld::new(s, width_for(s, track_width))
@@ -9500,6 +9628,15 @@ pub(crate) fn run(argv: Vec<String>) {
                         &kan_knots_global,
                         rules,
                     );
+                    let mut ev = ev;
+                    gen_abuse_deaths.0 += ev.abuse_deaths.0;
+                    gen_abuse_deaths.1 += ev.abuse_deaths.1;
+                    if score_intact {
+                        // junto7 `--score-intact`: metres x (1 - final damage), before the min.
+                        for (x, d) in ev.fitness.iter_mut().zip(&ev.damage) {
+                            *x *= (1.0 - f64::from(*d)).max(0.0);
+                        }
+                    }
                     let laps: Vec<f64> = ev.fitness.iter().map(|f| f / ev.lap_m).collect();
                     println!(
                         "  [multitrack] gen {gen_abs:4} seed {s} (lap {:.0} m, tank {:.4}): \
@@ -9534,6 +9671,12 @@ pub(crate) fn run(argv: Vec<String>) {
             } else {
                 None
             };
+        if crate::abuse::on() {
+            println!(
+                "  [abuse] gen {gen_abs} abuse_deaths {} overheat_deaths {} (selection passes) · train pass abuse_deaths {} overheat_deaths {}",
+                gen_abuse_deaths.0, gen_abuse_deaths.1, train_abuse_deaths.0, train_abuse_deaths.1
+            );
+        }
         let selection_fitness =
             school_batch::selection_scores(&fitness, school_aggregates.as_deref(), school_bench);
         // carro-vivo stage: one score per genome (mean U over its K replicas).
@@ -9683,6 +9826,14 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 if crate::idle::noprog_on() {
                     rec["no_progress_retired"] = serde_json::json!(noprog_train.get(i).is_some_and(|c| c.retired));
+                }
+                // junto7: abuse / overheat accounts (keys only with the flags).
+                if crate::abuse::on() {
+                    let c = abuse_train.get(i).cloned().unwrap_or_default();
+                    rec["death_cause"] = serde_json::json!(c.cause);
+                    rec["death_tick"] = serde_json::json!(c.died_tick);
+                    rec["abuse_s"] = serde_json::json!(c.abuse_ticks as f64 / 64.0);
+                    rec["overheat_s"] = serde_json::json!(c.overheat_ticks as f64 / 64.0);
                 }
                 rec
             })
@@ -10011,7 +10162,8 @@ pub(crate) fn run(argv: Vec<String>) {
                 .map(|i| population_seed_for(pop_seed, i))
                 .collect();
             let lap_path = format!("{}/laps_gen{:04}.jsonl", out_dir, gen_abs);
-            if let Err(e) = laps::write_jsonl(&lap_path, &lap_records, &lap_seeds) {
+            let lap_deaths: Vec<Option<&str>> = abuse_train.iter().map(|c| c.cause).collect();
+            if let Err(e) = laps::write_jsonl_with_death(&lap_path, &lap_records, &lap_seeds, &lap_deaths) {
                 eprintln!(
                     "[gen {:4}] WARNING: could not write {}: {}",
                     gen_abs, lap_path, e

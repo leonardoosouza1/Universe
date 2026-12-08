@@ -303,6 +303,12 @@ pub static STAG_LIFE_DRAIN: crate::tl::TlI64 = crate::tl::TlI64::new(0);
 /// At the default `life_earn = 12`, continued survival still requires new ordered
 /// progress above 64/12 = 5.33 m/s; stopping consumes this finite budget.
 pub const LIFE_START: i64 = 1920;
+/// junto7 `--life-start-s S`: the birth budget of earned-life runs (default `LIFE_START`).
+pub static LIFE_START_TICKS: crate::tl::TlI64 = crate::tl::TlI64::new(LIFE_START);
+#[inline]
+pub fn life_start() -> i64 {
+    LIFE_START_TICKS.load(Ordering::Relaxed)
+}
 /// Accumulated-life ceiling in ticks. The 60-second default is deliberately larger
 /// than the 30-second birth budget: early clean progress can be stored to cross a
 /// later slow corner, while a newborn that does not move still dies after 30 seconds.

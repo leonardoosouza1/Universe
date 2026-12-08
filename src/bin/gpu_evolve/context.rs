@@ -157,6 +157,8 @@ pub struct GpuCtx {
     /// junto-fix H2: the no-progress clock of every car (`--no-progress-timeout`).
     pub noprog: Vec<crate::idle::IdleClock>,
     pub noprog_retired_total: u64,
+    /// junto7 `--abuse-kill-s` / `--overheat-kill-s`: one account per car of the current pass.
+    pub abuse: Vec<crate::abuse::AbuseClock>,
     /// junto-fix #317 T2: kind and track seed of the current evaluation pass, and the ticks
     /// simulated by every pass (written to gputick.meta.json when T1/T2 are on).
     pub pass_label: (&'static str, u64),
@@ -896,6 +898,7 @@ impl GpuCtx {
             idle_retired_total: 0,
             noprog: Vec::new(),
             noprog_retired_total: 0,
+            abuse: Vec::new(),
             pass_label: ("train", 0),
             pass_ticks: Vec::new(),
             dyn_holes: None,
@@ -2339,6 +2342,23 @@ impl GpuCtx {
                     states[i].life_left = 0.0;
                     self.noprog_retired_total += 1;
                 }
+            }
+        }
+        // junto7 `--abuse-kill-s` / `--overheat-kill-s` (abuse.rs): life cost of the state the
+        // previous tick left (applied pedals, engine temperature), before any path reads life.
+        if crate::abuse::on() {
+            if tick_idx == 0 || self.abuse.len() != n {
+                self.abuse = vec![crate::abuse::AbuseClock::default(); n];
+            }
+            let cap = life_cap().max(1) as f64;
+            let (sa, so) = (
+                crate::abuse::ABUSE_KILL_S.load(Ordering::Relaxed),
+                crate::abuse::OVERHEAT_KILL_S.load(Ordering::Relaxed),
+            );
+            for i in 0..n {
+                let p = &states[i].phys;
+                let (thr, brk, temp) = (p.throttle, p.brake_cmd, p.engine_temp);
+                self.abuse[i].step(thr, brk, temp, cap, sa, so, &mut states[i].life_left, tick_idx);
             }
         }
         // gputick S3: one submission + one readback when nothing on the host needs the

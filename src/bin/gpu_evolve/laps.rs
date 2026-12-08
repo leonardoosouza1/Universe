@@ -260,11 +260,25 @@ fn median(v: &mut [f32]) -> Option<f32> {
 /// (`population_seed_for`), a missing entry written as `0`. The two scalars are formatted
 /// by hand (both numeric, nothing to escape) to keep that key order — `json!` sorts.
 pub fn write_jsonl(path: &str, records: &[Vec<LapRecord>], seeds: &[u64]) -> std::io::Result<()> {
+    write_jsonl_with_death(path, records, seeds, &[])
+}
+
+/// junto7: as [`write_jsonl`], plus a `"death"` key on the line of every being whose death
+/// cause is known (`abuse`, `overheat`); lines without a cause are byte-identical.
+pub fn write_jsonl_with_death(
+    path: &str,
+    records: &[Vec<LapRecord>],
+    seeds: &[u64],
+    deaths: &[Option<&str>],
+) -> std::io::Result<()> {
     let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
     for (i, laps) in records.iter().enumerate() {
         let seed = seeds.get(i).copied().unwrap_or(0);
         let laps_json = serde_json::to_string(laps).map_err(std::io::Error::other)?;
-        writeln!(w, "{{\"being\":{i},\"seed\":{seed},\"laps\":{laps_json}}}")?;
+        match deaths.get(i).copied().flatten() {
+            Some(d) => writeln!(w, "{{\"being\":{i},\"seed\":{seed},\"laps\":{laps_json},\"death\":\"{d}\"}}")?,
+            None => writeln!(w, "{{\"being\":{i},\"seed\":{seed},\"laps\":{laps_json}}}")?,
+        }
     }
     w.flush()
 }
