@@ -4120,6 +4120,14 @@ impl GpuCtx {
                 (!self.brain_control_direct).then_some(&self.brain),
                 fresh_neural_sample,
             );
+            // The modular dispatch was encoded above in this same encoder, so the copy
+            // holds the layer state its motor read on this tick.
+            if let (true, Some(modular)) = (fresh_neural_sample, self.modular.as_ref()) {
+                self.driving_diagnostics
+                    .as_ref()
+                    .unwrap()
+                    .record_modular_state(&mut enc, modular);
+            }
         }
         self.queue.submit(Some(enc.finish()));
 

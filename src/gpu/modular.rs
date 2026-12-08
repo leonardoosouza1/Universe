@@ -821,7 +821,12 @@ impl ModularGpu {
         use wgpu::BufferUsages as U;
         let buf_params = mk("modular-params", std::mem::size_of::<Params>(), U::UNIFORM | U::COPY_DST);
         let buf_weights = mk("modular-weights", cap * layout.stride * 4, U::STORAGE | U::COPY_DST);
-        let buf_state = mk("modular-state", cap * layout.state_stride * 4, U::STORAGE | U::COPY_DST);
+        // COPY_SRC: `--driving-diagnostics` copies the observed car's layer state out.
+        let buf_state = mk(
+            "modular-state",
+            cap * layout.state_stride * 4,
+            U::STORAGE | U::COPY_DST | U::COPY_SRC,
+        );
         let buf_out = mk("modular-out", cap * 16, U::STORAGE | U::COPY_SRC | U::COPY_DST);
         let buf_readback = mk("modular-readback", cap * 16, U::MAP_READ | U::COPY_DST);
         let s = Self {
@@ -946,6 +951,47 @@ impl ModularGpu {
         drop(data);
         self.buf_readback.unmap();
         out
+    }
+
+    /// Layer layout of the recurrent state of one car: `(kind, width, offset)` per layer,
+    /// offsets in f32 inside the car's `state_stride` block.
+    pub fn state_layers(&self) -> Vec<(LayerKind, usize, usize)> {
+        self.template
+            .layers
+            .iter()
+            .zip(&self.layout.layers)
+            .map(|(l, a)| (l.kind, l.width, a[7] as usize))
+            .collect()
+    }
+
+    /// Records a copy of car `being`'s layer state (`state_stride` f32, the values the
+    /// last dispatch wrote, i.e. the `h` the motor read on that tick) into
+    /// `destination` at `destination_offset`. Read-only for the simulation.
+    pub fn copy_state_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        destination: &wgpu::Buffer,
+        being: usize,
+        destination_offset: u64,
+    ) -> Result<(), String> {
+        if being >= self.capacity {
+            return Err(format!(
+                "modular state: car {being} outside capacity {}",
+                self.capacity
+            ));
+        }
+        let bytes = (self.layout.state_stride * 4) as u64;
+        if destination_offset % 4 != 0 || destination_offset + bytes > destination.size() {
+            return Err("modular state does not fit its destination".into());
+        }
+        encoder.copy_buffer_to_buffer(
+            &self.buf_state,
+            being as u64 * bytes,
+            destination,
+            destination_offset,
+            bytes,
+        );
+        Ok(())
     }
 
     /// Wave word stride the kernel assumes (for a static check).
