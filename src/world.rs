@@ -248,7 +248,7 @@ impl VoxelWorld {
                     // Bloco tem ~6-8.5m de lado; só perfura pista larga o bastante pra
                     // sobrar corredor pro chassi (2m×2.6m) — achado "overlay incondicional
                     // sem consultar largura restante".
-                    if grid[idx] == VoxelType::Road && track_width >= 12.0 {
+                    if grid[idx] == VoxelType::Road && track_width >= hole_min_width_m(_seed) {
                         grid[idx] = VoxelType::Hole;
                     }
                 }
@@ -1902,8 +1902,23 @@ pub fn track_elevation_for_seed(seed: u64) -> (f32, f32) {
 /// currículo, `do_curriculo`, cujo traçado é geometricamente distinto do que
 /// `procedural_waypoints(seed)` geraria sozinho). `largura_cells`: largura da
 /// pista em CÉLULAS (metros / cell_size), usada só pelo ramo procedural.
+/// Narrowest road (m) that receives holes: 12 m everywhere, 10 m in the gauntlet band,
+/// whose generator keeps every hole cell >= 1 m clear of the centre line
+/// (`challenge_track::gauntlet::holes`).
+pub fn hole_min_width_m(seed: u64) -> f32 {
+    if crate::challenge_track::gauntlet::in_band(seed) {
+        crate::challenge_track::gauntlet::holes::HOLES_MIN_WIDTH_M
+    } else {
+        12.0
+    }
+}
+
 pub fn track_holes_for_seed(seed: u64, waypoints: &[Vec2], largura_cells: f32) -> Vec<Vec2> {
     match seed {
+        // Gauntlet band: `holes_per_km` from the seed, see `challenge_track::gauntlet::holes`.
+        s if crate::challenge_track::gauntlet::in_band(s) => {
+            crate::challenge_track::gauntlet::holes::holes_cells(s, waypoints, largura_cells * 3.0)
+        }
         // Dubai / Interlagos — sem buracos (fase de aprendizado).
         123 | 64 => vec![],
 
