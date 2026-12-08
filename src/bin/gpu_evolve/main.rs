@@ -734,6 +734,9 @@ fn evaluate_on_world(
     }
     width_pass_line(ctx.pass_label.0, ctx.pass_label.1, track_width, world_ho, &states); // junto-fix H1
 
+    // gpuloop: with `--batch-shared-device` the evaluation ticks join the batch rounds too
+    // (they used to submit and wait outside them); no effect otherwise.
+    let batch_loop = batch::tick_loop_enter();
     let mut ticks_simulated = n_ticks;
     let dt = 1.0_f32 / 64.0;
     for tick_i in 0..n_ticks {
@@ -864,6 +867,7 @@ fn evaluate_on_world(
             break;
         }
     }
+    batch::tick_loop_leave(batch_loop);
     // junto-fix O-M2: every box still active at the end of THIS pass gets its line now
     // (it used to be closed at the next pass's tick 0, or lost after the last pass).
     if let Some(o) = ctx.obstacles.as_mut() {

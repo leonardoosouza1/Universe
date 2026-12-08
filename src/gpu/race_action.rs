@@ -523,8 +523,11 @@ pub struct RaceBodyGpu {
     capacity: usize,
     pipeline_life: wgpu::ComputePipeline,
     pipeline_post: wgpu::ComputePipeline,
+    /// gpuloop: parallel `track_progress` (one workgroup per being) before `race_post`.
+    pipeline_progress: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     buf_params: wgpu::Buffer,
+    buf_progress: wgpu::Buffer,
     buf_in: wgpu::Buffer,
     pub buf_out: wgpu::Buffer,
     pub buf_f64: wgpu::Buffer,
@@ -548,7 +551,8 @@ impl RaceBodyGpu {
             // binding 5 (physics output) is written by the S5 yaw.
             entries.push(storage_entry(b, b != 5));
         }
-        for b in 8..=11u32 {
+        // binding 12 (gpuloop): `race_progress` output, read by `race_post`.
+        for b in 8..=12u32 {
             entries.push(storage_entry(b, false));
         }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -572,6 +576,7 @@ impl RaceBodyGpu {
         };
         let pipeline_life = mk_pipe("race_life");
         let pipeline_post = mk_pipe("race_post");
+        let pipeline_progress = mk_pipe("race_progress");
         use wgpu::BufferUsages as U;
         let mk = |label: &str, bytes: usize, usage: U| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -594,14 +599,17 @@ impl RaceBodyGpu {
             U::STORAGE | U::COPY_DST | U::COPY_SRC,
         );
         let buf_track = mk("race-body-track", 16, U::STORAGE | U::COPY_DST);
+        let buf_progress = mk("race-body-progress", cap * 8, U::STORAGE);
         Self {
             device,
             queue,
             capacity: cap,
             pipeline_life,
             pipeline_post,
+            pipeline_progress,
             layout,
             buf_params,
+            buf_progress,
             buf_in,
             buf_out,
             buf_f64,
@@ -692,6 +700,7 @@ impl RaceBodyGpu {
                 e(9, &race.buf_out),
                 e(10, &self.buf_out),
                 e(11, &self.buf_f64),
+                e(12, &self.buf_progress),
             ],
         });
         self.group = Some((key, group));
@@ -707,6 +716,17 @@ impl RaceBodyGpu {
     ) {
         self.ensure_group(race, b);
         let group = &self.group.as_ref().unwrap().1;
+        // gpuloop: the chain's track progress, one workgroup per being, in its own pass
+        // (the pass boundary orders it before `race_post`, which reads `buf_progress`).
+        if post && self.last_params.is_some_and(|p| p.chain_on != 0) {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pass-race-progress"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline_progress);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(n as u32, 1, 1);
+        }
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(if post { "pass-race-post" } else { "pass-race-life" }),
             timestamp_writes: None,
@@ -982,14 +1002,17 @@ impl RaceSenseGpu {
             self.group = Some((key, group));
         }
         let group = &self.group.as_ref().unwrap().1;
-        for pipe in &self.pipelines {
+        for (k, pipe) in self.pipelines.iter().enumerate() {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("pass-race-sense"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+            // gpuloop: `sense_probes` (k = 0, 32 threads) and `sense_line` (k = 1, 256 threads)
+            // run one workgroup per being.
+            let groups = if k <= 1 { n as u32 } else { (n as u32).div_ceil(64) };
+            pass.dispatch_workgroups(groups, 1, 1);
         }
     }
 }

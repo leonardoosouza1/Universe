@@ -350,3 +350,149 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         cfc_state[sb + i] = h_new[i];
     }
 }
+
+// ─── gpuloop: `main` with the retina sweep spread over one workgroup per being ─────────
+// The sweep (step 2: 14 rows × 126 columns, one `legacy_encoding` per pixel) ran in ONE
+// thread per being. Here thread t < 224 owns (row = t / 16, bin = t % 16): the bin max, the
+// wall minimum of its columns and, on rows 6/7, the |v(col) - v(col-1)| terms of its columns
+// (v(col-1) of its first column is recomputed with the same call). Max, min (no NaN: the
+// distance comes from an integer) and the i32 sums do not depend on the order. Thread 0 then
+// runs steps 1, 3, 4 and 5 exactly as `main` writes them, reading the pooled bins from
+// workgroup memory. Used for small populations (the old `main` at workgroup size 1).
+var<workgroup> dg_pool: array<f32, 224>;
+var<workgroup> dg_wall: array<f32, 224>;
+var<workgroup> dg_e6: array<i32, 224>;
+var<workgroup> dg_e7: array<i32, 224>;
+
+@compute @workgroup_size(256)
+fn main_par(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let being = wid.x;
+    let t = lid.x;
+    if being >= params.n_beings { return; }
+    if t < RETINA_ROWS * POOL_BINS {
+        let row = t / POOL_BINS;
+        let bin = t % POOL_BINS;
+        let cols_per_bin: u32 = RETINA_COLS / POOL_BINS; // 7
+        let lo = bin * cols_per_bin;
+        let hi_col: u32 = select(lo + cols_per_bin, RETINA_COLS, bin == POOL_BINS - 1u);
+        var mx: i32 = -128;
+        var wmin: f32 = NO_WALL_SENTINEL;
+        var e: i32 = 0;
+        let track_edge = row == 6u || row == 7u;
+        var prev: i32 = 0;
+        if track_edge && lo > 0u {
+            let pp = read_retina_pixel(being, row, lo - 1u);
+            prev = legacy_encoding(pixel_dist_m(pp), pixel_mat(pp));
+        }
+        for (var col = lo; col < hi_col; col++) {
+            let packed = read_retina_pixel(being, row, col);
+            let mat    = pixel_mat(packed);
+            let dist_m = pixel_dist_m(packed);
+            let v = legacy_encoding(dist_m, mat);
+            if v > mx { mx = v; }
+            if mat == VOXEL_WALL && col >= WALL_COL_LO && col < WALL_COL_HI {
+                wmin = min(wmin, dist_m);
+            }
+            if track_edge {
+                if col > 0u { e += abs(v - prev); }
+                prev = v;
+            }
+        }
+        dg_pool[t] = f32(mx + 128);
+        dg_wall[t] = wmin;
+        dg_e6[t] = select(0, e, row == 6u);
+        dg_e7[t] = select(0, e, row == 7u);
+    }
+    workgroupBarrier();
+    if t != 0u { return; }
+
+    // ── 1) ch192-207 uses the OLD STATE (h from before this tick) — as `main` ──
+    let sb = being * CFC_HIDDEN;
+    var h: array<f32, 16>;
+    for (var i = 0u; i < CFC_HIDDEN; i++) {
+        h[i] = cfc_state[sb + i];
+    }
+    for (var i = 0u; i < CFC_HIDDEN; i++) {
+        let hi = h[i];
+        let abs_h = abs(hi);
+        let tanh_h = select(hi / (1.0 + abs_h), sign(hi) * 0.999, abs_h > 10.0);
+        let val = i32(clamp(tanh_h * 127.0 * 0.3, -127.0, 127.0));
+        extra_out[being * EXTRA_STRIDE + 3u + i] = f32(val);
+    }
+
+    // ── 2) reduction of the sweep ──
+    var min_wall_ahead: f32 = NO_WALL_SENTINEL;
+    var edge_sum6: i32 = 0;
+    var edge_sum7: i32 = 0;
+    for (var k = 0u; k < RETINA_ROWS * POOL_BINS; k++) {
+        min_wall_ahead = min(min_wall_ahead, dg_wall[k]);
+        edge_sum6 += dg_e6[k];
+        edge_sum7 += dg_e7[k];
+    }
+    extra_out[being * EXTRA_STRIDE + 0u] = min_wall_ahead;
+    extra_out[being * EXTRA_STRIDE + 1u] = clamp(f32(edge_sum6) / 6000.0, 0.0, 1.0);
+    extra_out[being * EXTRA_STRIDE + 2u] = clamp(f32(edge_sum7) / 6000.0, 0.0, 1.0);
+
+    // ── 3) Zone-pool — as `main` ──
+    var x: array<f32, 48>;
+    for (var c = 0u; c < POOL_BINS; c++) {
+        var acc: f32 = 0.0;
+        for (var r = 0u; r < 5u; r++) {
+            acc += dg_pool[r * POOL_BINS + c] / 127.5 - 1.0;
+        }
+        x[c] = acc * (1.0 / 5.0);
+    }
+    for (var c = 0u; c < POOL_BINS; c++) {
+        var acc: f32 = 0.0;
+        for (var r = 5u; r < 10u; r++) {
+            acc += dg_pool[r * POOL_BINS + c] / 127.5 - 1.0;
+        }
+        x[POOL_BINS + c] = acc * (1.0 / 5.0);
+    }
+    for (var c = 0u; c < POOL_BINS; c++) {
+        var mxv: f32 = -1.0e30;
+        for (var r = 10u; r < 14u; r++) {
+            let v = dg_pool[r * POOL_BINS + c] / 127.5 - 1.0;
+            if v > mxv { mxv = v; }
+        }
+        x[2u * POOL_BINS + c] = mxv;
+    }
+
+    // ── 4) CfC step — as `main` ──
+    var pre_xi: array<f32, 16>;
+    for (var r = 0u; r < CFC_HIDDEN; r++) {
+        var acc: f32 = 0.0;
+        for (var c = 0u; c < CFC_INPUT; c++) {
+            acc += cfc_weights[OFF_W_XI + r * CFC_INPUT + c] * x[c];
+        }
+        pre_xi[r] = acc;
+    }
+    var pre_hi: array<f32, 16>;
+    for (var r = 0u; r < CFC_HIDDEN; r++) {
+        var acc: f32 = 0.0;
+        for (var c = 0u; c < CFC_HIDDEN; c++) {
+            acc += cfc_weights[OFF_W_HI + r * CFC_HIDDEN + c] * h[c];
+        }
+        pre_hi[r] = acc;
+    }
+    var pre_f: array<f32, 16>;
+    for (var r = 0u; r < CFC_HIDDEN; r++) {
+        var acc: f32 = 0.0;
+        for (var c = 0u; c < CFC_HIDDEN; c++) {
+            acc += cfc_weights[OFF_W_F + r * CFC_HIDDEN + c] * h[c];
+        }
+        pre_f[r] = acc;
+    }
+    var h_new: array<f32, 16>;
+    for (var i = 0u; i < CFC_HIDDEN; i++) {
+        let b_i = cfc_weights[OFF_B_I + i];
+        let b_f = cfc_weights[OFF_B_F + i];
+        let i_gate = tanh(pre_xi[i] + pre_hi[i] + b_i);
+        let f_gate = sigmoid_(pre_f[i] + b_f);
+        let decay  = exp(-f_gate);
+        h_new[i] = h[i] * decay + i_gate * (1.0 - decay);
+    }
+    for (var i = 0u; i < CFC_HIDDEN; i++) {
+        cfc_state[sb + i] = h_new[i];
+    }
+}

@@ -60,18 +60,38 @@ type Device = (Arc<wgpu::Device>, Arc<wgpu::Queue>, String);
 static IN_BATCH: OnceLock<()> = OnceLock::new();
 static SHARED_DEVICE: OnceLock<Option<Device>> = OnceLock::new();
 static BATCHER: OnceLock<Batcher> = OnceLock::new();
+/// gpuloop: `--batch-shared-device` on the `shared:` line restores the S6 layout (one device,
+/// one queue, one submission per round). Default: every scenario opens its OWN device.
+///
+/// Why (measured 12-08, wgpu-core 24.0.5): `queue.submit` takes the device fence lock for
+/// writing (`device/queue.rs:1070`) and `device.poll(Maintain::Wait)` holds it for reading
+/// while it blocks on the GPU (`device/resource.rs:387-426`, waiting for the LAST submission
+/// of any thread). With one shared device a scenario that waits for its readback stops every
+/// other scenario from submitting, and the evaluation passes (outside the rounds) wait for
+/// each other's work: the scenarios ran one after the other. Separate devices have separate
+/// fences; the GPU interleaves their submissions. Results do not depend on the device.
+static SHARED_DEVICE_MODE: OnceLock<bool> = OnceLock::new();
 
 thread_local! {
     static ME: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OWN_DEVICE: std::cell::OnceCell<Option<Device>> = const { std::cell::OnceCell::new() };
 }
 
-/// Solo run: `open()`. Batch: the first caller opens the device, every scenario reuses it.
+fn shared_device_mode() -> bool {
+    SHARED_DEVICE_MODE.get().copied().unwrap_or(false)
+}
+
+/// Solo run: `open()`. Batch: with `--batch-shared-device` the first caller opens the device
+/// and every scenario reuses it; otherwise each scenario thread opens (once) its own device.
 pub fn device_or(open: impl FnOnce() -> Option<Device>) -> Option<Device> {
     if IN_BATCH.get().is_none() {
         return open();
     }
-    SHARED_DEVICE.get_or_init(open).clone()
+    if shared_device_mode() {
+        return SHARED_DEVICE.get_or_init(open).clone();
+    }
+    OWN_DEVICE.with(|d| d.get_or_init(open).clone())
 }
 
 struct State {
@@ -148,10 +168,31 @@ pub fn active() -> Option<(usize, &'static Batcher)> {
 }
 
 /// Called by `run` around the per-tick loop: inside it this scenario takes part in rounds.
+/// Rounds exist only with `--batch-shared-device` (one queue for all scenarios).
 pub fn set_tick_loop(on: bool) {
+    if !shared_device_mode() {
+        return;
+    }
     if let (Some(id), Some(b)) = (ME.with(|m| m.get()), BATCHER.get()) {
         ACTIVE.with(|a| a.set(on));
         b.set_active(id, on);
+    }
+}
+
+/// gpuloop: enters the round protocol around a tick loop that may also be reached from inside
+/// another one (the evaluator). Returns whether THIS call switched it on; pass that to
+/// `tick_loop_leave`, which then switches it off again (an outer loop is left untouched).
+pub fn tick_loop_enter() -> bool {
+    if !shared_device_mode() || ME.with(|m| m.get()).is_none() || ACTIVE.with(|a| a.get()) {
+        return false;
+    }
+    set_tick_loop(true);
+    true
+}
+
+pub fn tick_loop_leave(entered: bool) {
+    if entered {
+        set_tick_loop(false);
     }
 }
 
@@ -176,7 +217,7 @@ fn parse(text: &str) -> Result<(Vec<String>, Vec<(String, Vec<String>)>), String
             if shared.is_some() {
                 return Err(format!("line {}: second `shared:` line", ln + 1));
             }
-            shared = Some(split_args(rest).into_iter().filter(|a| a != "--batch-test-hooks").collect());
+            shared = Some(split_args(rest).into_iter().filter(|a| a != "--batch-test-hooks" && a != "--batch-shared-device").collect());
         } else if let Some(rest) = line.strip_prefix("scenario ") {
             let (name, args) = rest
                 .split_once(':')
@@ -267,6 +308,15 @@ pub fn run_batch(file: &str) -> i32 {
             return 2;
         }
     };
+    let shared_device = text.lines().any(|l| {
+        let l = l.split('#').next().unwrap_or("").trim();
+        l.starts_with("shared:") && l.split_whitespace().any(|a| a == "--batch-shared-device")
+    });
+    let _ = SHARED_DEVICE_MODE.set(shared_device);
+    println!(
+        "[batch] device layout: {}",
+        if shared_device { "one shared device, one submission per round (--batch-shared-device)" } else { "one device per scenario" }
+    );
     let _ = IN_BATCH.set(());
     let _ = BATCHER.set(Batcher {
         state: Mutex::new(State {

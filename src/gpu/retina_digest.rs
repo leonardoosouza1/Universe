@@ -61,6 +61,9 @@ pub struct RetinaDigestGpu {
     pipeline: wgpu::ComputePipeline,
     /// gputick S2: the same kernel at workgroup size 1 (populations <= SMALL_POPULATION_WG1_MAX).
     pipeline_wg1: wgpu::ComputePipeline,
+    /// gpuloop: the sweep spread over one 256-thread workgroup per being (`main_par`); used
+    /// where `pipeline_wg1` was (populations <= SMALL_POPULATION_WG1_MAX).
+    pipeline_par: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     /// Perception CfC weights, flattened via `math::cfc_perception::flat_weights`.
     /// SINGLE buffer, shared by all beings — the weights are fixed and identical
@@ -147,6 +150,15 @@ impl RetinaDigestGpu {
             cache: None,
         });
 
+        let pipeline_par = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("retina-digest-pipeline-par"),
+            layout: Some(&pipe_layout),
+            module: &shader,
+            entry_point: Some("main_par"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         // ── CfC weights — single buffer, flattened, uploaded once ─────────────────
         // RetinaPerception::new() uses a FIXED seed (0xCAFE_BABE_DEAD_BEEF) — all
         // gpu_evolve beings share the same perception CfC weights (see the
@@ -191,6 +203,7 @@ impl RetinaDigestGpu {
         Self {
             pipeline,
             pipeline_wg1,
+            pipeline_par,
             layout,
             buf_cfc_weights,
             buf_cfc_state,
@@ -291,7 +304,8 @@ impl RetinaDigestGpu {
             });
             // gputick S2: size-1 kernel for small populations, 64-lane kernel above.
             let wg1 = n <= crate::gpu::core::SMALL_POPULATION_WG1_MAX;
-            pass.set_pipeline(if wg1 { &self.pipeline_wg1 } else { &self.pipeline });
+            // gpuloop: small populations run `main_par` (one 256-thread workgroup per being).
+            pass.set_pipeline(if wg1 { &self.pipeline_par } else { &self.pipeline });
             pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(crate::gpu::core::per_being_workgroups(n, wg1), 1, 1);
         }
