@@ -13,17 +13,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut native_genome = None;
     let mut native_being = None;
     let mut reconstruct_terrain = false;
+    let mut allow_unverified_track = false;
+    let mut track_view: Option<bool> = None;
     let mut width = 18.0_f32;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--help" {
             println!(
-                "replay_view --replay FILE --html FILE [--width METRES] [--brain JSON] [--brain3d JSON] [--diagnostics JSON] [--observation observation.jsonl] [--native-genome CHECKPOINT --native-being INDEX] [--reconstruct-terrain]"
+                "replay_view --replay FILE --html FILE [--width METRES] [--brain JSON] [--brain3d JSON] [--diagnostics JSON] [--observation observation.jsonl] [--native-genome CHECKPOINT --native-being INDEX] [--reconstruct-terrain] [--allow-unverified-track] [--track-view | --no-track-view]"
             );
             return Ok(());
         }
         if flag == "--reconstruct-terrain" {
             reconstruct_terrain = true;
+            continue;
+        }
+        if flag == "--allow-unverified-track" {
+            allow_unverified_track = true;
+            continue;
+        }
+        if flag == "--track-view" || flag == "--no-track-view" {
+            track_view = Some(flag == "--track-view");
             continue;
         }
         let value = args
@@ -101,17 +111,51 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .as_bool()
             .ok_or("--reconstruct-terrain requires metadata.no_holes boolean")?;
         universe::world::NO_HOLES.store(no_holes, std::sync::atomic::Ordering::Relaxed);
+    } else if let Some(no_holes) = options.metadata["no_holes"].as_bool() {
+        // The rebuilt world is compared with the recorded holes below, so it is built
+        // with the run's own hole settings (the centre line does not depend on them).
+        universe::world::NO_HOLES.store(no_holes, std::sync::atomic::Ordering::Relaxed);
     }
     let previous_density = universe::world::hole_density();
-    if reconstruct_terrain {
-        universe::world::set_hole_density(options.metadata["hole_density"].as_f64().unwrap_or(1.0) as f32);
-    }
+    // `hole_density` is written only when it differs from 1 (gpu_evolve, carro C5).
+    universe::world::set_hole_density(
+        options.metadata["hole_density"].as_f64().unwrap_or(1.0) as f32
+    );
+    universe::world::PROCEDURAL_FALLBACK_USED.store(false, std::sync::atomic::Ordering::Relaxed);
     let world = {
         let _quiet = universe::world::silence_map_diag();
         universe::world::VoxelWorld::new(reader.header.world_seed, width)
     };
     universe::world::NO_HOLES.store(previous_no_holes, std::sync::atomic::Ordering::Relaxed);
     universe::world::set_hole_density(previous_density);
+    // The track drawn must be the track the run drove: an older viewer that does not know a
+    // track family silently fell back to another track with the same seed (visor-junto).
+    let fallback =
+        universe::world::PROCEDURAL_FALLBACK_USED.load(std::sync::atomic::Ordering::Relaxed);
+    let track_check = match universe::replay::terrain::verify_rebuilt(&world, &options.metadata) {
+        Ok(text) if fallback && text.starts_with("unverified") => {
+            let why = format!(
+                "seed {} was rebuilt from the unvalidated reserve candidate of procedural_waypoints and the recording holds nothing that proves it is the track the run drove",
+                reader.header.world_seed
+            );
+            if !allow_unverified_track {
+                return Err(format!("{why}; refusing to draw it (--allow-unverified-track draws it anyway, marked on the page)").into());
+            }
+            format!("NOT VERIFIED: {why}")
+        }
+        Ok(text) => text,
+        Err(why) => {
+            if !allow_unverified_track {
+                return Err(format!(
+                    "the rebuilt track of seed {} is not the recorded one: {why}; refusing to draw another track (--allow-unverified-track draws it anyway, marked on the page)",
+                    reader.header.world_seed
+                )
+                .into());
+            }
+            format!("DIFFERS FROM THE RECORDING: {why}")
+        }
+    };
+    println!("replay_view: track check: {track_check}");
     let track: Vec<[f32; 2]> = world.waypoints_world.iter().map(|p| [p.x, p.y]).collect();
     options.metadata["lap_distance"] = serde_json::json!(world.lap_distance);
     if reconstruct_terrain {
@@ -135,6 +179,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ),
             Err(why) => println!("replay_view: 3D brain view not fed from the observation: {why}"),
         }
+    }
+    // Long-track view: on by default for gauntlet tracks and for runs with a piece table;
+    // other pages stay byte-identical unless `--track-view` is given.
+    let seed = reader.header.world_seed;
+    let auto_view = options.metadata["piece_table"].is_object()
+        || replay
+            .with_file_name(format!("pieces_{seed}.json"))
+            .exists()
+        || universe::challenge_track::gauntlet::in_band(seed);
+    if track_view.unwrap_or(auto_view) {
+        options.attach_track_view(&replay, &track_check)?;
+        let view = options.track_view.as_ref().unwrap();
+        println!(
+            "replay_view: long-track view (pieces from {}, {} box events)",
+            if view["piece_source"] == "" {
+                "nowhere: none recorded"
+            } else {
+                view["piece_source"].as_str().unwrap_or("")
+            },
+            view["boxes"]
+                .as_array()
+                .map_or("no obstacles.jsonl".to_string(), |b| b.len().to_string())
+        );
     }
     let labels: Vec<String> = (0..frames.len())
         .map(|id| format!("Being {id:02}"))

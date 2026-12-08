@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Difficulty flags — main.rs sets via CLI. Default OFF (full difficulty).
 pub static NO_HOLES: AtomicBool = AtomicBool::new(false);
 pub static EASY_TRACK: AtomicBool = AtomicBool::new(false);
+/// Set when `procedural_waypoints` gave up and returned its unvalidated reserve candidate
+/// (never cleared here). `replay_view` clears it before rebuilding a run's world and refuses
+/// the rebuilt track when it is set and nothing recorded can prove the track identical.
+pub static PROCEDURAL_FALLBACK_USED: AtomicBool = AtomicBool::new(false);
 /// carro C5 `--hole-density X` (#311): f32 bits of the multiplier on the number of
 /// intentional holes of a track (1.0 = historical, the seed's own list untouched).
 /// Applies only to the training world (`honour_no_holes`), never to the challenge-track
@@ -1673,6 +1677,7 @@ pub fn procedural_waypoints(seed: u64) -> Vec<Vec2> {
          pista pode ter curva impossível (piso de raio) ou comprimento fora da faixa. \
          Rode `pista_check --seed {seed}` antes de treinar nela."
     );
+    PROCEDURAL_FALLBACK_USED.store(true, Ordering::Relaxed);
     generate_track_candidate(seed.wrapping_add(0xDEADBEEF))
 }
 

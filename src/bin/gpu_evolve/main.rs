@@ -6577,6 +6577,40 @@ pub(crate) fn run(argv: Vec<String>) {
                     metadata["piece_table"] = table;
                 }
             }
+            // visor-junto: the track's identity (centre-line and hole hashes) so replay_view
+            // can refuse to draw another track; only for band tracks or `--piece-stats`, so
+            // the metadata of every other run keeps its bytes.
+            if piece_stats_on || universe::challenge_track::in_band(seed_gen) {
+                metadata["track_identity"] = universe::replay::terrain::track_identity(&world);
+            }
+            // visor-junto: which wave channels the vision front re-purposed (only when on), so
+            // the page names those channels for what they carried in this run.
+            if forward_fan() || manual_reverse() {
+                metadata["vision_channels"] = serde_json::json!({
+                    "forward_fan": forward_fan(),
+                    "manual_reverse": manual_reverse(),
+                });
+            }
+            // visor-junto: the honest-car chain as configured (only when one of its switches
+            // is on), so the page labels the command chain with what really ran.
+            if crate::honest_car::any_on() {
+                metadata["honest_car"] = serde_json::json!({
+                    "umbrella": crate::honest_car::UMBRELLA.load(Ordering::Relaxed),
+                    "steer_rate_per_s": crate::honest_car::STEER_RATE.load(Ordering::Relaxed),
+                    "throttle_rate_per_s": crate::honest_car::THROTTLE_RATE.load(Ordering::Relaxed),
+                    "brake_rate_per_s": crate::honest_car::BRAKE_RATE.load(Ordering::Relaxed),
+                    "single_pedal": crate::honest_car::single_pedal(),
+                    "no_control_damage": crate::honest_car::no_control_damage(),
+                    "brake_to_zero": crate::honest_car::brake_to_zero(),
+                    "engine_strain": crate::honest_car::engine_strain_on(),
+                    "no_life_regen": crate::honest_car::no_life_regen(),
+                    "damage_kills": crate::honest_car::damage_kills(),
+                    "hole_physics": crate::honest_car::hole_physics(),
+                    "honest_grip": crate::honest_car::honest_grip(),
+                    "steer_alpha": STEER_ALPHA.load(Ordering::Relaxed),
+                    "slow_brain_ablated": SLOW_ABLATED.load(Ordering::Relaxed),
+                });
+            }
             let data = serde_json::to_vec_pretty(&metadata).unwrap_or_else(|error| {
                 eprintln!(
                     "ERROR --replay metadata {}: {error}",

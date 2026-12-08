@@ -363,9 +363,155 @@ pub(super) fn families() -> Value {
     ])
 }
 
+/// What the run's flags did to the wave (visor-junto): channels re-purposed by the vision
+/// front (`--forward-fan`, `--manual-reverse`, recorded as `vision_channels` in the replay
+/// metadata, see `gpu/vision.rs`) and by `--engine-strain` (ch70 = damage, ch74 = engine
+/// strain, `race_sense.wgsl`). Without any of them the table stays as it was.
+#[derive(Default, Clone, Copy)]
+pub(super) struct RunChannels {
+    pub forward_fan: bool,
+    pub manual_reverse: bool,
+    pub engine_strain: bool,
+}
+
+const LOG_HINT: &str =
+    "código de distância log: 0 = encostado, 127 = no horizonte (quanto menor, mais perto)";
+
+/// Renames the re-purposed channels in place; returns the extra families it used.
+pub(super) fn apply_run_channels(table: &mut [Value], run: RunChannels) -> Vec<Value> {
+    let mut extra = Vec::new();
+    if run.forward_fan {
+        for i in 144..160 {
+            let deg = -45 + 6 * (i as i32 - 144);
+            table[i] = channel(
+                i,
+                "leque",
+                format!("leque: raio a {deg}° (− = esquerda), até 150 m"),
+                "",
+                1.0,
+                0.0,
+                LOG_HINT,
+            );
+        }
+        table[125] = channel(
+            125,
+            "leque",
+            "leque: raio central a 0°, até 150 m".into(),
+            "",
+            1.0,
+            0.0,
+            LOG_HINT,
+        );
+        table[92] = channel(
+            92,
+            "leque",
+            "leque: raio lateral a −67,5°, até 150 m".into(),
+            "",
+            1.0,
+            0.0,
+            LOG_HINT,
+        );
+        table[93] = channel(
+            93,
+            "leque",
+            "leque: raio lateral a +67,5°, até 150 m".into(),
+            "",
+            1.0,
+            0.0,
+            LOG_HINT,
+        );
+        extra.push(json!(["leque", "Leque de visão longa (150 m)"]));
+    }
+    if run.forward_fan || run.manual_reverse {
+        for (i, what) in [
+            (61, "para trás"),
+            (62, "atrás à esquerda (−150°)"),
+            (63, "atrás à direita (+150°)"),
+        ] {
+            table[i] = channel(
+                i,
+                "re",
+                format!("raio {what}, até 40 m"),
+                "",
+                1.0,
+                0.0,
+                LOG_HINT,
+            );
+        }
+        extra.push(json!(["re", "Olhar para trás"]));
+    }
+    if run.manual_reverse {
+        table[89] = channel(
+            89,
+            "corpo",
+            "sentido da marcha (127 = ré engatada, 64 = trocando, 0 = frente)".into(),
+            "",
+            1.0,
+            0.0,
+            "",
+        );
+        table[91] = channel(
+            91,
+            "corpo",
+            "velocidade para a frente (com sinal; − = andando de ré)".into(),
+            "m/s",
+            0.25,
+            0.0,
+            "",
+        );
+    }
+    if run.engine_strain {
+        table[70] = channel(
+            70,
+            "corpo",
+            "dano do carro (0 a 1; não volta)".into(),
+            "",
+            1.0 / 127.0,
+            0.0,
+            "",
+        );
+        table[74] = channel(
+            74,
+            "corpo",
+            "esforço do motor contra o freio (0 a 1)".into(),
+            "",
+            1.0 / 127.0,
+            0.0,
+            "cresce com os dois pedais apertados",
+        );
+    }
+    extra
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_channels_rename_only_what_the_flags_own() {
+        let base = channel_table(true);
+        let mut t = base.clone();
+        assert!(apply_run_channels(&mut t, RunChannels::default()).is_empty());
+        assert_eq!(t, base);
+        let extra = apply_run_channels(
+            &mut t,
+            RunChannels {
+                forward_fan: true,
+                manual_reverse: true,
+                engine_strain: true,
+            },
+        );
+        assert_eq!(extra.len(), 2);
+        assert!(t[144]["name"].as_str().unwrap().contains("-45°"));
+        assert!(t[159]["name"].as_str().unwrap().contains("45°"));
+        assert!(t[70]["name"].as_str().unwrap().contains("dano"));
+        assert_eq!(t[91]["scale"], 0.25);
+        let changed: Vec<usize> = (0..WAVE).filter(|&i| t[i] != base[i]).collect();
+        let mut expected: Vec<usize> = (144..160).collect();
+        expected.extend([125, 92, 93, 61, 62, 63, 89, 91, 70, 74]);
+        expected.sort();
+        assert_eq!(changed, expected);
+    }
 
     #[test]
     fn channel_table_covers_every_channel_once_and_unverified_ones_say_so() {

@@ -80,7 +80,8 @@
   const legendButton = el("button", "obs-button", T.legendButton); legendButton.type = "button";
   head.append(title, legendButton);
   const legend = el("div", "obs-legend"); legend.id = "obs-legend";
-  for (const [k, t] of T.legend) { const p = el("p"); p.append(el("strong", null, k + ": "), document.createTextNode(t)); legend.append(p); }
+  const legendRows = rows.some((r) => r.trace?.actuator) ? T.legend.map(([k, t]) => (k === "Comandos" ? [k, T.honestLegend] : [k, t])) : T.legend;
+  for (const [k, t] of legendRows) { const p = el("p"); p.append(el("strong", null, k + ": "), document.createTextNode(t)); legend.append(p); }
   legend.append(el("p", "obs-note", T.cadence(O.being, meta.sample_every || "?", fmt((meta.sample_every || 0) / hz * 1000, 0))));
   legendButton.addEventListener("click", () => legend.classList.toggle("open"));
 
@@ -202,10 +203,27 @@
 
   // ── motor chain ──
   const MOTOR = [[T.motorNames[0], 0, false], [T.motorNames[1], 1, true], [T.motorNames[2], 2, false]];
-  const STEPS = ["raw_intent", "after_head", "after_modulation", "smooth", "applied"].map((key, i) => [T.steps[i], key]);
+  // Honest car (carro C2/C3, visor-junto): the recording carries the actuator stage. Its
+  // chain has no output cap (linear head), no steering smoothing (alpha 1) and a rate-limited
+  // actuator between the command and the wheels, so the columns are named for that chain.
+  const honest = rows.some((r) => r.trace?.actuator);
+  const hc = R.data.meta.honest_car || null;
+  const rateText = (() => {
+    if (!honest) return null;
+    if (hc) return T.honestRates(fmt(hc.throttle_rate_per_s, 2), fmt(hc.steer_rate_per_s, 2), fmt(hc.brake_rate_per_s, 2), true);
+    const top = [0, 0, 0];
+    for (const r of rows) { const a = r.trace?.actuator; if (a) for (let k = 0; k < 3; k++) top[k] = Math.max(top[k], Math.abs(a.applied[k] - a.previous[k]) * hz); }
+    return T.honestRates(fmt(top[0], 2), fmt(top[1], 2), fmt(top[2], 2), false);
+  })();
+  const headName = rows.find((r) => r.trace)?.trace.motor_head;
+  const slowOff = hc ? hc.slow_brain_ablated : honest && rows.every((r) => !r.trace || (r.trace.slow_output || []).every((v) => v === 0));
+  const STEPS = honest
+    ? ["raw_intent", "after_head", "after_modulation", "target", "applied"].map((key, i) => [T.honestSteps(headName, slowOff)[i], key])
+    : ["raw_intent", "after_head", "after_modulation", "smooth", "applied"].map((key, i) => [T.steps[i], key]);
   const OVERRIDE = T.override, BRAKE = T.brake;
   function motorValue(row, step, k) {
     const t = row.trace;
+    if (step === "target") return t?.actuator?.target?.[k];
     if (step === "applied") return row.body.applied?.[k];
     if (!t) return step === "raw_intent" ? row.body.raw?.[k] : undefined;
     if (step === "smooth") return k === 1 ? t.steering_filtered : undefined;
@@ -237,7 +255,11 @@
     }
     const t = row.trace;
     const notes = el("p", "obs-note");
-    notes.textContent = t ? T.motorNote(OVERRIDE[t.override_cause] || t.override_cause, BRAKE[t.brake_suppression] || t.brake_suppression, t.motor_head) : T.motorMissing;
+    notes.textContent = !t ? T.motorMissing
+      : honest ? T.honestNote(OVERRIDE[t.override_cause] || t.override_cause, BRAKE[t.brake_suppression] || t.brake_suppression, rateText, t.actuator?.pedal_mode)
+      : T.motorNote(OVERRIDE[t.override_cause] || t.override_cause, BRAKE[t.brake_suppression] || t.brake_suppression, t.motor_head);
+    const ap = row.body.applied;
+    if (honest && Array.isArray(ap) && ap[0] > 0 && ap[2] > 0) notes.textContent += T.bothPedals(fmt(ap[0], 2), fmt(ap[2], 2));
     if (t && Array.isArray(t.final_command) && t.final_command.some((v, i) => Math.abs(v - row.body.applied[i]) > 1e-6)) notes.textContent += T.motorFinal(t.final_command.map((v) => fmt(v, 3)).join(" / "));
     motor.append(notes);
   }

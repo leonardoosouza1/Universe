@@ -386,18 +386,30 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
         let body = &row["body"];
         let trace = &body["motor_trace"];
         let pose = &row["sensor_pose"];
+        let mut packed_trace = if trace.is_object() {
+            json!({
+                "raw_intent": trace["raw_intent"], "after_head": trace["after_head"],
+                "after_modulation": trace["after_modulation"], "steering_filtered": trace["steering_filtered"],
+                "final_command": trace["final_command"], "override_cause": trace["override_cause"],
+                "brake_suppression": trace["brake_suppression"], "motor_head": trace["motor_head"],
+                "slow_output": trace["slow_output"]})
+        } else {
+            Value::Null
+        };
+        // Honest car (carro C2/C3): the actuator stage, only when the run had one, so pages
+        // of other runs keep their bytes.
+        if trace["actuator"].is_object() && packed_trace.is_object() {
+            let a = &trace["actuator"];
+            packed_trace["actuator"] = json!({"target": a["target"], "previous": a["previous"],
+                "applied": a["applied"], "pedal_mode": a["pedal_mode"], "pedal_command": a["pedal_command"]});
+        }
         rows.push(json!({
             "tick": tick,
             "pose": {"p": pose["position"], "f": pose["forward"], "r": pose["right"], "g": pose["gaze_yaw"]},
             "body": {"x": body["x"], "z": body["z"], "speed": body["speed"], "gear": body["gear"],
                 "damage": body["damage"], "contact": body["contact_mask"], "impact": body["impact_mps"],
                 "alive": body["alive"], "raw": body["raw_motor"], "applied": body["applied_motor"]},
-            "trace": if trace.is_object() { json!({
-                "raw_intent": trace["raw_intent"], "after_head": trace["after_head"],
-                "after_modulation": trace["after_modulation"], "steering_filtered": trace["steering_filtered"],
-                "final_command": trace["final_command"], "override_cause": trace["override_cause"],
-                "brake_suppression": trace["brake_suppression"], "motor_head": trace["motor_head"],
-                "slow_output": trace["slow_output"]}) } else { Value::Null },
+            "trace": packed_trace,
             "dispatch": row["neural_dispatch"],
         }));
     }
@@ -448,6 +460,40 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
         }
         brain["net_samples"] = net_samples.pack(&brain["net"], &mut blob);
     }
+    // visor-junto: channels the run's flags re-purposed. The vision flags are read from the
+    // replay metadata (`vision_channels`); `--engine-strain` from `honest_car`, or, for
+    // recordings made before that key existed, detected: ch70 then carries the damage, so
+    // its code equals round(127 x damage) on every sample (the tyre temperature it carries
+    // otherwise does not track the damage).
+    let vision = &replay_meta["vision_channels"];
+    let strain = match replay_meta["honest_car"]["engine_strain"].as_bool() {
+        Some(on) => on,
+        None => {
+            !rows.is_empty()
+                && rows.iter().enumerate().all(|(k, r)| {
+                    let damage = r["body"]["damage"]
+                        .as_f64()
+                        .unwrap_or(f64::NAN)
+                        .clamp(0.0, 1.0);
+                    let code = f64::from(wave_blob[k * WAVE + 70] as i8);
+                    (code - (damage * 127.0).round()).abs() <= 1.0
+                })
+        }
+    };
+    let run_channels = labels::RunChannels {
+        forward_fan: vision["forward_fan"].as_bool().unwrap_or(false),
+        manual_reverse: vision["manual_reverse"].as_bool().unwrap_or(false),
+        engine_strain: strain,
+    };
+    let mut channels = channel_table(periphery_copies_centre);
+    let extra_families = labels::apply_run_channels(&mut channels, run_channels);
+    let mut family_list = families();
+    if let Some(list) = family_list.as_array_mut() {
+        let at = list.len().saturating_sub(1); // keep "outros" last
+        for (k, f) in extra_families.into_iter().enumerate() {
+            list.insert(at + k, f);
+        }
+    }
     let pick = |key: &str| diag_meta.get(key).cloned().unwrap_or(Value::Null);
     let meta = json!({
         "fov_degrees": pick("fov_degrees"), "retina_pitch_radians": pick("retina_pitch_radians"),
@@ -463,7 +509,7 @@ pub fn load(path: &Path, frames: &[Vec<ReplayFrame>], replay_meta: &Value) -> io
         "retina": {"rows": RETINA_ROWS, "cols": RETINA_COLS, "offsets": retina_offsets},
         "wave": {"offset": wave_offset, "len": WAVE},
         "stages": stages,
-        "channels": channel_table(periphery_copies_centre), "families": families(),
+        "channels": channels, "families": family_list,
         "brain": brain,
         "contacts": read_contacts(dir, being, generation),
         "blob": base64(&blob), "blob_bytes": blob.len(),

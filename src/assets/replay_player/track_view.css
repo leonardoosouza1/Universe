@@ -1,0 +1,28 @@
+/* Long-track view (visor-junto): minimap, follow camera, piece labels, honest-car panel. */
+.tv-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.tv-minimap{position:absolute;right:14px;top:14px;z-index:4;width:min(260px,26%);aspect-ratio:1;background:#070b0fe8;border:1px solid #3d5570;border-radius:8px;cursor:crosshair;box-shadow:0 8px 30px #000a}
+
+.tv-on .being-picker{top:auto;bottom:14px;max-height:calc(100% - 330px)}
+.obs-on.tv-on .being-picker{bottom:118px;max-height:calc(100% - 430px)}
+.tv-chip{position:absolute;left:18px;top:142px;z-index:4;max-width:calc(100% - 260px);padding:7px 14px;border-radius:8px;background:#0b1219ee;border:2px solid #ffee58;color:#fff;font:700 18px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
+.tv-chip small{display:block;font-weight:500;font-size:12px;color:#c9d7e6}
+.tv-tools{display:flex;gap:6px}
+.tv-tools .tool-button[aria-pressed=true]{color:#fff;border-color:#ffee58aa;background:#ffee5822}
+.tv-section{padding:14px 0 12px;border-bottom:1px solid var(--line)}
+.tv-section h2{margin:0 0 8px;font-size:11px;font-weight:760;letter-spacing:.1em;text-transform:uppercase;color:#fff}
+.tv-piece{display:flex;align-items:center;gap:9px;margin:4px 0 6px}
+.tv-swatch{width:16px;height:16px;flex:none;border-radius:3px;border:1px solid #0008}
+.tv-piece-name{font-size:17px;font-weight:700;color:#fff}
+.tv-line{margin:3px 0;color:#d4e0ec;font-size:12px;line-height:1.4;font-variant-numeric:tabular-nums}
+.tv-line.warn{color:#ff8a80;font-weight:700}
+.tv-line.dim{color:#9fb2c6}
+.tv-counts{display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:6px}
+.tv-counts span{display:flex;align-items:center;gap:5px;font-size:11px;color:#d4e0ec}
+.tv-counts i{width:10px;height:10px;border-radius:2px;display:inline-block}
+.tv-grid{display:grid;grid-template-columns:auto 1fr auto;gap:4px 8px;align-items:center;font-size:12px;color:#d4e0ec}
+.tv-grid output{text-align:right;color:#fff;font-variant-numeric:tabular-nums}
+.tv-meter{height:7px;border-radius:9px;background:#252e2e;overflow:hidden}.tv-meter i{display:block;height:100%;background:#73e0b3}
+.tv-flag{display:inline-block;padding:3px 7px;border-radius:4px;border:1px solid #4b5d70;color:#c9d7e6;font-size:11px;font-weight:700}
+.tv-flag.on{border-color:#ff5252;color:#ff8a80;background:#ff52521f}
+.tv-check{margin-top:6px;color:#8fd0a8;font-size:11px}
+.tv-check.bad{color:#ff8a80;font-weight:700}

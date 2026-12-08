@@ -13,6 +13,8 @@ mod diagnostics;
 mod native;
 #[path = "player_observation.rs"]
 mod observation;
+#[path = "player_track.rs"]
+mod track;
 
 pub struct PlayerOptions {
     pub metadata: Value,
@@ -22,6 +24,9 @@ pub struct PlayerOptions {
     pub diagnostics: Option<Value>,
     /// Packed `observation.jsonl` for the visor panel; `None` keeps the page unchanged.
     pub observation: Option<Value>,
+    /// Long-track view (minimap, follow camera, pieces, boxes, honest-car panel); `None`
+    /// keeps the page unchanged. Built by [`PlayerOptions::attach_track_view`].
+    pub track_view: Option<Value>,
 }
 
 impl Default for PlayerOptions {
@@ -41,6 +46,7 @@ impl Default for PlayerOptions {
             native_brain: None,
             diagnostics: None,
             observation: None,
+            track_view: None,
         }
     }
 }
@@ -101,6 +107,14 @@ impl PlayerOptions {
         }
         meta.insert("schema_version".into(), json!(2));
         Ok(result)
+    }
+
+    /// Attach the long-track view: piece table (metadata `piece_table`, else
+    /// `pieces_<seed>.json` next to the replay), surprise boxes (`obstacles.jsonl` next to
+    /// the replay, this generation) and the track check text.
+    pub fn attach_track_view(&mut self, replay: &Path, check: &str) -> io::Result<()> {
+        self.track_view = Some(track::load(replay, &self.metadata, check)?);
+        Ok(())
     }
 
     /// Pack an `observation.jsonl` stream (written by `--driving-diagnostics`) for the
@@ -514,6 +528,10 @@ pub fn generate_html_player_with_options(
     let html = match &options.observation {
         None => html,
         Some(observation) => inject_observation(html, observation, frames.len())?,
+    };
+    let html = match &options.track_view {
+        None => html,
+        Some(view) => track::inject(html, view)?,
     };
     std::fs::write(output, html)
 }
