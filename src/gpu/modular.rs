@@ -43,6 +43,9 @@ pub const N_MOTOR: usize = 3;
 pub const W_CLAMP: f32 = 4.0;
 const BLOCK_MAGIC: &[u8; 4] = b"UMOD";
 const BLOCK_VERSION: u32 = 1;
+/// visao: block version of a brain that carries the reverse motor row (`rev`). A brain
+/// without it keeps writing version 1, byte for byte as before.
+const BLOCK_VERSION_REV: u32 = 2;
 
 // ── Mutation controls (written once by gpu_evolve's parser, read in `evolve`) ──
 static MOD_P_BITS: AtomicU32 = AtomicU32::new(0x3dcc_cccd); // 0.1
@@ -148,6 +151,14 @@ pub const INPUT_PRESETS: &[(&str, &[u16])] = &[
     ("line", &[108, 109, 110]),
     // wall approach rates (left, right, front) + min time to contact
     ("approach", &[102, 103, 104, 105]),
+    // visao --forward-fan: 16 fan rays ±45° to 150 m, side rays ±67.5°, rear rays
+    // (back, back-left, back-right) — `gpu::vision`
+    ("fan", &[144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 125, 92, 93, 61, 62, 63]),
+    // visao --manual-reverse: reverse engaged (89), signed longitudinal speed (91), rear rays
+    ("reverse", &[89, 91, 61, 62, 63]),
+    // carro (actuator stage on): applied throttle (120), steer (121), brake (122) — where
+    // the pedals and the wheel actually are
+    ("pedals", &[120, 121, 122]),
 ];
 
 /// Parses `--mod-inputs`: presets above, family names from `CHANNEL_FAMILIES`,
@@ -231,6 +242,11 @@ pub struct ModularBrain {
     /// Index of the first layer added by the last plug (`layers.len()` when the
     /// stack was built in one go: then `--mod-mutate new` has nothing to mutate).
     pub plugged_at: u32,
+    /// visao `--manual-reverse`: a 4th motor row, the reverse-gear command
+    /// `intent[3] = tanh(rev[motor_in] + rev[..motor_in] . z)` (`motor_in` weights, then
+    /// the bias). Born silent (all zero, so the command is 0 = forward). `None` = a
+    /// historical 3-output brain.
+    pub rev: Option<Vec<f32>>,
 }
 
 fn gauss_vec(rng: &mut crate::rng::Lcg, n: usize, sigma: f32) -> Vec<f32> {
@@ -263,18 +279,42 @@ impl ModularBrain {
         self.layers.iter().map(Layer::weight_count).sum::<usize>()
             + self.motor.len()
             + N_MOTOR
+            + self.rev.as_ref().map_or(0, Vec::len)
+    }
+
+    /// visao: the same brain with a reverse motor row (zero weights, zero bias) when it
+    /// has none; unchanged otherwise.
+    pub fn with_reverse_row(&self) -> Self {
+        let mut b = self.clone();
+        if b.rev.is_none() {
+            b.rev = Some(vec![0.0; self.motor_in() + 1]);
+        }
+        b
     }
 
     /// Random brain from scratch. Input and motor weights ~ N(0, 1/sqrt(fan_in)),
     /// recurrent ~ N(0, 0.5/sqrt(W)) (spectral radius near 0.5), biases 0,
     /// tau log-uniform in the layer range.
     pub fn random(inputs: &[u16], specs: &[LayerSpec], seed: u64) -> Result<Self, String> {
+        Self::random_with(inputs, specs, seed, false)
+    }
+
+    /// visao A2: `random`, plus (when `reverse_row`) a reverse motor row drawn like the
+    /// other motor rows (N(0, 1/sqrt(motor_in)), bias 0) AFTER every other number, so
+    /// the rest of the brain is the same as `random` with the same seed.
+    pub fn random_with(
+        inputs: &[u16],
+        specs: &[LayerSpec],
+        seed: u64,
+        reverse_row: bool,
+    ) -> Result<Self, String> {
         let mut b = Self {
             inputs: inputs.to_vec(),
             layers: Vec::new(),
             motor: Vec::new(),
             motor_bias: [0.0; N_MOTOR],
             plugged_at: 0,
+            rev: None,
         };
         let mut rng = crate::rng::Lcg::new(seed ^ 0x6d6f_6475_6c61_7231);
         for s in specs {
@@ -283,6 +323,11 @@ impl ModularBrain {
         }
         let mi = b.motor_in();
         b.motor = gauss_vec(&mut rng, N_MOTOR * mi, 1.0 / (mi as f32).sqrt());
+        if reverse_row {
+            let mut r = gauss_vec(&mut rng, mi, 1.0 / (mi as f32).sqrt());
+            r.push(0.0);
+            b.rev = Some(r);
+        }
         b.plugged_at = b.layers.len() as u32;
         b.validate()?;
         Ok(b)
@@ -332,6 +377,12 @@ impl ModularBrain {
         let mut b = self.clone();
         b.layers.push(layer);
         b.motor = motor;
+        if let Some(r) = self.rev.as_ref() {
+            let mut row = r[..old_mi].to_vec();
+            row.extend(std::iter::repeat(0.0).take(spec.width));
+            row.push(r[old_mi]);
+            b.rev = Some(row);
+        }
         b.plugged_at = self.layers.len() as u32;
         b.validate()?;
         Ok(b)
@@ -370,12 +421,16 @@ impl ModularBrain {
         if self.plugged_at as usize > self.layers.len() {
             return Err("plugged_at".into());
         }
+        if self.rev.as_ref().is_some_and(|r| r.len() != self.motor_in() + 1) {
+            return Err("reverse row size".into());
+        }
         let all_finite = self
             .layers
             .iter()
             .flat_map(|l| l.w_in.iter().chain(&l.w_rec).chain(&l.bias).chain(&l.tau))
             .chain(self.motor.iter())
             .chain(self.motor_bias.iter())
+            .chain(self.rev.iter().flatten())
             .all(|v| v.is_finite());
         if !all_finite {
             return Err("non-finite value".into());
@@ -386,6 +441,7 @@ impl ModularBrain {
     /// Same shape (inputs, kinds, widths, tau ranges): may share one GPU layout.
     pub fn same_shape(&self, o: &Self) -> bool {
         self.inputs == o.inputs
+            && self.rev.is_some() == o.rev.is_some()
             && self.layers.len() == o.layers.len()
             && self.layers.iter().zip(&o.layers).all(|(a, b)| {
                 a.kind == b.kind && a.width == b.width && a.tau_lo == b.tau_lo && a.tau_hi == b.tau_hi
@@ -421,6 +477,12 @@ impl ModularBrain {
         }
         for v in &self.motor_bias {
             h.update(v.to_le_bytes());
+        }
+        if let Some(r) = self.rev.as_ref() {
+            h.update(b"rev");
+            for v in r[..cols].iter().chain(std::iter::once(&r[mi])) {
+                h.update(v.to_le_bytes());
+            }
         }
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -462,6 +524,16 @@ impl ModularBrain {
                 step(w, rng);
             }
         }
+        // visao: the reverse row mutates last, so a brain without it draws exactly the
+        // random numbers it drew before.
+        if let Some(r) = self.rev.as_mut() {
+            for w in r[col0..mi].iter_mut() {
+                step(w, rng);
+            }
+            if !only_new {
+                step(&mut r[mi], rng);
+            }
+        }
     }
 
     // ── Serialization (inside genome v6) ──────────────────────────────────────
@@ -471,7 +543,7 @@ impl ModularBrain {
         let u = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
         let f = |o: &mut Vec<u8>, v: f32| o.extend_from_slice(&v.to_le_bytes());
         o.extend_from_slice(BLOCK_MAGIC);
-        u(&mut o, BLOCK_VERSION);
+        u(&mut o, if self.rev.is_some() { BLOCK_VERSION_REV } else { BLOCK_VERSION });
         u(&mut o, self.inputs.len() as u32);
         for &c in &self.inputs {
             u(&mut o, c as u32);
@@ -488,6 +560,9 @@ impl ModularBrain {
             }
         }
         for &v in self.motor.iter().chain(&self.motor_bias) {
+            f(&mut o, v);
+        }
+        for &v in self.rev.iter().flatten() {
             f(&mut o, v);
         }
         o
@@ -507,7 +582,8 @@ impl ModularBrain {
         if &word()? != BLOCK_MAGIC {
             return Err("bad modular magic".into());
         }
-        if u32::from_le_bytes(word()?) != BLOCK_VERSION {
+        let version = u32::from_le_bytes(word()?);
+        if version != BLOCK_VERSION && version != BLOCK_VERSION_REV {
             return Err("unknown modular block version".into());
         }
         let k = u32::from_le_bytes(word()?) as usize;
@@ -529,6 +605,7 @@ impl ModularBrain {
             motor: Vec::new(),
             motor_bias: [0.0; N_MOTOR],
             plugged_at,
+            rev: None,
         };
         for l in 0..n_layers {
             let kind = match u32::from_le_bytes(word()?) {
@@ -560,6 +637,13 @@ impl ModularBrain {
         for k in 0..N_MOTOR {
             b2.motor_bias[k] = f32::from_le_bytes(word()?);
         }
+        if version == BLOCK_VERSION_REV {
+            let mut r = Vec::with_capacity(mi + 1);
+            for _ in 0..mi + 1 {
+                r.push(f32::from_le_bytes(word()?));
+            }
+            b2.rev = Some(r);
+        }
         if off != b.len() {
             return Err("trailing bytes in modular block".into());
         }
@@ -578,13 +662,14 @@ impl ModularBrain {
             })
             .collect();
         format!(
-            "K={} inputs={:?} layers=[{}] motor_in={} weights={} plugged_at={}",
+            "K={} inputs={:?} layers=[{}] motor_in={} weights={} plugged_at={}{}",
             self.k(),
             self.inputs,
             layers.join(","),
             self.motor_in(),
             self.weight_count(),
-            self.plugged_at
+            self.plugged_at,
+            if self.rev.is_some() { " reverse_row=yes" } else { "" }
         )
     }
 }
@@ -630,6 +715,8 @@ impl GpuLayout {
         }
         let motor_off = off;
         off += b.motor.len() + N_MOTOR;
+        // visao: reverse row (weights then bias) right after the motor biases.
+        off += b.rev.as_ref().map_or(0, Vec::len);
         Self { stride: off, state_stride: state.max(1), motor_off, layers }
     }
 
@@ -643,6 +730,9 @@ impl GpuLayout {
         }
         out.extend_from_slice(&b.motor);
         out.extend_from_slice(&b.motor_bias);
+        if let Some(r) = b.rev.as_ref() {
+            out.extend_from_slice(r);
+        }
     }
 }
 
@@ -657,7 +747,8 @@ struct Params {
     stride: u32,
     state_stride: u32,
     motor_off: u32,
-    _pad: u32,
+    /// visao: 1 = the reverse motor row exists (written to `out[3]`); 0 = historical.
+    rev_row: u32,
     layer_a: [[u32; 4]; MAX_LAYERS],
     layer_b: [[u32; 4]; MAX_LAYERS],
     inputs: [[u32; 4]; MAX_INPUTS / 4],
@@ -781,6 +872,7 @@ impl ModularGpu {
         p.stride = self.layout.stride as u32;
         p.state_stride = self.layout.state_stride as u32;
         p.motor_off = self.layout.motor_off as u32;
+        p.rev_row = self.template.rev.is_some() as u32;
         for (l, a) in self.layout.layers.iter().enumerate() {
             p.layer_a[l] = [a[0], a[1], a[2], a[3]];
             p.layer_b[l] = [a[4], a[5], a[6], a[7]];
@@ -834,7 +926,8 @@ impl ModularGpu {
         enc.copy_buffer_to_buffer(&self.buf_out, 0, &self.buf_readback, 0, (n * 16) as u64);
     }
 
-    /// gputick S3: resident motor output (4 f32 per car, `[throttle, steer, brake, _]`).
+    /// gputick S3: resident motor output (4 f32 per car, `[throttle, steer, brake, rev]`;
+    /// `rev` is 0 unless the brain carries the visao reverse row).
     pub fn out_buffer(&self) -> &wgpu::Buffer {
         &self.buf_out
     }
@@ -844,8 +937,9 @@ impl ModularGpu {
         (n > 0).then(|| crate::gpu::readback::ReadbackTicket::request(&self.buf_readback, (n * 16) as u64))
     }
 
-    /// Motor intents `[throttle, steer, brake]` per car.
-    pub fn collect_read(&self, n: usize, ticket: crate::gpu::readback::ReadbackTicket) -> Vec<[f32; 3]> {
+    /// Motor intents `[throttle, steer, brake, rev]` per car (`rev` 0 without the visao
+    /// reverse row).
+    pub fn collect_read(&self, n: usize, ticket: crate::gpu::readback::ReadbackTicket) -> Vec<[f32; 4]> {
         let n = n.min(self.capacity);
         if n == 0 || !ticket.is_ready() {
             return Vec::new();
@@ -853,7 +947,7 @@ impl ModularGpu {
         let slice = self.buf_readback.slice(0..(n * 16) as u64);
         let data = slice.get_mapped_range();
         let v: &[f32] = bytemuck::cast_slice(&data);
-        let out = (0..n).map(|i| [v[i * 4], v[i * 4 + 1], v[i * 4 + 2]]).collect();
+        let out = (0..n).map(|i| [v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]]).collect();
         drop(data);
         self.buf_readback.unmap();
         out
@@ -950,6 +1044,53 @@ mod tests {
         let mut bad = b.to_bytes();
         bad.push(0);
         assert!(ModularBrain::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn reverse_row_is_silent_round_trips_and_leaves_v1_bytes_alone() {
+        let b = base();
+        let v1 = b.to_bytes();
+        assert_eq!(u32::from_le_bytes(v1[4..8].try_into().unwrap()), 1);
+        let r = b.with_reverse_row();
+        assert_eq!(r.rev.as_ref().unwrap().len(), b.motor_in() + 1);
+        assert!(r.rev.as_ref().unwrap().iter().all(|&w| w == 0.0));
+        let bytes = r.to_bytes();
+        assert_eq!(&bytes[..4], b"UMOD");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+        assert_eq!(&bytes[8..v1.len()], &v1[8..]);
+        assert_eq!(ModularBrain::from_bytes(&bytes).unwrap(), r);
+        assert_eq!(ModularBrain::from_bytes(&v1).unwrap(), b);
+        assert!(!b.same_shape(&r));
+        assert_eq!(r.prefix_hash(1), r.with_reverse_row().prefix_hash(1));
+        // Plug keeps the old columns and the bias of the reverse row, new columns zero.
+        let mut rr = r.clone();
+        let mi = rr.motor_in();
+        for (j, w) in rr.rev.as_mut().unwrap().iter_mut().enumerate() {
+            *w = 0.01 * (j as f32 + 1.0);
+        }
+        let p = rr.plug(&LayerSpec::parse("static:3").unwrap(), 1.0, 5).unwrap();
+        let pr = p.rev.as_ref().unwrap();
+        assert_eq!(&pr[..mi], &rr.rev.as_ref().unwrap()[..mi]);
+        assert!(pr[mi..mi + 3].iter().all(|&w| w == 0.0));
+        assert_eq!(pr[mi + 3], rr.rev.as_ref().unwrap()[mi]);
+        // Mutation of the 3-row part draws the same numbers with or without the row.
+        let (mut a, mut c) = (b.clone(), r.clone());
+        a.mutate(&mut R(crate::rng::Lcg::new(4)), 0.5, 0.1, false);
+        c.mutate(&mut R(crate::rng::Lcg::new(4)), 0.5, 0.1, false);
+        assert_eq!(a.motor, c.motor);
+        assert_eq!(a.layers, c.layers);
+        assert!(c.rev.as_ref().unwrap().iter().any(|&w| w != 0.0));
+        let l = GpuLayout::of(&r);
+        assert_eq!(l.stride, GpuLayout::of(&b).stride + mi + 1);
+        assert!(parse_inputs("fan").unwrap().len() == 22 && parse_inputs("reverse").unwrap().len() == 5);
+        // A2: a new random brain with the row = the same brain plus a random row.
+        let inp = parse_inputs("walls,speed").unwrap();
+        let sp = LayerSpec::parse_list("liquid:16:1-8").unwrap();
+        let a = ModularBrain::random(&inp, &sp, 7).unwrap();
+        let b = ModularBrain::random_with(&inp, &sp, 7, true).unwrap();
+        assert_eq!((a.layers.clone(), a.motor.clone()), (b.layers.clone(), b.motor.clone()));
+        let row = b.rev.as_ref().unwrap();
+        assert!(row[..row.len() - 1].iter().any(|&w| w != 0.0) && row[row.len() - 1] == 0.0);
     }
 
     #[test]

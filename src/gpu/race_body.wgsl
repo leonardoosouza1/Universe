@@ -55,8 +55,12 @@ struct BodyParams {
     off_out_av_y: u32,
     dt: f32,
     half_track: f32,          // max(track_width·0.5, 1)
-    _pad0: u32,
-    _pad1: u32,
+    honest_life: u32,         // carro: bit0 hits lower the life capacity, bit1 damage >= 1 kills, bit2 engine strain
+    off_brake: u32,           // #313: applied brake (physics input)
+    off_brake_max: u32,       // #313: brake torque at full pedal (physics input)
+    off_out_drive: u32,       // #313: drive torque at the wheels (physics output)
+    _pad2: u32,
+    _pad3: u32,
 }
 
 // Host → GPU, one per being (12 words).
@@ -107,6 +111,7 @@ struct RaceOut {
     shift_up_prev: f32, shift_down_prev: f32, lap_damage: f32, flags: u32,
     rev_remaining: f32, rev_lockout: f32, rev_failures: u32, rev_since: f32, rev_reset: u32,
     raw0: f32, raw1: f32, raw2: f32, mem0: f32, _p0: u32,
+    cmd_thr: f32, cmd_steer: f32, cmd_brake: f32, _p3: u32,   // carro
 }
 
 const LIFE_ALIVE: u32 = 1u;      // !(life <= 0) after the life loop
@@ -123,7 +128,7 @@ const BODY_LAP: u32 = 16u;       // closed a lap
 const BODY_EDGE: u32 = 32u;      // a corrected division/sqrt left its proven range (L1)
 
 // f64 per being: stride F64_STRIDE, after F64_HEAD constants.
-const F64_HEAD: u32 = 8u;        // [wall_drain, stag_drain, life_cap, hole_drain, ganho, 0, 0, 0]
+const F64_HEAD: u32 = 8u;        // [wall_drain, stag_drain, life_cap, hole_drain, ganho, impact_life, fuel_rate, 0]
 const F64_STRIDE: u32 = 16u;     // [life, fuel, ec, prog_acum, best, collision_energy,
                                  //  life_after_tick, fuel_after_tick, fuel_capacity, (9-11 S5),
                                  //  life_after_loop, fuel_after_loop, 0, 0]
@@ -318,6 +323,8 @@ fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
     var life = f64s[fb];
     var fuel = f64s[fb + 1u];
     var bits = 0u;
+    // carro --damage-kills: a body with damage >= 1 is dead.
+    if ((p.honest_life & 2u) != 0u && r.dano >= 1.0) { life = 0.0lf; }
     let near = digest[i * p.digest_stride] < p.wall_near_m;
     let stag = select(r.stagnation, 0u, rs.reset != 0u);
     if (near && life > 0.0lf) {
@@ -341,7 +348,10 @@ fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.fuel_on != 0u && fuel > 0.0lf) {
         let thr = f64(abs(bitcast<f32>(phys_in[i * p.phys_stride_words + p.off_throttle])));
         let ec = f64s[fb + 2u];
-        fuel = fuel - (0.002lf + nf64(nf64(thr * thr) * 0.004lf * ec)) * 0.015625lf;
+        var use_f = (0.002lf + nf64(nf64(thr * thr) * 0.004lf * ec)) * 0.015625lf;
+        // carro C5 `--fuel-rate` (head slot 6; 0 = historical, no multiply).
+        if (f64s[6] > 0.0lf) { use_f = nf64(use_f * f64s[6]); }
+        fuel = fuel - use_f;
         if (fuel <= 0.0lf) {
             life = 0.0lf;
             bits = bits | LIFE_DRY;
@@ -359,6 +369,12 @@ fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
     f64s[fb + 1u] = fuel;
     f64s[fb + 12u] = life;
     f64s[fb + 13u] = fuel;
+}
+
+// #313 (host `honest_car::engine_strain`): engine torque held by the applied brakes / 4000 N m.
+fn engine_strain(drive: f32, brake: f32, bmax: f32) -> f32 {
+    if (brake > 0.05 && drive > 0.0) { return nf(rmin(drive, nf(brake * bmax)) * 0.00025); }
+    return 0.0;
 }
 
 // Rust `survival::impact_damage`.
@@ -382,6 +398,9 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     var life = f64s[fb];
     var fuel = f64s[fb + 1u];
     var flags = 0u;
+    // carro: life capacity lost for good (hits and holes, `--no-life-regen`).
+    let cap_mode = (p.honest_life & 1u) != 0u;
+    var cap_loss = f64s[fb + 14u];
     let ob = i * p.out_stride_words;
     // gputick S5: yaw rotation (was `apply_physics_results` on the host): every being.
     if (p.s5_yaw != 0u) {
@@ -416,7 +435,28 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
             o.lap_damage = o.lap_damage + (o.dano - before);
             if (o.dano >= 1.0) { life = 0.0lf; }
         }
+        // carro --impact-life-cost: life (ticks) per joule dissipated, permanent with cap_mode.
+        let kj = f64s[5];
+        if (kj > 0.0lf && e > 0.0 && life > 0.0lf) {
+            let cost = nf64(f64(e) * kj);
+            life = rmax64(life - cost, 0.0lf);
+            if (cap_mode) { cap_loss = cap_loss + cost; }
+        }
     }
+    // #313 --engine-strain: the engine torque the applied brakes hold strains the drivetrain
+    // (host `honest_car::engine_strain` / `strain_damage`, same operations).
+    if ((p.honest_life & 4u) != 0u && life > 0.0lf) {
+        let pb = i * p.phys_stride_words;
+        let s = engine_strain(bitcast<f32>(phys_out[ob + p.off_out_drive]),
+            bitcast<f32>(phys_in[pb + p.off_brake]), bitcast<f32>(phys_in[pb + p.off_brake_max]));
+        if (s > 0.0) {
+            let before = o.dano;
+            o.dano = rmin(before + nf(s * nf(0.2 * p.dt)), 1.0);
+            o.lap_damage = o.lap_damage + (o.dano - before);
+            if (o.dano >= 1.0) { life = 0.0lf; }
+        }
+    }
+    f64s[fb + 15u] = cap_loss;
     f64s[fb + 6u] = life;
     f64s[fb + 7u] = fuel;
     var bo: BodyOut;
@@ -483,6 +523,7 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (cd > 0u) { cd = cd - 1u; }
         if (vox_here == 3u && cd == 0u && life > 0.0lf) {
             life = rmax64(life - f64s[3], 0.0lf);
+            if (cap_mode) { cap_loss = cap_loss + f64s[3]; }
             cd = p.hole_cooldown_ticks;
             flags = flags | BODY_HOLE;
             bo.joy_streak = select(bo.joy_streak, 0.0, p.s5_chain != 0u);
@@ -553,7 +594,9 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             f64s[fb + 4u] = best;
-            life = rmin64(life + nf64(earned), f64s[2]);
+            var cap_eff = f64s[2];
+            if (cap_mode) { cap_eff = rmax64(cap_eff - cap_loss, 0.0lf); }
+            life = rmin64(life + nf64(earned), cap_eff);
         }
     }
     if (numeric_edge) { flags = flags | BODY_EDGE; }
@@ -562,6 +605,7 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     race_out[i] = o;
     f64s[fb] = life;
     f64s[fb + 1u] = fuel;
+    f64s[fb + 14u] = cap_loss;
 }
 
 // gputick S5c: glibc 2.39 `sinf`/`cosf` (optimized-routines sincosf, FMA ifunc variant

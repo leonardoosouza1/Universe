@@ -99,6 +99,7 @@ mod starting_grid;
 mod libm_probe;
 mod statics;
 mod survival;
+mod honest_car;
 #[cfg(test)]
 mod tests;
 mod batch;
@@ -107,6 +108,7 @@ mod tl;
 mod types;
 mod visual_telemetry;
 mod wall_probes;
+mod obstacles;
 
 use context::GpuCtx;
 use genome_io::{load_genome, population_seed_for, save_genome};
@@ -630,6 +632,7 @@ fn evaluate_on_world(
                 impact_count: 0,
                 hole_hits: 0,
                 hole_cooldown_ticks: 0,
+                life_cap_loss: 0.0,
                 center_prog: 0.0,
                 sensor_steer: 0.0,
                 sensor_thr: 0.0,
@@ -647,6 +650,8 @@ fn evaluate_on_world(
                 },
                 reverse_timer: 0.0,
                 post_reverse_lockout: 0.0,
+                shift_timer_s: 0.0,
+                shift_target_rev: 0,
                 shift_cooldown: 0.0,
                 shift_up_prev: 0.0,
                 shift_down_prev: 0.0,
@@ -731,7 +736,7 @@ fn evaluate_on_world(
                     world_ho.get_voxel_at(p1[0], p1[2]) == universe::world::VoxelType::Hole
                 };
                 let state = &mut states[i];
-                if survival::apply_hole_contact(
+                if crate::honest_car::hole_contact(
                     &mut state.life_left,
                     &mut state.hole_cooldown_ticks,
                     on_hole,
@@ -740,6 +745,7 @@ fn evaluate_on_world(
                     } else {
                         n_ticks.max(1) as f64
                     },
+                    &mut state.life_cap_loss,
                 ) {
                     state.hole_hits = state.hole_hits.saturating_add(1);
                     if rules.training_tick {
@@ -816,7 +822,8 @@ fn evaluate_on_world(
                         &mut life_progress_max[i],
                         LIFE_EARN.load(Ordering::Relaxed) as f64,
                     );
-                    states[i].life_left = (states[i].life_left + earned).min(life_cap() as f64);
+                    states[i].life_left = (states[i].life_left + earned)
+                        .min(crate::honest_car::effective_capacity(life_cap() as f64, states[i].life_cap_loss));
                 }
             }
             pos_prev[i] = p1;
@@ -1343,6 +1350,11 @@ pub(crate) fn run(argv: Vec<String>) {
     let mut mod_p: f32 = 0.1;
     let mut mod_sigma: f32 = 0.1;
     let mut mod_intent_dump = false;
+    // visao: `--vision-dump N` (0 = off).
+    let mut vision_dump_every: usize = 0;
+    // visao step B: `--obstacles` and its parameters (local, per scenario).
+    let mut obstacle_cfg: Option<crate::obstacles::ObstacleConfig> = None;
+    let mut obstacle_opts = crate::obstacles::ObstacleConfig::default();
     let mut liquid_bypass_rows: Option<Vec<usize>> = None;
     let mut parked_rows: Option<Vec<usize>> = None;
     // carro-vivo groups, table and exam (M4/M7/M8): `bench_run.rs`.
@@ -1427,6 +1439,8 @@ pub(crate) fn run(argv: Vec<String>) {
     /// mostrou que a versão que o Leonardo lembra rodava com 28 m; pista mais larga deixa
     /// carregar velocidade na curva, que é exatamente onde os seres perdem tempo hoje.
     let mut track_width: f32 = 28.0;
+    // junto: `--width` given on the command line (else a band seed may supply it).
+    let mut width_explicit = false;
     /// `--fitness dist` volta ao hodômetro antigo. Padrão: progresso na pista.
     /// `checkpoint` (padrão) · `prog` · `dist`. Ver o `match` que monta a fitness.
     let mut modo_fitness = String::from("checkpoint");
@@ -2394,6 +2408,56 @@ pub(crate) fn run(argv: Vec<String>) {
                 "--mod-intent-dump" => {
                     mod_intent_dump = true;
                 }
+                "--obstacles" => {
+                    obstacle_cfg = Some(crate::obstacles::ObstacleConfig::default());
+                }
+                "--obstacle-blind" => {
+                    obstacle_opts.blind = true;
+                }
+                "--obstacle-seed" => {
+                    i += 1;
+                    obstacle_opts.seed = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+                        eprintln!("ERROR --obstacle-seed needs an integer");
+                        crate::batch::exit(2);
+                    });
+                }
+                "--obstacle-spacing" => {
+                    i += 1;
+                    obstacle_opts.spacing_m = args.get(i).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 20.0 && v.is_finite()).unwrap_or_else(|| {
+                        eprintln!("ERROR --obstacle-spacing needs metres >= 20");
+                        crate::batch::exit(2);
+                    });
+                }
+                "--obstacle-warn" => {
+                    i += 1;
+                    let parsed = args.get(i).and_then(|v| v.split_once('-')).and_then(|(a, b)| {
+                        Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?))
+                    });
+                    match parsed {
+                        Some((lo, hi)) if lo > 0.0 && hi >= lo && hi.is_finite() => {
+                            obstacle_opts.warn_lo_s = lo;
+                            obstacle_opts.warn_hi_s = hi;
+                        }
+                        _ => {
+                            eprintln!("ERROR --obstacle-warn needs LO-HI seconds, 0 < LO <= HI");
+                            crate::batch::exit(2);
+                        }
+                    }
+                }
+                "--obstacle-size" => {
+                    i += 1;
+                    obstacle_opts.size_cells = args.get(i).and_then(|v| v.parse().ok()).filter(|v| (1..=4).contains(v)).unwrap_or_else(|| {
+                        eprintln!("ERROR --obstacle-size needs 1..=4 cells");
+                        crate::batch::exit(2);
+                    });
+                }
+                "--vision-dump" => {
+                    i += 1;
+                    vision_dump_every = args.get(i).and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or_else(|| {
+                        eprintln!("ERROR --vision-dump needs a tick cadence N >= 1");
+                        crate::batch::exit(2);
+                    });
+                }
                 "--liquid-bypass-rows" => {
                     i += 1;
                     liquid_bypass_rows = Some(
@@ -2833,6 +2897,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     i += 1;
                     if i < args.len() {
                         track_width = args[i].parse().unwrap_or(18.0);
+                        width_explicit = true;
                     }
                 }
                 "--fitness" => {
@@ -3035,6 +3100,120 @@ pub(crate) fn run(argv: Vec<String>) {
                 // antigo precisa de A/B pareado, não de fé.
                 "--real-peripheral-vision" => {
                     universe::gpu::perception::PERIF_REAL.store(true, Ordering::Relaxed);
+                }
+                // visao: long forward fan + rear/side rays (gpu::vision). Off by default.
+                "--forward-fan" => {
+                    FORWARD_FAN.store(true, Ordering::Relaxed);
+                }
+                // visao: the reverse gear is a brain decision; no automatic maneuver.
+                "--manual-reverse" => {
+                    MANUAL_REVERSE.store(true, Ordering::Relaxed);
+                }
+                "--reverse-shift-time" => {
+                    i += 1;
+                    let t: f32 = args.get(i).and_then(|v| v.parse().ok()).filter(|v: &f32| *v >= 0.0 && *v <= 5.0).unwrap_or_else(|| {
+                        eprintln!("ERROR --reverse-shift-time needs seconds in [0, 5]");
+                        crate::batch::exit(2);
+                    });
+                    REVERSE_SHIFT_TIME_BITS.store(t.to_bits(), Ordering::Relaxed);
+                }
+                // carro: honest car body (honest_car.rs). The umbrella turns on C1-C4 with
+                // the defaults and implies --motor-head linear, --out-beta 0 and no steering
+                // EMA (--steer-alpha 1: the steering rate limit replaces it); a later
+                // explicit flag still overrides any of them.
+                "--honest-car" => {
+                    use crate::honest_car as hc;
+                    hc::NO_CONTROL_DAMAGE.store(true, Ordering::Relaxed);
+                    hc::STEER_RATE.store(hc::DEFAULT_STEER_RATE, Ordering::Relaxed);
+                    hc::THROTTLE_RATE.store(hc::DEFAULT_THROTTLE_RATE, Ordering::Relaxed);
+                    hc::BRAKE_RATE.store(hc::DEFAULT_BRAKE_RATE, Ordering::Relaxed);
+                    hc::IMPACT_LIFE_COST.store(hc::DEFAULT_IMPACT_LIFE_COST, Ordering::Relaxed);
+                    hc::NO_LIFE_REGEN.store(true, Ordering::Relaxed);
+                    hc::DAMAGE_KILLS.store(true, Ordering::Relaxed);
+                    hc::HOLE_PHYSICS.store(true, Ordering::Relaxed);
+                    hc::UMBRELLA.store(true, Ordering::Relaxed);
+                    hc::HONEST_GRIP.store(true, Ordering::Relaxed);
+                    hc::BRAKE_TO_ZERO.store(true, Ordering::Relaxed);
+                    hc::BRAKE_TORQUE.store(hc::DEFAULT_BRAKE_TORQUE_NM, Ordering::Relaxed);
+                    hc::ENGINE_STRAIN.store(true, Ordering::Relaxed);
+                    motor_head_mode = 1;
+                    out_beta = 0.0;
+                    steer_alpha = 1.0;
+                }
+                "--no-control-damage" => {
+                    crate::honest_car::NO_CONTROL_DAMAGE.store(true, Ordering::Relaxed);
+                }
+                "--single-pedal" => {
+                    crate::honest_car::SINGLE_PEDAL.store(true, Ordering::Relaxed);
+                }
+                "--no-life-regen" => {
+                    crate::honest_car::NO_LIFE_REGEN.store(true, Ordering::Relaxed);
+                }
+                "--damage-kills" => {
+                    crate::honest_car::DAMAGE_KILLS.store(true, Ordering::Relaxed);
+                }
+                "--hole-physics" => {
+                    crate::honest_car::HOLE_PHYSICS.store(true, Ordering::Relaxed);
+                }
+                "--honest-grip" => {
+                    crate::honest_car::HONEST_GRIP.store(true, Ordering::Relaxed);
+                }
+                "--brake-to-zero" => {
+                    crate::honest_car::BRAKE_TO_ZERO.store(true, Ordering::Relaxed);
+                }
+                "--engine-strain" => {
+                    crate::honest_car::ENGINE_STRAIN.store(true, Ordering::Relaxed);
+                }
+                "--brake-torque" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--brake-torque", args.get(i));
+                    crate::honest_car::BRAKE_TORQUE.store(v, Ordering::Relaxed);
+                }
+                "--steer-rate" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--steer-rate", args.get(i));
+                    crate::honest_car::STEER_RATE.store(v, Ordering::Relaxed);
+                }
+                "--throttle-rate" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--throttle-rate", args.get(i));
+                    crate::honest_car::THROTTLE_RATE.store(v, Ordering::Relaxed);
+                }
+                "--brake-rate" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--brake-rate", args.get(i));
+                    crate::honest_car::BRAKE_RATE.store(v, Ordering::Relaxed);
+                }
+                "--impact-life-cost" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--impact-life-cost", args.get(i));
+                    crate::honest_car::IMPACT_LIFE_COST.store(v, Ordering::Relaxed);
+                }
+                "--hole-life-cost" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--hole-life-cost", args.get(i));
+                    crate::honest_car::HOLE_LIFE_SET.store(true, Ordering::Relaxed);
+                    crate::honest_car::HOLE_LIFE_FRACTION.store(v, Ordering::Relaxed);
+                }
+                // carro C5 (#311): harder world.
+                "--fuel-rate" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--fuel-rate", args.get(i));
+                    if v <= 0.0 {
+                        eprintln!("ERROR --fuel-rate needs a number > 0 (1 = historical consumption)");
+                        crate::batch::exit(2);
+                    }
+                    crate::honest_car::FUEL_RATE_SET.store(true, Ordering::Relaxed);
+                    crate::honest_car::FUEL_RATE.store(v, Ordering::Relaxed);
+                }
+                "--hole-density" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--hole-density", args.get(i));
+                    if v > universe::world::HOLE_DENSITY_MAX {
+                        eprintln!("ERROR --hole-density must be in [0, {}]", universe::world::HOLE_DENSITY_MAX);
+                        crate::batch::exit(2);
+                    }
+                    universe::world::set_hole_density(v);
                 }
                 // M4: maestro de regiões (lento→gates com reserva). Ver statics.rs.
                 "--neuromod-regions" => {
@@ -4134,6 +4313,22 @@ pub(crate) fn run(argv: Vec<String>) {
     // isso). Valida TODAS as seeds de `--pistas`/`--pista-held-out` ANTES de subir
     // GPU/gastar uma geração sequer — mesma checagem de `pista_check.rs`
     // (`VoxelWorld::validar_pista`), sem precisar rodar o binário à parte.
+    // junto: challenge and gauntlet seeds carry the width they were validated for. Without
+    // `--width`, when EVERY seed of --tracks/--track-held-out is such a seed and they all
+    // agree, that width is used (printed below). Seeds of different widths, or a mix with
+    // seeds that carry no width, keep the default and the gate below refuses any mismatch
+    // by name; an explicit `--width` is never overridden (a mismatch is refused, rc 1).
+    if !width_explicit {
+        let seeds: Vec<u64> = pistas.iter().copied().chain(pista_held_out).collect();
+        let widths: Vec<Option<u32>> =
+            seeds.iter().map(|&s| universe::challenge_track::band_width_m(s)).collect();
+        if let Some(Some(w0)) = widths.first().copied() {
+            if widths.iter().all(|w| *w == Some(w0)) {
+                track_width = w0 as f32;
+                println!("[width] {w0} m taken from the track seed(s) (no --width given)");
+            }
+        }
+    }
     if !pistas.is_empty() || pista_held_out.is_some() {
         let mut seeds_a_checar: Vec<u64> = pistas.clone();
         if let Some(ho) = pista_held_out {
@@ -4575,7 +4770,8 @@ pub(crate) fn run(argv: Vec<String>) {
         .expect("write bench map");
     }
     ctx.collect_contact_metrics =
-        impact_cost > 0.0 || DANO_ESCALA.load(Ordering::Relaxed) > 0.0 || driving_diagnostics_on;
+        impact_cost > 0.0 || DANO_ESCALA.load(Ordering::Relaxed) > 0.0 || driving_diagnostics_on
+            || crate::honest_car::impact_life_per_j() > 0.0;
     ctx.brain_skip = brain_skip;
     ctx.brain_control_direct = brain_control_direct;
     // FLY MAP: the connectome goes resident on the SAME device as every other kernel —
@@ -4783,7 +4979,9 @@ pub(crate) fn run(argv: Vec<String>) {
     let mut elite_reprod: Vec<f64> = Vec::new();
     WALL_LIFE_DRAIN.store(wall_life, Ordering::Relaxed);
     STAG_LIFE_DRAIN.store(stag_life, Ordering::Relaxed);
-    LIFE_EARN.store(life_earn, Ordering::Relaxed);
+    // carro `--no-life-regen` (#307/#311): life is never added (no progress earning);
+    // the budget is the whole episode, the historical `--life-earn 0` path.
+    LIFE_EARN.store(if crate::honest_car::no_life_regen() { 0.0 } else { life_earn }, Ordering::Relaxed);
     STEER_ALPHA.store(steer_alpha.clamp(0.05, 1.0), Ordering::Relaxed);
     FUEL_ON.store(fuel_on, Ordering::Relaxed);
     REFUEL_LAPS.store(refuel_laps, Ordering::Relaxed);
@@ -5033,8 +5231,8 @@ pub(crate) fn run(argv: Vec<String>) {
     SLOW_STEER_AUTH.store(slow_steer_auth, Ordering::Relaxed);
     if life_cap_arg > 0 {
         LIFE_CAP_TICKS.store(life_cap_arg, Ordering::Relaxed);
-    } else if life_earn <= 0.0 {
-        // Fixed-life episodes initialize `life_left` with `n_ticks`. The body sensor
+    } else if life_earn <= 0.0 || crate::honest_car::no_life_regen() {
+        // Fixed-life episodes (also `--no-life-regen`, which forces life_earn 0) initialize `life_left` with `n_ticks`. The body sensor
         // must use the same capacity; the old 1,920 denominator kept ch67 saturated
         // at 1.0 through most long episodes and hid the organism's real remaining life.
         LIFE_CAP_TICKS.store(n_ticks.max(1) as i64, Ordering::Relaxed);
@@ -5309,6 +5507,112 @@ pub(crate) fn run(argv: Vec<String>) {
     // loaded with one (`--resume` of a v6 file) keeps its own. Either way, when the
     // population carries it, it replaces the fast and slow brains on the race path.
     universe::gpu::modular::set_mutation(mod_p, mod_sigma, mod_only_new);
+    // visao: --forward-fan / --manual-reverse run on the race path only.
+    // visao A2 (review MEDIUM 3): the presets name channels that only mean what they say
+    // with their flag on.
+    if let Some(mi) = mod_inputs.as_deref() {
+        for tok in mi.split(',').map(str::trim) {
+            let missing = match tok {
+                "fan" if !forward_fan() => Some("--forward-fan"),
+                "reverse" if !manual_reverse() => Some("--manual-reverse"),
+                _ => None,
+            };
+            if let Some(flag) = missing {
+                eprintln!("[ERROR] --mod-inputs preset `{tok}` needs {flag} (without it those channels carry other data)");
+                crate::batch::exit(2);
+            }
+        }
+    }
+    if vision_flags() != 0 {
+        let conflict = if organism_taxi || ecology_on {
+            Some("organism/ecology paths")
+        } else if bench.is_some() {
+            Some("--bench-*")
+        } else if ctx.brain_control_direct || universe::fly_map::layout().is_some() {
+            Some("fly map brains")
+        } else if forward_fan() && universe::gpu::perception::PERIF_REAL.load(Ordering::Relaxed) {
+            Some("--real-peripheral-vision (both own ch144-159)")
+        } else if forward_fan() && social_sensors_on() {
+            Some("social sensors (ch125 comp_stress; the fan's centre ray owns ch125)")
+        } else if manual_reverse()
+            && (PILOTO_GANHO.load(Ordering::Relaxed) != 0.0 || PILOTO_SENSOR.load(Ordering::Relaxed) != 0.0)
+        {
+            Some("--pilot / --pilot-sensor (they drive the car instead of the brain)")
+        } else {
+            None
+        };
+        if let Some(c) = conflict {
+            eprintln!("[ERROR] --forward-fan / --manual-reverse conflict with {c}");
+            crate::batch::exit(2);
+        }
+        println!(
+            "  [visao] forward_fan={} manual_reverse={} (gpu::vision: fan ch144-159, side ch92/93, rear ch61-63; reverse ch89, signed speed ch91)",
+            forward_fan(),
+            manual_reverse()
+        );
+    }
+    // carro: the honest car runs on the race path only.
+    if crate::honest_car::any_on() {
+        let conflict = if organism_taxi || ecology_on {
+            Some("organism/ecology paths")
+        } else if bench.is_some() {
+            Some("--bench-*")
+        } else if ctx.brain_control_direct || universe::fly_map::layout().is_some() {
+            Some("fly map brains")
+        } else if PILOTO_GANHO.load(Ordering::Relaxed) != 0.0
+            || PILOTO_SENSOR.load(Ordering::Relaxed) != 0.0
+            || STEER_FIXO.load(Ordering::Relaxed) != 0.0
+            || THR_FIXO.load(Ordering::Relaxed) != 0.0
+            || STEER_ESCALA.load(Ordering::Relaxed) > 0.0
+        {
+            Some("pilots / fixed or scaled commands (they drive the car after the actuators)")
+        } else if (crate::honest_car::single_pedal() || crate::honest_car::UMBRELLA.load(Ordering::Relaxed)) && hippocampus_on() {
+            Some("the hippocampus bias (it adds to the pedals/wheel after the brain's outputs)")
+        } else if crate::honest_car::engine_strain_on() && body_channels_on() {
+            Some("--interoception (it owns ch70; --engine-strain publishes the damage there)")
+        } else if crate::honest_car::UMBRELLA.load(Ordering::Relaxed) && !manual_reverse() {
+            Some("the automatic reverse maneuver (--honest-car needs --manual-reverse: the automatic one drives the pedals and wheel for the brain)")
+        } else if (crate::honest_car::no_life_regen() && (fantasma_on || escada_on)) || (crate::honest_car::any_on() && escada_on) {
+            Some("--ladder / the ghost life bonus (they change the body or add life during the run)")
+        } else {
+            None
+        };
+        if let Some(c) = conflict {
+            eprintln!("[ERROR] the honest-car flags conflict with {c}");
+            crate::batch::exit(2);
+        }
+        use crate::honest_car as hc;
+        println!(
+            "  [carro] no_control_damage={} single_pedal={} rates thr/steer/brake={}/{}/{} per s impact_life_cost={} ticks/kJ hole_life_fraction={:.4} no_life_regen={} damage_kills={} hole_physics={} honest_grip={} hole_density={} fuel_rate={} life_earn={} brake_to_zero={} brake_torque_nm={} engine_strain={} (ch70 = damage, ch74 = strain: {}) (ch120 = applied throttle: {}; pedal: {})",
+            hc::no_control_damage(),
+            hc::single_pedal(),
+            hc::THROTTLE_RATE.load(Ordering::Relaxed),
+            hc::STEER_RATE.load(Ordering::Relaxed),
+            hc::BRAKE_RATE.load(Ordering::Relaxed),
+            hc::IMPACT_LIFE_COST.load(Ordering::Relaxed),
+            hc::hole_life_fraction(),
+            hc::no_life_regen(),
+            hc::damage_kills(),
+            hc::hole_physics(),
+            hc::honest_grip(),
+            universe::world::hole_density(),
+            hc::fuel_rate(),
+            LIFE_EARN.load(Ordering::Relaxed),
+            hc::brake_to_zero(),
+            hc::BRAKE_TORQUE.load(Ordering::Relaxed),
+            hc::engine_strain_on(),
+            hc::engine_strain_on(),
+            hc::pedal_sense_on(),
+            if hc::single_pedal() { "ONE signed pedal on output row 0 (+ throttle, - brake), output row 2 not read" } else { "two pedals (rows 0 and 2)" }
+        );
+    }
+    if crate::honest_car::FUEL_RATE_SET.load(Ordering::Relaxed) || universe::world::hole_density() != 1.0 {
+        println!(
+            "  [carro C5] fuel_rate={} (consumption multiplier) hole_density={} (intentional holes per lap x this; 1 = historical)",
+            crate::honest_car::fuel_rate(),
+            universe::world::hole_density()
+        );
+    }
     if mod_inputs.is_some() || mod_layers.is_some() {
         let inputs = universe::gpu::modular::parse_inputs(
             mod_inputs.as_deref().unwrap_or("walls,speed"),
@@ -5333,14 +5637,32 @@ pub(crate) fn run(argv: Vec<String>) {
                 crate::batch::exit(2);
             }
             let seed = population_seed_for(pop_seed, i);
+            // visao A2: under --manual-reverse a NEW brain is born with a random reverse
+            // row (like its other motor rows); a loaded genome gets a silent one below.
             g.modular = Some(
-                universe::gpu::modular::ModularBrain::random(&inputs, &specs, seed)
+                universe::gpu::modular::ModularBrain::random_with(&inputs, &specs, seed, manual_reverse())
                     .unwrap_or_else(|e| {
                         eprintln!("modular brain: {e}");
                         crate::batch::exit(2);
                     }),
             );
         }
+    }
+    if manual_reverse() {
+        // visao: a loaded modular brain without the reverse row gets a silent one.
+        for g in genomes.iter_mut() {
+            if let Some(m) = g.modular.as_ref() {
+                g.modular = Some(m.with_reverse_row());
+            }
+        }
+    } else if genomes.iter().any(|g| g.modular.as_ref().is_some_and(|m| m.rev.is_some())) {
+        // visao A2 (review MEDIUM 3): such a brain was trained to drive its own reverse.
+        eprintln!(
+            "[ERROR] the population carries a modular reverse row (trained with --manual-reverse); \
+             run it with --manual-reverse (without it the row is ignored and the automatic \
+             reverse comes back, i.e. a different car)"
+        );
+        crate::batch::exit(2);
     }
     if genomes.iter().any(|g| g.modular.is_some()) {
         let template = genomes[0].modular.clone().unwrap_or_else(|| {
@@ -5434,12 +5756,58 @@ pub(crate) fn run(argv: Vec<String>) {
             &template,
         ));
     }
+    // carro #312: with the signed single pedal the slow brain may not sit between the
+    // brain's pedal and the applied pedal (brain A needs --no-slow; modular has none).
+    if (crate::honest_car::single_pedal() || crate::honest_car::UMBRELLA.load(Ordering::Relaxed))
+        && ctx.modular.is_none()
+        && !slow_ablated()
+    {
+        eprintln!("[ERROR] --single-pedal / --honest-car with brain A needs --no-slow (the slow brain adds to the pedals and the wheel outside the motor outputs: asked would differ from applied)");
+        crate::batch::exit(2);
+    }
     if mod_only_new && ctx.modular.is_none() {
         eprintln!(
             "[ERROR] --mod-mutate new needs a population with a modular brain and a plugged \
              block (--resume of a mod_plug seed)"
         );
         crate::batch::exit(1);
+    }
+    if obstacle_cfg.is_none() && obstacle_opts != crate::obstacles::ObstacleConfig::default() {
+        eprintln!("[ERROR] --obstacle-seed/-spacing/-warn/-size/-blind need --obstacles");
+        crate::batch::exit(2);
+    }
+    if obstacle_cfg.take().is_some() {
+        if organism_taxi || ecology_on || bench.is_some() || !continuous_wall_probes() {
+            eprintln!("[ERROR] --obstacles runs on the race path with continuous wall probes only");
+            crate::batch::exit(2);
+        }
+        std::fs::create_dir_all(&out_dir).expect("create output directory");
+        let path = format!("{out_dir}/obstacles.jsonl");
+        println!(
+            "  [obstacles] on: seed {} spacing {} m warn {}-{} s size {} cells{} -> {path}",
+            obstacle_opts.seed,
+            obstacle_opts.spacing_m,
+            obstacle_opts.warn_lo_s,
+            obstacle_opts.warn_hi_s,
+            obstacle_opts.size_cells,
+            if obstacle_opts.blind { " BLIND (test control: collides, no sensor sees it)" } else { "" }
+        );
+        ctx.obstacles = Some(crate::obstacles::Obstacles::new(obstacle_opts.clone(), Some(&path)));
+    }
+    if vision_dump_every > 0 {
+        use std::io::Write;
+        std::fs::create_dir_all(&out_dir).expect("create output directory");
+        let path = format!("{out_dir}/vision_dump.csv");
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&path).expect("create vision_dump.csv"));
+        let mut head = String::from("tick,car,alive,x,z,v_long,gear,reverse,front_probe_prev");
+        for k in 0..universe::gpu::vision::N_RAYS {
+            head.push_str(&format!(",d{k}"));
+        }
+        for k in 0..universe::gpu::vision::N_RAYS {
+            head.push_str(&format!(",code{k}"));
+        }
+        let _ = writeln!(w, "{head}");
+        ctx.vision_dump = Some((w, vision_dump_every));
     }
     if mod_intent_dump {
         std::fs::create_dir_all(&out_dir).expect("create output directory");
@@ -5752,6 +6120,9 @@ pub(crate) fn run(argv: Vec<String>) {
     for generation_idx in 0..n_gens {
         // gen_abs = número absoluto da geração (para relatório e arquivo de save).
         let gen_abs = gen_offset + generation_idx;
+        if let Some(o) = ctx.obstacles.as_mut() {
+            o.generation = gen_abs as u64;
+        }
         if !research_distance_stages.is_empty() {
             if let Some(rate) = school_last_p_hat.take() {
                 research_distance_streak = if rate >= school_advance_p {
@@ -6188,7 +6559,17 @@ pub(crate) fn run(argv: Vec<String>) {
             metadata["fitness_mode"] = serde_json::json!(modo_fitness);
             metadata["refuel_each_sector"] = serde_json::json!(SETOR_PAGA.load(Ordering::Relaxed));
             metadata["refuel_laps"] = serde_json::json!(REFUEL_LAPS.load(Ordering::Relaxed));
-            metadata["hole_damage_fraction"] = serde_json::json!(survival::HOLE_DAMAGE_FRACTION);
+            metadata["hole_damage_fraction"] = serde_json::json!(crate::honest_car::hole_life_fraction());
+            // carro C5: only when changed, so every other run keeps its metadata bytes.
+            if universe::world::hole_density() != 1.0 {
+                metadata["hole_density"] = serde_json::json!(universe::world::hole_density());
+            }
+            if crate::honest_car::FUEL_RATE_SET.load(Ordering::Relaxed) {
+                metadata["fuel_rate"] = serde_json::json!(crate::honest_car::fuel_rate());
+            }
+            if crate::honest_car::single_pedal() {
+                metadata["pedal_mode"] = serde_json::json!("signed_single_pedal_row0");
+            }
             // `--piece-stats` (#292): which lap interval is which piece (absent without it,
             // so the metadata of every other run keeps its bytes).
             if piece_stats_on {
@@ -6822,6 +7203,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     impact_count: 0,
                     hole_hits: 0,
                     hole_cooldown_ticks: 0,
+                    life_cap_loss: 0.0,
                     center_prog: 0.0,
                     sensor_steer: 0.0,
                     sensor_thr: 0.0,
@@ -6847,6 +7229,8 @@ pub(crate) fn run(argv: Vec<String>) {
                     },
                     reverse_timer: 0.0,
                     post_reverse_lockout: 0.0,
+                shift_timer_s: 0.0,
+                shift_target_rev: 0,
                     shift_cooldown: 0.0,
                     shift_up_prev: 0.0,
                     shift_down_prev: 0.0,
@@ -7595,7 +7979,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     lap_dist: lap_dist as f32,
                     portal_mode: PORTAL_CURVA.load(Ordering::Relaxed),
                     life_cap: life_cap() as f64,
-                    hole_drain: life_capacity.max(1.0) * survival::HOLE_DAMAGE_FRACTION,
+                    hole_drain: life_capacity.max(1.0) * crate::honest_car::hole_life_fraction(),
                     ganho: LIFE_EARN.load(Ordering::Relaxed) as f64,
                     pos_prev: pos_prev[..n_seres].iter().map(|p| [p[0], p[2]]).collect(),
                     dist_acum: dist_acum[..n_seres].to_vec(),
@@ -7673,9 +8057,20 @@ pub(crate) fn run(argv: Vec<String>) {
                             dist_wall_l: states[lider].dist_wall_l,
                             dist_wall_r: states[lider].dist_wall_r,
                             dist_wall_f: states[lider].dist_wall_f,
-                            intent_thr: raw[0],
+                            // carro #312: with the signed single pedal (linear head) the
+                            // brain asks ONE pedal on row 0; the replay shows what it asked
+                            // of each pedal (row 2 is not read; metadata pedal_mode).
+                            intent_thr: if crate::honest_car::single_pedal() && motor_head_linear() {
+                                crate::honest_car::signed_pedal(raw[0].clamp(-1.0, 1.0)).0
+                            } else {
+                                raw[0]
+                            },
                             intent_str: raw[1],
-                            intent_brk: raw[2],
+                            intent_brk: if crate::honest_car::single_pedal() && motor_head_linear() {
+                                crate::honest_car::signed_pedal(raw[0].clamp(-1.0, 1.0)).1
+                            } else {
+                                raw[2]
+                            },
                             ..Default::default()
                         };
                         if let Err(error) = rw.write_frame(lider as u8, &rf) {
@@ -7841,11 +8236,12 @@ pub(crate) fn run(argv: Vec<String>) {
                             b.flags & universe::gpu::race_action::BODY_HOLE != 0
                         } else {
                             !organism_taxi
-                                && survival::apply_hole_contact(
+                                && crate::honest_car::hole_contact(
                                     &mut state.life_left,
                                     &mut state.hole_cooldown_ticks,
                                     vox == 3,
                                     life_capacity,
+                                    &mut state.life_cap_loss,
                                 )
                         };
                         if hole_hit {
@@ -7954,6 +8350,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         states[i].life_left = c.life[i];
                         states[i].fuel = c.fuel[i];
                         states[i].hole_cooldown_ticks = b.hole_cooldown;
+                        states[i].life_cap_loss = c.cap_loss[i];
                         pos_prev[i] = p1;
                         continue;
                     }
@@ -8028,7 +8425,10 @@ pub(crate) fn run(argv: Vec<String>) {
                                 .vantagem(checkpoint[i] % N_CHECKPOINTS.max(1), tick_i as u32);
                             states[i].life_left = (states[i].life_left
                                 + fantasma_atual.bonus_vida(v) as f64)
-                                .min(life_cap() as f64);
+                                .min(crate::honest_car::effective_capacity(
+                                    life_cap() as f64,
+                                    states[i].life_cap_loss,
+                                ));
                         }
                         // REABASTECE A CADA SETOR, não só ao fechar volta.
                         //
@@ -8079,7 +8479,8 @@ pub(crate) fn run(argv: Vec<String>) {
                             ganho as f64,
                         );
                         // The cap prevents one fast straight from buying unlimited future.
-                        states[i].life_left = (states[i].life_left + earned).min(life_cap() as f64);
+                        states[i].life_left = (states[i].life_left + earned)
+                        .min(crate::honest_car::effective_capacity(life_cap() as f64, states[i].life_cap_loss));
                     }
                 } else if let Some(ps) = piece_stats.as_mut() {
                     // life ran out (this tick or earlier): counted once, where it was
@@ -8271,6 +8672,10 @@ pub(crate) fn run(argv: Vec<String>) {
         batch::set_tick_loop(false);
         let n_ticks = executed_ticks;
         println!("  [gputick] gen {gen_abs} {}", ctx.path_line());
+        if let Some(o) = ctx.obstacles.as_mut() {
+            o.finish(n_ticks);
+            println!("  [obstacles] gen {gen_abs} (cumulative) {}", o.summary());
+        }
         if sense_compare() {
             ctx.sense_compare_report(&format!("gen {gen_abs}"));
         }
@@ -10465,9 +10870,10 @@ fn shadow_chain(
     shadow_eq(tick, i, "prog_acum", c.prog_acum[i].to_bits(), pa.to_bits());
     let mut life = state.life_left;
     let mut cd = state.hole_cooldown_ticks;
+    let mut cap_loss = state.life_cap_loss;
     let mut probe = state.clone();
     let (vox, _) = joy_update(ctx, &mut probe);
-    let hole = survival::apply_hole_contact(&mut life, &mut cd, vox == 3, life_capacity);
+    let hole = crate::honest_car::hole_contact(&mut life, &mut cd, vox == 3, life_capacity, &mut cap_loss);
     shadow_eq(tick, i, "hole_hit", u64::from(b.flags & BODY_HOLE != 0), u64::from(hole));
     shadow_eq(tick, i, "hole_cooldown", u64::from(b.hole_cooldown), u64::from(cd));
     let (setor, total) = if PORTAL_CURVA.load(Ordering::Relaxed) {
@@ -10504,7 +10910,10 @@ fn shadow_chain(
     let ganho = LIFE_EARN.load(Ordering::Relaxed);
     if ganho > 0.0 {
         let earned = survival::life_gain_from_new_progress(pa, &mut best2, ganho as f64);
-        life = (life + earned).min(life_cap() as f64);
+        life = (life + earned).min(crate::honest_car::effective_capacity(life_cap() as f64, cap_loss));
+    }
+    if crate::honest_car::no_life_regen() {
+        shadow_eq(tick, i, "cap_loss", c.cap_loss[i].to_bits(), cap_loss.to_bits());
     }
     shadow_eq(tick, i, "best_progress", c.best[i].to_bits(), best2.to_bits());
     shadow_eq(tick, i, "life_after_chain", c.life[i].to_bits(), life.to_bits());

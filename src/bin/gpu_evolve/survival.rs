@@ -57,7 +57,8 @@ pub fn apply_hole_contact(
     if !on_hole || *cooldown_ticks > 0 || *life_left <= 0.0 {
         return false;
     }
-    *life_left = (*life_left - life_capacity.max(1.0) * HOLE_DAMAGE_FRACTION).max(0.0);
+    // carro `--hole-life-cost`: the fraction (default HOLE_DAMAGE_FRACTION, same bits).
+    *life_left = (*life_left - life_capacity.max(1.0) * crate::honest_car::hole_life_fraction()).max(0.0);
     *cooldown_ticks = HOLE_DAMAGE_COOLDOWN_TICKS;
     true
 }

@@ -22,7 +22,7 @@ struct SenseParams {
     continuous: u32,         // continuous DDA wall probes (`wall_probes::sample`, default)
     zero_bits: u32,          // always 0 (FMA barrier)
     g_mu_bits: u32,          // bits of the host f32 constant 0.9 * 9.81
-    _q2: u32,
+    vision_flags: u32,       // visao: bit0 forward fan, bit1 manual reverse senses (vision.rs)
     cell_size: f32,
     half_width: f32,         // racing_line.half_width.max(1)
     total_len: f32,
@@ -30,6 +30,8 @@ struct SenseParams {
     off_pos: u32, off_fwd: u32, off_lat: u32, off_vel: u32,
     off_av_y: u32, off_wheels: u32, off_rpm: u32, off_max_rpm: u32,
     off_gear: u32, off_steer: u32, off_brake: u32, off_engine_temp: u32,
+    strain_on: u32,          // #313: ch70 = damage, ch74 = engine strain
+    off_drive: u32, off_brake_max: u32, _ps: u32,
 }
 
 // Mirror of race_action.wgsl RaceIn (fields written here are marked).
@@ -80,6 +82,49 @@ struct SenseOut {
 @group(0) @binding(8) var<storage, read_write> poses_retina: array<f32>;
 @group(0) @binding(9) var<storage, read_write> poses_percept: array<f32>;
 @group(0) @binding(10) var<storage, read_write> sense_out: array<SenseOut>;
+// visao: per-car vision row (`vision.rs`, VISION_STRIDE f32), written only when
+// `p.vision_flags != 0`.
+@group(0) @binding(11) var<storage, read_write> vision: array<f32>;
+
+// visao step B: per-car obstacle box (cx0, cz0, cx1, cz1) grid cells, inclusive; a wall
+// for every probe/ray of this car while `vision_flags & 4`.
+@group(0) @binding(12) var<storage, read> obst_boxes: array<vec4<i32>>;
+var<private> obst_being: u32 = 0u;
+// Set by `obstacle` when the cell that stopped the ray was a box cell (not the grid).
+var<private> obst_hit: bool = false;
+fn in_box(cx: i32, cz: i32) -> bool {
+    if ((p.vision_flags & 4u) == 0u) { return false; }
+    let b = obst_boxes[obst_being];
+    return cx >= b.x && cx <= b.z && cz >= b.y && cz <= b.w;
+}
+
+const VISION_STRIDE: u32 = 28u;
+// (cos, sin) f32 bits of the 21 vision rays (vision.rs RAY_CS_BITS, checked by a test):
+// fan k = -45 + 6k degrees, rear 180/-150/+150, side -67.5/+67.5, centre 0. right = (-fz, fx).
+const RAY_CS = array<vec2<u32>, 22>(
+    vec2<u32>(0x3f3504f3u, 0xbf3504f3u),
+    vec2<u32>(0x3f46f30au, 0xbf211b24u),
+    vec2<u32>(0x3f56b31du, 0xbf0b6d77u),
+    vec2<u32>(0x3f641901u, 0xbee87171u),
+    vec2<u32>(0x3f6eff20u, 0xbeb77c01u),
+    vec2<u32>(0x3f7746eau, 0xbe8483eeu),
+    vec2<u32>(0x3f7cd925u, 0xbe20305bu),
+    vec2<u32>(0x3f7fa62fu, 0xbd565e3au),
+    vec2<u32>(0x3f7fa62fu, 0x3d565e3au),
+    vec2<u32>(0x3f7cd925u, 0x3e20305bu),
+    vec2<u32>(0x3f7746eau, 0x3e8483eeu),
+    vec2<u32>(0x3f6eff20u, 0x3eb77c01u),
+    vec2<u32>(0x3f641901u, 0x3ee87171u),
+    vec2<u32>(0x3f56b31du, 0x3f0b6d77u),
+    vec2<u32>(0x3f46f30au, 0x3f211b24u),
+    vec2<u32>(0x3f3504f3u, 0x3f3504f3u),
+    vec2<u32>(0xbf800000u, 0x00000000u),
+    vec2<u32>(0xbf5db3d7u, 0xbf000000u),
+    vec2<u32>(0xbf5db3d7u, 0x3f000000u),
+    vec2<u32>(0x3ec3ef15u, 0xbf6c835eu),
+    vec2<u32>(0x3ec3ef15u, 0x3f6c835eu),
+    vec2<u32>(0x3f800000u, 0x00000000u),
+);
 
 const F64_HEAD: u32 = 8u;
 const F64_STRIDE: u32 = 16u;
@@ -150,6 +195,11 @@ fn rmin(a: f32, b: f32) -> f32 {
     if (is_nan32(a)) { return b; }
     if (is_nan32(b)) { return a; }
     return select(a, b, b < a);
+}
+// #313 (host `honest_car::engine_strain`, race_body.wgsl): engine torque held by the brakes / 4000 N m.
+fn engine_strain(drive: f32, brake: f32, bmax: f32) -> f32 {
+    if (brake > 0.05 && drive > 0.0) { return nf(rmin(drive, nf(brake * bmax)) * 0.00025); }
+    return 0.0;
 }
 fn rclamp(x: f32, lo: f32, hi: f32) -> f32 {
     var y = x;
@@ -395,6 +445,8 @@ fn ray_distance(px: f32, pz: f32, dx: f32, dz: f32, horizon: f32, holes: bool) -
     return result;
 }
 fn obstacle(cx: i32, cz: i32, holes: bool) -> bool {
+    obst_hit = false;
+    if (in_box(cx, cz)) { obst_hit = true; return true; }
     let ng = i32(p.grid_size);
     if (cx < 0 || cx >= ng || cz < 0 || cz >= ng) { return true; }
     let v = grid[u32(cz) * p.grid_size + u32(cx)];
@@ -406,6 +458,7 @@ fn pos_of(i: u32) -> vec2<f32> { return vec2<f32>(ph(i, p.off_pos), ph(i, p.off_
 fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n_beings) { return; }
+    obst_being = i;
     let px = ph(i, p.off_pos);
     let py = ph(i, p.off_pos + 1u);
     let pz = ph(i, p.off_pos + 2u);
@@ -421,10 +474,13 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     var dist_l = 40.0;
     var dist_r = 40.0;
     var dist_f = 50.0;
+    var box_front = false;
     if (p.continuous != 0u) {
         dist_l = ray_distance(px, pz, fz, -fx, 40.0, false);
         dist_r = ray_distance(px, pz, -fz, fx, 40.0, false);
         dist_f = ray_distance(px, pz, fx, fz, 50.0, true);
+        // visao step B: the front distance was set by the box (its stopping cell).
+        box_front = obst_hit && dist_f < 50.0;
     } else {
         let perp_x = -fz;
         let perp_z = fx;
@@ -451,8 +507,11 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     var found = false;
     for (var k = 1u; k <= 10u; k = k + 1u) {
         let sd = f32(k);
-        let v = voxel_at(px + nf(fx * sd), pz + nf(fz * sd));
-        if (!found && (v == 2u || v == 3u)) { fwd_dist = sd; found = true; }
+        let wx = px + nf(fx * sd);
+        let wz = pz + nf(fz * sd);
+        let v = voxel_at(wx, wz);
+        let bx = in_box(i32(round_away(dv(wx, p.cell_size))), i32(round_away(dv(wz, p.cell_size))));
+        if (!found && (v == 2u || v == 3u || bx)) { fwd_dist = sd; found = true; }
     }
     let tb = i * p.temporal_stride;
     temporal[tb + 16u] = dist_l;
@@ -463,7 +522,27 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     ri.fwd_dist = fwd_dist;
     race_in[i] = ri;
     let grass = select(0u, 1u, voxel_at(px, pz) == 0u);
-    sense_out[i] = SenseOut(dist_l, dist_r, dist_f, grass | select(0u, 2u, numeric_edge));
+    if ((p.vision_flags & 3u) != 0u) {
+        // visao: the 22 rays use the exact DDA of the probes above (host:
+        // `wall_probes::vision_row`). dir = fwd*cos + right*sin, right = (-fz, fx).
+        let vb = i * VISION_STRIDE;
+        for (var k = 0u; k < 22u; k = k + 1u) {
+            let c = bitcast<f32>(RAY_CS[k].x);
+            let s = bitcast<f32>(RAY_CS[k].y);
+            let dx = nf(nf(fx * c) + nf(-fz * s));
+            let dz = nf(nf(fz * c) + nf(fx * s));
+            var hz = 150.0;
+            if (k >= 16u && k < 19u) { hz = 40.0; }
+            vision[vb + k] = ray_distance(px, pz, dx, dz, hz, true);
+        }
+        let vx = ph(i, p.off_vel);
+        let vz = ph(i, p.off_vel + 2u);
+        vision[vb + 22u] = nf(nf(vx * fx) + nf(vz * fz));
+        let g = phys[i * p.phys_stride_words + p.off_gear];
+        vision[vb + 23u] = select(select(0.0, 0.5, g == 1u), 1.0, g == 0u);
+    }
+    sense_out[i] = SenseOut(dist_l, dist_r, dist_f,
+        grass | select(0u, 2u, numeric_edge) | select(0u, 4u, box_front));
 }
 
 // Pass 2: racing-line channels, curve horizons and the curvature risk (temporal 28).
@@ -536,10 +615,22 @@ fn sense_prop(@builtin(global_invocation_id) gid: vec3<u32>) {
     temporal[tb + 23u] = rmin(time_life, 1.0 - rclamp(r.dano, 0.0, 1.0));
     temporal[tb + 24u] = rpm_r;
     temporal[tb + 25u] = f32(phys[i * p.phys_stride_words + p.off_gear]);
-    temporal[tb + 26u] = rclamp(tt, 0.0, 1.0);
+    // #313 --engine-strain: ch70 carries the damage (the tyre temperature it carried is a
+    // constant 0.5 without the thermal model) and ch74 the engine strain (|steer| it
+    // carried is already ch121).
+    if (p.strain_on != 0u) {
+        temporal[tb + 26u] = rclamp(r.dano, 0.0, 1.0);
+    } else {
+        temporal[tb + 26u] = rclamp(tt, 0.0, 1.0);
+    }
     temporal[tb + 27u] = temp_motor;
     temporal[tb + 29u] = select(0.0, 1.0, (sense_out[i].on_grass & 1u) != 0u);
-    temporal[tb + 30u] = rclamp(abs(steer), 0.0, 1.0);
+    if (p.strain_on != 0u) {
+        let es = engine_strain(ph(i, p.off_drive), ph(i, p.off_brake), ph(i, p.off_brake_max));
+        temporal[tb + 30u] = rclamp(es, 0.0, 1.0);
+    } else {
+        temporal[tb + 30u] = rclamp(abs(steer), 0.0, 1.0);
+    }
     temporal[tb + 31u] = rclamp(f32(r.stagnation) * 0.015625, 0.0, 1.0);
     for (var k = 33u; k < 49u; k = k + 1u) { temporal[tb + k] = 0.0; }
     var slip = 0.0;

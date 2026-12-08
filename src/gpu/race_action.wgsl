@@ -49,7 +49,13 @@ struct RaceParams {
     rev_pedal: f32,
     rev_stag_ticks: u32,
     digest_stride: u32,
-    _pad0: u32,
+    manual_rev: u32,         // visao: 0 = automatic reverse; k+1 = manual, command at intents[ib+k]
+    // carro (honest car): bit0 no control damage (no D4), bit1 single pedal axis,
+    // bit2 actuator stage (rate limits / single pedal); 0 = historical path.
+    honest: u32,
+    step_thr: f32,           // max throttle travel per tick (4.0 = no limit)
+    step_steer: f32,
+    step_brake: f32,
 }
 
 // Host → GPU, one per being (20 words).
@@ -72,8 +78,8 @@ struct RaceIn {
     rev_since: f32,
     fwd_dist: f32,
     stagnation: u32,
-    _p0: u32,
-    _p1: u32,
+    shift_timer: f32,      // visao A2 --manual-reverse: remaining shift time (s)
+    shift_target: u32,     // visao A2: 1 = shifting to reverse, 0 = to forward
 }
 
 // Reverse state after this tick's step (8 words).
@@ -109,7 +115,23 @@ struct RaceOut {
     raw1: f32,
     raw2: f32,
     mem0: f32,
-    _p0: u32,
+    raw_rev_bits: u32,     // visao: raw reverse command bits under --manual-reverse
+    // carro: the command before the single pedal and the actuators (0 when honest == 0).
+    cmd_thr: f32,
+    cmd_steer: f32,
+    cmd_brake: f32,
+    _p3: u32,
+}
+
+const HONEST_NO_DAMAGE: u32 = 1u;
+const HONEST_SINGLE_PEDAL: u32 = 2u;
+const HONEST_ACTUATORS: u32 = 4u;
+const HONEST_NO_BRAKE_GATE: u32 = 8u;   // #313: the brake works at every speed
+
+// carro: actuator travel toward the target, at most `step` (host `honest_car::toward`).
+fn toward(cur: f32, tgt: f32, step: f32) -> f32 {
+    if (tgt > cur) { return rmin(cur + step, tgt); }
+    return rmax(cur - step, tgt);
 }
 
 @group(0) @binding(0) var<uniform> p: RaceParams;
@@ -185,7 +207,14 @@ fn race_reverse(@builtin(global_invocation_id) gid: vec3<u32>) {
     var since = r.rev_since;
     var reset = 0u;
     let dt = p.dt;
-    if (p.reverse_v2 == 0u) {
+    if (p.manual_rev != 0u) {
+        // visao --manual-reverse: no automatic reverse maneuver at all; the gear is the
+        // brain's decision (race_action). The state stays idle.
+        rem = 0.0;
+        lock = 0.0;
+        fail = 0u;
+        since = since + dt;
+    } else if (p.reverse_v2 == 0u) {
         // Historical inline controller (context.rs, default arm).
         if (lock > 0.0) {
             lock = rmax(lock - dt, 0.0);
@@ -286,7 +315,20 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
     o.raw0 = raw0;
     o.raw1 = raw1;
     o.raw2 = raw2;
-    o._p0 = 0u;
+    o.raw_rev_bits = 0u;
+    o.cmd_thr = 0.0;
+    o.cmd_steer = 0.0;
+    o.cmd_brake = 0.0;
+    o._p3 = 0u;
+    var raw_rev = 0.0;
+    if (p.manual_rev != 0u) {
+        raw_rev = intents[ib + p.manual_rev - 1u];
+        o.raw_rev_bits = bitcast<u32>(raw_rev);
+        // A2: the shift state travels in rev_lockout/rev_failures in this mode (a dead
+        // car keeps it unchanged).
+        o.rev_lockout = r.shift_timer;
+        o.rev_failures = r.shift_target;
+    }
 
     let pb = i * p.phys_stride_words;
     var gear = phys_in[pb + p.off_gear];
@@ -329,14 +371,51 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
         let bb = rmin(fast_brake + nf(slow_inh * 0.8), 1.0);
         let filtered = rclamp(nf(r.prev_steer * (1.0 - p.steer_alpha)) + nf(m_steer * p.steer_alpha), -1.0, 1.0);
         var m_brake = bb;
-        if (bb <= 0.0) {
+        if ((p.honest & HONEST_SINGLE_PEDAL) != 0u) {
+            // carro C3 (#312): ONE signed pedal on output row 0 (the slow brain and the
+            // hippocampus are refused with it, so m_thr = max(ah0, 0)): its negative half
+            // is the brake, at every speed. Output row 2 is not read. `0 - ah0` with a
+            // uniform zero keeps +0 (host `honest_car::signed_pedal`).
+            m_brake = rmax(p.hip_zero - ah0, 0.0);
+        } else if (bb <= 0.0) {
             m_brake = 0.0;
-        } else if (r.speed < 2.0) {
+        } else if (r.speed < 2.0 && (p.honest & HONEST_NO_BRAKE_GATE) == 0u) {
             m_brake = 0.0;
         }
         let is_reversing = rs.remaining > 0.0;
         let in_lockout = rs.lockout > 0.0;
-        if (is_reversing) {
+        if (p.manual_rev != 0u) {
+            // visao --manual-reverse (A2): every pedal and the wheel are the brain's.
+            // A change of direction needs |v| < 2 m/s, a command above 0.5 (to reverse) or
+            // below 0.3 (back to forward), and passes through neutral (gear 1, no drive)
+            // for the shift time (p.rev_min_duration in this mode). Host mirror:
+            // statics.rs `manual_reverse_step`.
+            thr = m_thr;
+            steer = filtered;
+            brake = m_brake;
+            let slow_enough = r.speed < 2.0;
+            var timer = r.shift_timer;
+            var shift_to = r.shift_target;
+            if (timer > 0.0) {
+                timer = rmax(timer - p.dt, 0.0);
+                if (timer <= 0.0) { gear = select(2u, 0u, shift_to == 1u); } else { gear = 1u; }
+            } else if (gear == 0u) {
+                if (raw_rev < 0.3 && slow_enough) {
+                    shift_to = 0u;
+                    timer = p.rev_min_duration;
+                    gear = select(2u, 1u, timer > 0.0);
+                }
+            } else if (raw_rev > 0.5 && slow_enough) {
+                shift_to = 1u;
+                timer = p.rev_min_duration;
+                gear = select(0u, 1u, timer > 0.0);
+            } else {
+                if (gear <= 1u) { gear = 2u; }
+                if (gear > 2u && r.speed < 3.0) { gear = gear - 1u; }
+            }
+            o.rev_lockout = timer;
+            o.rev_failures = shift_to;
+        } else if (is_reversing) {
             thr = p.rev_pedal;
             if (rs.failures == 0u) {
                 steer = 0.0;
@@ -360,7 +439,7 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (gear > 2u && r.speed < 3.0) { gear = gear - 1u; }
         }
         // ── D4 hidden damage ──
-        if (p.damage_scale > 0.0 && life_pos) {
+        if (p.damage_scale > 0.0 && life_pos && (p.honest & HONEST_NO_DAMAGE) == 0u) {
             var inc = 0.0;
             if (r.rpm_high != 0u) {
                 inc = inc + nf(0.00015 * r.rpm_excess);
@@ -377,7 +456,7 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             steer = steer * (1.0 - nf(0.3 * d));
         }
         // ── gearbox ──
-        if (p.gearbox_mode > 0u && !is_reversing) {
+        if (p.gearbox_mode > 0u && !is_reversing && !(p.manual_rev != 0u && gear <= 1u)) {
             let engaged = gear >= 2u && r.speed > 3.5;
             var cd = rmax(r.shift_cooldown - p.dt, 0.0);
             if (cd <= 0.0) {
@@ -404,6 +483,38 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             o.shift_cooldown = cd;
         }
     }
+    // ── carro: one pedal axis and physical actuators (the brain sets the target) ──
+    if ((p.honest & HONEST_ACTUATORS) != 0u) {
+        o.cmd_thr = thr;
+        o.cmd_steer = steer;
+        o.cmd_brake = brake;
+        var t_thr = thr;
+        var t_brk = brake;
+        let single = (p.honest & HONEST_SINGLE_PEDAL) != 0u;
+        if (single) {
+            let pedal = thr - brake;
+            t_thr = rmax(pedal, 0.0);
+            // `0 - pedal` with a uniform zero: a literal `0.0 - x` is folded into `-x`,
+            // which turns +0 into -0 (measured, shadow check).
+            t_brk = rmax(p.hip_zero - pedal, 0.0);
+        }
+        let prev_thr = bitcast<f32>(phys_in[pb + p.off_throttle]);
+        let prev_steer = bitcast<f32>(phys_in[pb + p.off_steer]);
+        let prev_brk = bitcast<f32>(phys_in[pb + p.off_brake]);
+        steer = toward(prev_steer, steer, p.step_steer);
+        if (single) {
+            if (prev_brk > 0.0 || (prev_thr <= 0.0 && t_brk > 0.0)) {
+                thr = 0.0;
+                brake = toward(prev_brk, t_brk, p.step_brake);
+            } else {
+                thr = toward(prev_thr, t_thr, p.step_thr);
+                brake = 0.0;
+            }
+        } else {
+            thr = toward(prev_thr, t_thr, p.step_thr);
+            brake = toward(prev_brk, t_brk, p.step_brake);
+        }
+    }
     o.throttle = thr;
     o.steer = steer;
     o.brake = brake;
@@ -413,7 +524,9 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
     phys_in[pb + p.off_steer] = bitcast<u32>(steer);
     phys_in[pb + p.off_gear] = gear;
     // memory0 → slot-7 mirror (copied into temporal slot 7 by the next tick's scatter).
-    let m0 = rclamp(raw0, 0.0, 1.0);
+    // carro (actuator stage on): ch120 = applied throttle (ch121/122: applied steer/brake).
+    var m0 = rclamp(raw0, 0.0, 1.0);
+    if ((p.honest & HONEST_ACTUATORS) != 0u) { m0 = rclamp(thr, 0.0, 1.0); }
     mem0[i] = m0;
     o.mem0 = m0;
     race_out[i] = o;

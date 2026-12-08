@@ -60,6 +60,7 @@ pub mod evolution;
 pub mod fly_map;
 pub mod genome_io;
 pub mod modular;
+pub mod vision;
 pub mod hippocampus;
 pub mod perception;
 pub mod physics;
@@ -92,6 +93,18 @@ mod retina_tests;
 
 /// Shared source for all retinal dispatchers, including the opt-in physical ray tracer.
 pub const RETINA_SHADER: &str = concat!(
+    include_str!("retina_obst_none.wgsl"),
+    "\n",
+    include_str!("retina_geometry.wgsl"),
+    "\n",
+    include_str!("retina.wgsl")
+);
+
+/// visao step B: the same retina with the per-car obstacle box (binding 4, gated by
+/// `Params._pad1 == 1`). Used by `gpu_evolve` only.
+pub const RETINA_SHADER_OBST: &str = concat!(
+    include_str!("retina_obst.wgsl"),
+    "\n",
     include_str!("retina_geometry.wgsl"),
     "\n",
     include_str!("retina.wgsl")

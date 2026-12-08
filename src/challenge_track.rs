@@ -36,6 +36,7 @@
 //! were all "does not decode" errors before — with its own format: one curve type per
 //! track, see `drill`. `generate_for_seed` dispatches any band seed; `classify` keeps
 //! returning `Err` for drill seeds, so `decode` never mistakes one for a challenge seed.
+//! The GAUNTLET band [6e9, 7e9) (#311/#312, see `gauntlet`) is dispatched the same way.
 
 use bevy::math::Vec2;
 
@@ -49,6 +50,10 @@ pub mod drill;
 
 #[path = "challenge_track_pieces.rs"]
 pub mod pieces;
+
+/// Gauntlet band (#311/#312): [6e9, 7e9), long narrow laps of random piece sequences.
+#[path = "challenge_gauntlet.rs"]
+pub mod gauntlet;
 
 pub const BAND_BASE: u64 = 5_000_000_000;
 const BAND_SPAN: u64 = 1_000_000_000;
@@ -98,9 +103,10 @@ impl ChallengeSeed {
     }
 }
 
-/// `true` for every seed in [5e9, 6e9): all of them belong to the challenge band.
+/// `true` for every seed in [5e9, 6e9) (challenge band) and in the gauntlet band
+/// [6e9, 7e9): all of them are built here, never by another track family.
 pub fn in_band(seed: u64) -> bool {
-    (BAND_BASE..BAND_BASE + BAND_SPAN).contains(&seed)
+    (BAND_BASE..BAND_BASE + BAND_SPAN).contains(&seed) || gauntlet::in_band(seed)
 }
 
 /// `None` outside the band; inside it, the decoded seed or an explicit error (a band
@@ -108,6 +114,13 @@ pub fn in_band(seed: u64) -> bool {
 pub fn classify(seed: u64) -> Option<Result<ChallengeSeed, String>> {
     if !in_band(seed) {
         return None;
+    }
+    // Gauntlet band: its own format; see `gauntlet` and `generate_for_seed`.
+    if let Some(g) = gauntlet::classify(seed) {
+        return Some(Err(match g {
+            Ok(_) => format!("seed {seed} is a gauntlet seed; it is built by `gauntlet`, not as a challenge seed"),
+            Err(e) => e,
+        }));
     }
     // Drill sub-band (#292): its own format; see `drill` and `generate_for_seed`.
     if let Some(d) = drill::classify(seed) {
@@ -145,6 +158,9 @@ pub fn decode(seed: u64) -> Option<ChallengeSeed> {
 /// Width (m) a band seed was validated for, drill or not; `None` outside the band or
 /// for a seed that does not decode.
 pub fn band_width_m(seed: u64) -> Option<u32> {
+    if let Some(g) = gauntlet::classify(seed) {
+        return g.ok().map(|g| g.width_m);
+    }
     match drill::classify(seed) {
         Some(Ok(d)) => Some(d.width_m),
         Some(Err(_)) => None,
@@ -158,6 +174,9 @@ pub fn generate_for_seed(
     seed: u64,
     accept: impl Fn(&ChallengeTrack) -> Result<(), String>,
 ) -> Result<ChallengeTrack, String> {
+    if let Some(g) = gauntlet::classify(seed) {
+        return gauntlet::generate_with(g?, accept);
+    }
     if let Some(d) = drill::classify(seed) {
         return drill::generate_with(d?, accept);
     }
@@ -184,6 +203,18 @@ pub enum Kind {
     SGrow,
     /// Drill only (#292): the gentle closing arc (`drill::FILLER_RADIUS_M`, 90 deg).
     Filler,
+    /// Gauntlet only: left-right-left (net zero) tight arcs.
+    Chicane,
+    /// Gauntlet only: one bend in three arcs of shrinking radius.
+    DecRadius,
+    /// Gauntlet only: one bend in three arcs of growing radius.
+    IncRadius,
+    /// Gauntlet only: long fast curve (radius 70-160 m).
+    Sweeper,
+    /// Gauntlet only: small direction change (10-25 deg).
+    Kink,
+    /// Gauntlet only: the Dubins closing path (arc-line-arc).
+    Close,
 }
 
 impl Kind {
@@ -199,6 +230,12 @@ impl Kind {
             Kind::SChain => "S-CHAIN",
             Kind::SGrow => "S-GROW",
             Kind::Filler => "FILLER",
+            Kind::Chicane => "CHICANE",
+            Kind::DecRadius => "DEC-RADIUS",
+            Kind::IncRadius => "INC-RADIUS",
+            Kind::Sweeper => "SWEEPER",
+            Kind::Kink => "KINK",
+            Kind::Close => "CLOSE",
         }
     }
     /// Net turn magnitude in degrees (S and straights turn net zero).
@@ -209,6 +246,10 @@ impl Kind {
             Kind::U => 180.0,
             Kind::V => 120.0,
             Kind::S | Kind::Straight | Kind::SChain | Kind::SGrow => 0.0,
+            // gauntlet kinds: representative values (their geometry is drawn per piece)
+            Kind::DecRadius | Kind::IncRadius | Kind::Sweeper => 90.0,
+            Kind::Kink => 15.0,
+            Kind::Chicane | Kind::Close => 0.0,
         }
     }
 }
@@ -317,6 +358,10 @@ fn prims(kind: Kind, hand: f32, width_m: f32) -> Vec<Prim> {
             r: drill::FILLER_RADIUS_M,
             deg: 90.0 * hand,
         }],
+        // drawn per piece by `gauntlet::draw_piece`; one representative shape here
+        Kind::Chicane | Kind::DecRadius | Kind::IncRadius | Kind::Sweeper | Kind::Kink | Kind::Close => {
+            gauntlet::representative(kind, hand)
+        }
     }
 }
 
@@ -352,6 +397,8 @@ pub struct ChallengeTrack {
     pub world_seed: u64,
     /// `Some` for a drill seed (#292).
     pub drill: Option<drill::DrillSeed>,
+    /// `Some` for a gauntlet seed (#311/#312).
+    pub gauntlet: Option<gauntlet::Info>,
     pub attempt: u64,
     /// Waypoints in CELLS, closed (last == first), centred on the grid.
     pub wps_cells: Vec<Vec2>,
@@ -726,6 +773,7 @@ fn close_and_gate(
         seed,
         world_seed: seed.to_seed(),
         drill: None,
+        gauntlet: None,
         attempt,
         wps_cells,
         pieces: wk.spans,

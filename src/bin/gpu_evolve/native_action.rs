@@ -103,6 +103,9 @@ pub enum BrakeSuppression {
     LowSpeedGate,
     ThrottleCancellation,
     ReverseOverride,
+    /// carro `--single-pedal` (#312): the brake is the negative half of the signed pedal
+    /// (output row 0); output row 2 is not read.
+    SinglePedal,
 }
 
 /// Names the final command override observed before physics.
@@ -155,6 +158,23 @@ pub struct MotorTrace {
     pub brake_suppression: BrakeSuppression,
     pub override_cause: OverrideCause,
     pub final_command: [f32; 3],
+    /// carro: actuator stage of this tick (absent when the stage is off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actuator: Option<ActuatorTrace>,
+}
+
+/// carro: previous applied position, target (after the single pedal) and applied output,
+/// (throttle, steer, brake).
+#[derive(Clone, Copy, Serialize)]
+pub struct ActuatorTrace {
+    /// "signed_single_pedal" (row 0 = pedal, + throttle, - brake; row 2 ignored) or
+    /// "two_pedals".
+    pub pedal_mode: &'static str,
+    /// The pedal the brain asked (row 0 after the head; meaningful in single-pedal mode).
+    pub pedal_command: f32,
+    pub previous: [f32; 3],
+    pub target: [f32; 3],
+    pub applied: [f32; 3],
 }
 
 impl MotorTrace {
@@ -174,6 +194,7 @@ impl MotorTrace {
             brake_suppression: mapped.brake_suppression,
             override_cause: OverrideCause::None,
             final_command: mapped.command.as_array(),
+            actuator: None,
         }
     }
 

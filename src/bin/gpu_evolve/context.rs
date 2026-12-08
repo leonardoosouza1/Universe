@@ -85,7 +85,7 @@ pub struct GpuCtx {
     pub buf_retina_out: wgpu::Buffer,
     /// gputick S1: (retina params bytes, bind group) reused while the params repeat.
     /// gputick S1: (params bytes, [grid, poses, retina-out] buffers) → bind group, reused while all repeat.
-    pub retina_bg_cache: Option<(Vec<u8>, [wgpu::Buffer; 3], wgpu::BindGroup)>,
+    pub retina_bg_cache: Option<(Vec<u8>, [wgpu::Buffer; 4], wgpu::BindGroup)>,
     /// gputick S3: GPU action stage of the fused legacy tick (created on first use).
     pub race: Option<universe::gpu::race_action::RaceActionGpu>,
     /// gputick S4: life loop, impact damage and post-tick chain (needs SHADER_F64+INT64).
@@ -124,6 +124,35 @@ pub struct GpuCtx {
     batch_arrived: bool,
     /// Current tick index (for shadow-check messages).
     shadow_tick: usize,
+    /// visao: vision rows + channel publisher (`--forward-fan` / `--manual-reverse`).
+    pub vision: Option<universe::gpu::vision::VisionGpu>,
+    vision_cmp_staging: Option<wgpu::Buffer>,
+    /// visao: host vision rows of this tick (compare ticks and non-GPU-sensor ticks).
+    vision_host_rows: Vec<f32>,
+    /// visao: vision values compared bit for bit with the host (fan rays only).
+    pub vision_fan_compared: u64,
+    /// visao: compared fan values the obstacle box set (step B; 0 without obstacles).
+    pub vision_box_compared: u64,
+    /// visao step B: GPU box contacts checked against the host geometry (shadow).
+    pub obstacle_contacts_checked: u64,
+    /// visao A2: published wave bytes compared with the host codes (compare ticks).
+    pub vision_bytes_compared: u64,
+    wave_cmp_staging: Option<wgpu::Buffer>,
+    /// visao: manual-reverse gear decisions compared with the host rule.
+    pub manual_gear_compared: u64,
+    /// carro: spline knots uploaded this tick (shadow recomputation of the command).
+    honest_knots: Vec<f32>,
+    /// carro: commands / actuator outputs / life-capacity values compared bit for bit.
+    pub honest_cmd_compared: u64,
+    pub honest_act_compared: u64,
+    pub honest_cap_compared: u64,
+    /// visao `--vision-dump N`: CSV of the host vision rows (bit-identical to the GPU rows
+    /// under the shadow check) of every car every N ticks; host-only, changes nothing.
+    pub vision_dump: Option<(std::io::BufWriter<std::fs::File>, usize)>,
+    /// visao step B: per-car surprise obstacle box (`--obstacles`).
+    pub obstacles: Option<crate::obstacles::Obstacles>,
+    /// visao step B: host flag "the box set the front distance" of this tick (compare).
+    obst_host_front: Vec<bool>,
     pub grid_size: u32,
     pub cell_size: f32,
     pub percept: PerceptionGpu,
@@ -702,7 +731,7 @@ impl GpuCtx {
 
         let shader_retina = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("evolve-retina"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(universe::gpu::RETINA_SHADER)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(universe::gpu::RETINA_SHADER_OBST)),
         });
         let layout_retina = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("evolve-retina-layout"),
@@ -711,6 +740,7 @@ impl GpuCtx {
                 storage_entry(1, true),
                 storage_entry(2, true),
                 storage_entry(3, false),
+                storage_entry(4, true), // visao step B: obstacle boxes
             ],
         });
         let pl_retina = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -833,6 +863,22 @@ impl GpuCtx {
             path_sensors: 0,
             batch_arrived: false,
             shadow_tick: 0,
+            vision: None,
+            vision_cmp_staging: None,
+            vision_host_rows: Vec::new(),
+            vision_fan_compared: 0,
+            vision_box_compared: 0,
+            obstacle_contacts_checked: 0,
+            vision_bytes_compared: 0,
+            wave_cmp_staging: None,
+            manual_gear_compared: 0,
+            honest_knots: Vec::new(),
+            honest_cmd_compared: 0,
+            honest_act_compared: 0,
+            honest_cap_compared: 0,
+            vision_dump: None,
+            obstacles: None,
+            obst_host_front: Vec::new(),
             brain_skip: 1,
             brain_control_direct: false,
             modular: None,
@@ -1200,6 +1246,43 @@ impl GpuCtx {
         } else {
             false
         };
+        // visao: GPU vision rows of a compare tick (checked against the host rows below).
+        let vision_cmp = s5 && self.cmp_tick && vision_flags() != 0 && self.vision.is_some();
+        let cmp_v = (n * universe::gpu::vision::VISION_STRIDE * 4) as u64;
+        if vision_cmp {
+            if self.vision_cmp_staging.is_none() {
+                self.vision_cmp_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vision-compare-staging"),
+                    size: (self.capacity * universe::gpu::vision::VISION_STRIDE * 4) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            enc.copy_buffer_to_buffer(
+                &self.vision.as_ref().unwrap().buf_vision,
+                0,
+                self.vision_cmp_staging.as_ref().unwrap(),
+                0,
+                cmp_v,
+            );
+            // A2: the published wave (what the brain reads), for the byte compare.
+            let ww = universe::gpu::perception::WAVE_U32S * 4;
+            if self.wave_cmp_staging.is_none() {
+                self.wave_cmp_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vision-wave-compare-staging"),
+                    size: (self.capacity * ww) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            enc.copy_buffer_to_buffer(
+                self.percept.buf_output(),
+                0,
+                self.wave_cmp_staging.as_ref().unwrap(),
+                0,
+                (n * ww) as u64,
+            );
+        }
         if let (Some(t0), true) = (tick_t0, prints_this_tick) {
             cpu_phases.push(("cpu.record", t0.elapsed().as_secs_f32() * 1000.0));
         }
@@ -1212,6 +1295,8 @@ impl GpuCtx {
             self.queue.submit(Some(enc.finish()));
         }
         let mut cmp_words: Vec<u32> = Vec::new();
+        let mut vision_words: Vec<u32> = Vec::new();
+        let mut wave_cmp: Vec<u8> = Vec::new();
         let words: Vec<u32> = {
             let rb = &self.race.as_ref().unwrap().buf_readback;
             let ticket = universe::gpu::readback::ReadbackTicket::request(rb, total);
@@ -1219,6 +1304,19 @@ impl GpuCtx {
                 universe::gpu::readback::ReadbackTicket::request(
                     self.cmp_staging.as_ref().unwrap(),
                     cmp_t + cmp_r + cmp_p,
+                )
+            });
+            let vticket = vision_cmp.then(|| {
+                universe::gpu::readback::ReadbackTicket::request(
+                    self.vision_cmp_staging.as_ref().unwrap(),
+                    cmp_v,
+                )
+            });
+            let wave_bytes = (n * universe::gpu::perception::WAVE_U32S * 4) as u64;
+            let wticket = vision_cmp.then(|| {
+                universe::gpu::readback::ReadbackTicket::request(
+                    self.wave_cmp_staging.as_ref().unwrap(),
+                    wave_bytes,
                 )
             });
             let t_poll = prints_this_tick.then(std::time::Instant::now);
@@ -1240,6 +1338,24 @@ impl GpuCtx {
                     let st = self.cmp_staging.as_ref().unwrap();
                     let d = st.slice(0..cmp_t + cmp_r + cmp_p).get_mapped_range();
                     cmp_words = bytemuck::pod_collect_to_vec(&d[..]);
+                    drop(d);
+                    st.unmap();
+                }
+            }
+            if let Some(vt) = vticket {
+                if vt.is_ready() {
+                    let st = self.vision_cmp_staging.as_ref().unwrap();
+                    let d = st.slice(0..cmp_v).get_mapped_range();
+                    vision_words = bytemuck::pod_collect_to_vec(&d[..]);
+                    drop(d);
+                    st.unmap();
+                }
+            }
+            if let Some(wt) = wticket {
+                if wt.is_ready() {
+                    let st = self.wave_cmp_staging.as_ref().unwrap();
+                    let d = st.slice(0..wave_bytes).get_mapped_range();
+                    wave_cmp = d.to_vec();
                     drop(d);
                     st.unmap();
                 }
@@ -1290,6 +1406,11 @@ impl GpuCtx {
                 states[i].dist_wall_r = sense[i].dist_r;
                 states[i].dist_wall_f = sense[i].dist_f;
                 self.lap_grass[i] = sense[i].on_grass & 1 != 0;
+                if let Some(o) = self.obstacles.as_mut() {
+                    if let Some(f) = o.feedback.get_mut(i) {
+                        f.box_front = sense[i].on_grass & 4 != 0;
+                    }
+                }
                 if sense[i].on_grass & 2 != 0 {
                     // gputick S5d (review L2): sensor division/sqrt outside its proven range.
                     eprintln!(
@@ -1325,6 +1446,13 @@ impl GpuCtx {
                         if k == 0 && shadow_inject_hits(self.shadow_tick, i, "sensor") {
                             g = f32::from_bits(g.to_bits() ^ 1); // positive control (test only)
                         }
+                        // carro #313: positive controls of the damage (slot 26, ch70) and strain
+                        // (slot 30, ch74) senses.
+                        if (slot == 26 && shadow_inject_hits(self.shadow_tick, i, "damage_sense"))
+                            || (slot == 30 && shadow_inject_hits(self.shadow_tick, i, "strain_sense"))
+                        {
+                            g = f32::from_bits(g.to_bits() ^ 1);
+                        }
                         let h = f32::from_bits(cmp_host.0[i * hs + k]);
                         self.sense_compare_add_at(slot_family(slot), g, h, i, slot);
                     }
@@ -1356,14 +1484,126 @@ impl GpuCtx {
                     }
                 }
             }
+            // visao step B: "the box set the front distance" flag, GPU vs host.
+            if self.cmp_tick && cmp_ok && self.obstacles.is_some() && self.obst_host_front.len() == n {
+                for i in 0..n {
+                    let mut g = sense[i].on_grass & 4 != 0;
+                    if shadow_inject_hits(self.shadow_tick, i, "obstacle") {
+                        g = !g; // positive control (test only)
+                    }
+                    let h = self.obst_host_front[i];
+                    self.sense_compare_add_at("obstacle.front_flag", g as u32 as f32, h as u32 as f32, i, 2);
+                    if g && h {
+                        self.vision_box_compared += 1;
+                    }
+                }
+            }
+            // visao: vision rows (fan, rear, side, v_long, reverse flag) bit for bit.
+            if vision_cmp {
+                use universe::gpu::vision::{DIR_SLOT, VISION_STRIDE};
+                let vs = VISION_STRIDE;
+                let host = std::mem::take(&mut self.vision_host_rows);
+                if vision_words.len() != n * vs || host.len() != n * vs {
+                    self.sense_skipped += 1;
+                    if shadow_host_check() {
+                        eprintln!("[shadow] vision comparison skipped at tick {} (readback missing or shape mismatch)", self.shadow_tick);
+                        crate::batch::exit(1);
+                    }
+                } else {
+                    for i in 0..n {
+                        for k in 0..=DIR_SLOT {
+                            let fam = match k {
+                                0..=15 => "vision.fan",
+                                16..=18 => "vision.rear",
+                                19..=20 => "vision.side",
+                                21 => "vision.fan_centre",
+                                22 => "vision.v_long",
+                                _ => "vision.direction",
+                            };
+                            let mut g = f32::from_bits(vision_words[i * vs + k]);
+                            if k == 0 && shadow_inject_hits(self.shadow_tick, i, "fan") {
+                                g = f32::from_bits(g.to_bits() ^ 1); // positive control (test only)
+                            }
+                            self.sense_compare_add_at(fam, g, host[i * vs + k], i, k);
+                            if k < 16 || k == 21 {
+                                self.vision_fan_compared += 1;
+                            }
+                        }
+                    }
+                    // A2: the published bytes (the brain's input) against the host codes of
+                    // the host rows (exact threshold tables).
+                    let wb = universe::gpu::perception::WAVE_U32S * 4;
+                    if wave_cmp.len() != n * wb {
+                        self.sense_skipped += 1;
+                        if shadow_host_check() {
+                            eprintln!("[shadow] wave byte comparison skipped at tick {}", self.shadow_tick);
+                            crate::batch::exit(1);
+                        }
+                    } else {
+                        let vf = vision_flags();
+                        for i in 0..n {
+                            for (ch, code) in universe::gpu::vision::owned_codes(vf, &host[i * vs..(i + 1) * vs]) {
+                                let mut g = wave_cmp[i * wb + ch] as i8 as i32;
+                                if ch == 89 && shadow_inject_hits(self.shadow_tick, i, "wave") {
+                                    g ^= 1; // positive control (test only)
+                                }
+                                self.sense_compare_add_at("vision.wave_code", g as f32, code as f32, i, ch);
+                                self.vision_bytes_compared += 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 1. Reverse state machine results (ran before the life loop on the host path).
+        let manual = manual_reverse();
         for i in 0..n {
             let r = &race[i];
+            // visao A2: `--manual-reverse` direction state against the host rule (the input
+            // gear/shift state are the ones uploaded this tick; the command is the GPU
+            // brain's raw output). The gearbox never moves gears 0/1 in this mode, so the
+            // comparison is exact on (gear 0?, gear 1?, timer bits, target).
+            if manual && shadow_host_check() {
+                let alive = r.flags & RACE_OUT_ALIVE != 0;
+                let ps = &phys_states[i];
+                let speed = (ps.vel[0].powi(2) + ps.vel[2].powi(2)).sqrt();
+                let (st0, tg0) = (states[i].shift_timer_s, states[i].shift_target_rev);
+                let (g, t, tg) = if alive {
+                    manual_reverse_step(
+                        ps.current_gear,
+                        st0,
+                        tg0,
+                        speed,
+                        f32::from_bits(r.raw_rev_bits),
+                        reverse_shift_time(),
+                        dt,
+                    )
+                } else {
+                    (ps.current_gear, st0, tg0)
+                };
+                let class = |g: u32| u64::from(g.min(2));
+                let pack = |c: u64, t: f32, tg: u32| (c << 40) | (u64::from(tg) << 32) | u64::from(t.to_bits());
+                shadow_eq(
+                    self.shadow_tick,
+                    i,
+                    "manual_gear",
+                    pack(class(r.gear), r.rev_lockout, r.rev_failures),
+                    pack(class(g), t, tg),
+                );
+                self.manual_gear_compared += 1;
+            }
             states[i].reverse_timer = r.rev_remaining;
-            states[i].post_reverse_lockout = r.rev_lockout;
-            states[i].re_falhas = r.rev_failures.min(u8::MAX as u32) as u8;
+            if manual {
+                // visao A2: the shift state rides in these two fields in this mode.
+                states[i].shift_timer_s = r.rev_lockout;
+                states[i].shift_target_rev = r.rev_failures;
+                states[i].post_reverse_lockout = 0.0;
+                states[i].re_falhas = 0;
+            } else {
+                states[i].post_reverse_lockout = r.rev_lockout;
+                states[i].re_falhas = r.rev_failures.min(u8::MAX as u32) as u8;
+            }
             states[i].re_desde_saida = r.rev_since;
             if r.rev_reset != 0 {
                 states[i].stagnation_ticks = 0;
@@ -1413,7 +1653,10 @@ impl GpuCtx {
                 shadow_eq(t, i, "dry", (bits & LIFE_DRY != 0) as u64, dry as u64);
                 let alive = !(v.life_left <= 0.0);
                 shadow_eq(t, i, "alive_gate", (race[i].flags & RACE_OUT_ALIVE != 0) as u64, alive as u64);
-                let d4 = alive && DANO_ESCALA.load(Ordering::Relaxed) > 0.0 && v.life_left > 0.0;
+                let d4 = alive
+                    && DANO_ESCALA.load(Ordering::Relaxed) > 0.0
+                    && v.life_left > 0.0
+                    && !crate::honest_car::no_control_damage();
                 shadow_eq(t, i, "damage_gate", (race[i].flags & 2 != 0) as u64, d4 as u64);
                 shadow_life.push(v);
             }
@@ -1436,6 +1679,12 @@ impl GpuCtx {
             }
             states[i].edge_row6 = row[1];
             states[i].edge_row7 = row[2];
+        }
+        // carro: the command (head, modulation, branches, D4) and the actuator stage
+        // (single pedal, rate limits) recomputed on the host from the same raw outputs,
+        // slow outputs, knots and previous actuator positions; bit for bit.
+        if crate::honest_car::actuators_on() && shadow_host_check() {
+            self.honest_shadow(race, &phys_states, states, &body_out, slow_raw, n, dt);
         }
         // 4. Command side effects (the GPU alive gate is the life loop's own result).
         for i in 0..n {
@@ -1461,6 +1710,13 @@ impl GpuCtx {
                 if s.current_gear > MARCHA_PICO.load(Ordering::Relaxed) {
                     MARCHA_PICO.store(s.current_gear, Ordering::Relaxed);
                 }
+            }
+        }
+        // visao step B: last tick's command and box contact for the obstacle metrics.
+        if let Some(o) = self.obstacles.as_mut() {
+            for i in 0..n.min(o.feedback.len()) {
+                o.feedback[i].cmd = [race[i].throttle, race[i].steer, race[i].brake];
+                o.feedback[i].box_contact = (outs[i]._pad_pos.max(0.0) as u32) & 16 != 0;
             }
         }
         // 5. prev_steer and stagnation (pre-physics velocity), as on the host path.
@@ -1518,6 +1774,7 @@ impl GpuCtx {
                 let mut life = shadow_life[i].life_left;
                 let mut dano = b.dano_d4;
                 let mut lapd = b.lap_damage_d4;
+                let mut cap = states[i].life_cap_loss;
                 if contact && self.organism.is_none() {
                     let e = outs[i]._pad_eng;
                     let coll = states[i].collision_energy_j + f64::from(e.max(0.0));
@@ -1532,6 +1789,12 @@ impl GpuCtx {
                             life = 0.0;
                         }
                     }
+                    crate::honest_car::impact_life(e, &mut life, &mut cap);
+                }
+                crate::honest_car::apply_strain(&mut dano, &mut lapd, &mut life, outs[i].drive_torque_out, race[i].brake, states[i].phys.brake_torque_max, dt);
+                if crate::honest_car::no_life_regen() || crate::honest_car::impact_life_per_j() > 0.0 {
+                    shadow_eq(t, i, "cap_loss", f64s[fb + f64slot::CAP_LOSS_AFTER_IMPACT].to_bits(), cap.to_bits());
+                    self.honest_cap_compared += 1;
                 }
                 shadow_eq(t, i, "dano", u64::from(race[i].dano.to_bits()), u64::from(dano.to_bits()));
                 shadow_eq(t, i, "lap_damage", u64::from(race[i].lap_damage.to_bits()), u64::from(lapd.to_bits()));
@@ -1552,6 +1815,7 @@ impl GpuCtx {
             self.lap_damage[i] = r.lap_damage;
             states[i].life_left = f64s[fb + f64slot::LIFE_AFTER_TICK];
             states[i].fuel = f64s[fb + f64slot::FUEL_AFTER_TICK];
+            states[i].life_cap_loss = f64s[fb + f64slot::CAP_LOSS_AFTER_IMPACT];
         }
         self.apply_physics_results_inner(states, &phys_states, n, dt, false, !s5);
         if prints_this_tick {
@@ -1574,6 +1838,7 @@ impl GpuCtx {
                 dist_acum: pick(f64slot::DIST_ACUM),
                 passo: pick(f64slot::PASSO),
                 center_prog: pick(f64slot::CENTER_PROG),
+                cap_loss: pick(f64slot::CAP_LOSS),
                 s5,
                 tick_token: req.tick_token,
             });
@@ -1611,6 +1876,107 @@ impl GpuCtx {
             );
         }
         true
+    }
+
+    /// carro: host reference of `race_action.wgsl` for one tick (fused path, shadow check).
+    #[allow(clippy::too_many_arguments)]
+    fn honest_shadow(
+        &mut self,
+        race: &[universe::gpu::race_action::RaceOut],
+        phys_states: &[PhysicsStateGpu],
+        states: &[BeingState],
+        body_out: &[universe::gpu::race_action::BodyOut],
+        slow_raw: &[f32],
+        n: usize,
+        dt: f32,
+    ) {
+        use universe::gpu::race_action::{RACE_OUT_ALIVE, RACE_OUT_DAMAGE};
+        let step = crate::honest_car::steps(dt);
+        let single = crate::honest_car::single_pedal();
+        let slow_on = self.modular.is_none() && !slow_ablated();
+        let t = self.shadow_tick;
+        for i in 0..n {
+            let r = &race[i];
+            let ps = &phys_states[i];
+            let alive = r.flags & RACE_OUT_ALIVE != 0;
+            let speed = (ps.vel[0].powi(2) + ps.vel[2].powi(2)).sqrt();
+            let (mut thr, mut steer, mut brk) = (0.0f32, 0.0f32, 1.0f32);
+            if alive {
+                let mut kn = [[0.0f32; KAN_OUT_KNOTS]; 3];
+                if !motor_head_linear() {
+                    let base = i * universe::gpu::race_action::KNOTS_PER_BEING;
+                    for (o, row) in kn.iter_mut().enumerate() {
+                        row.copy_from_slice(&self.honest_knots[base + o * KAN_OUT_KNOTS..base + (o + 1) * KAN_OUT_KNOTS]);
+                    }
+                }
+                let head = if motor_head_linear() { MotorHead::Linear } else { MotorHead::Spline(&kn) };
+                let slow = if slow_on { [slow_raw[i * 3], slow_raw[i * 3 + 1], slow_raw[i * 3 + 2]] } else { [0.0; 3] };
+                let mapped = map_native_action(NativeActionInput {
+                    raw_intent: [r.raw0, r.raw1, r.raw2],
+                    slow_output: slow,
+                    hip_bias: [0.0; 3],
+                    previous_steer: states[i].prev_steer,
+                    speed_mps: speed,
+                    steering_alpha: STEER_ALPHA.load(Ordering::Relaxed),
+                    slow_steering_authority: SLOW_STEER_AUTH.load(Ordering::Relaxed),
+                    head,
+                    throttle_arbitration: if throttle_arbitration_signed() {
+                        ThrottleArbitration::Signed
+                    } else {
+                        ThrottleArbitration::Legacy
+                    },
+                });
+                // C3 (#312): the brake is the negative half of the signed pedal (row 0),
+                // at every speed; row 2 is not read.
+                let m_brake = if single {
+                    crate::honest_car::signed_pedal(mapped.after_head[0]).1
+                } else if crate::honest_car::brake_to_zero() {
+                    // #313: no low-speed gate; a nonpositive brake is still "foot off".
+                    let bb = mapped.after_modulation[2];
+                    if bb <= 0.0 { 0.0 } else { bb }
+                } else {
+                    mapped.command.brake
+                };
+                (thr, steer, brk) = (mapped.command.throttle, mapped.command.steer, m_brake);
+                if !manual_reverse() {
+                    if r.rev_remaining > 0.0 {
+                        thr = universe::config::iara::reverse_maneuver::PEDAL;
+                        steer = if r.rev_failures == 0 { 0.0 } else if r.rev_failures % 2 == 1 { -0.6 } else { 0.6 };
+                        brk = 0.0;
+                    } else if r.rev_lockout > 0.0 {
+                        thr = thr.min(0.8);
+                    }
+                }
+                // D4 ran iff its gate bit is set (the gate itself is the `damage_gate` check).
+                if r.flags & RACE_OUT_DAMAGE != 0 {
+                    let d = body_out[i].dano_d4;
+                    thr *= 1.0 - 0.5 * d;
+                    steer *= 1.0 - 0.3 * d;
+                }
+            } else {
+                steer = 0.0;
+                thr = 0.0;
+            }
+            shadow_eq(t, i, "command", u64::from(r.cmd_thr.to_bits()), u64::from(thr.to_bits()));
+            shadow_eq(t, i, "command", u64::from(r.cmd_steer.to_bits()), u64::from(steer.to_bits()));
+            shadow_eq(t, i, "command", u64::from(r.cmd_brake.to_bits()), u64::from(brk.to_bits()));
+            self.honest_cmd_compared += 1;
+            let (tt, tb) = if single { crate::honest_car::single_pedal_targets(thr, brk) } else { (thr, brk) };
+            let out = crate::honest_car::actuate([ps.throttle, ps.steer, ps.brake_cmd], [tt, steer, tb], step, single);
+            if [r.throttle, r.steer, r.brake].iter().zip(out.iter()).any(|(g, h)| g.to_bits() != h.to_bits()) {
+                eprintln!(
+                    "[shadow] actuator detail tick {t} car {i}: prev {:?} cmd {:?} target {:?} step {:?} gpu {:?} host {:?}",
+                    [ps.throttle, ps.steer, ps.brake_cmd], [thr, steer, brk], [tt, steer, tb], step,
+                    [r.throttle, r.steer, r.brake], out
+                );
+            }
+            shadow_eq(t, i, "actuator", u64::from(r.throttle.to_bits()), u64::from(out[0].to_bits()));
+            shadow_eq(t, i, "actuator", u64::from(r.steer.to_bits()), u64::from(out[1].to_bits()));
+            shadow_eq(t, i, "actuator", u64::from(r.brake.to_bits()), u64::from(out[2].to_bits()));
+            // ch120 (memory0) = applied throttle under the actuator stage.
+            shadow_eq(t, i, "pedal_sense", u64::from(r.mem0.to_bits()), u64::from(out[0].clamp(0.0, 1.0).to_bits()));
+            self.honest_act_compared += 1;
+        }
     }
 
     /// Post-physics host step (moved verbatim out of `tick`, gputick S3): contact metrics
@@ -1655,6 +2021,15 @@ impl GpuCtx {
                         states[i].life_left = 0.0;
                     }
                 }
+                let st = &mut states[i];
+                crate::honest_car::impact_life(contact.energy_loss_j, &mut st.life_left, &mut st.life_cap_loss);
+            }
+            if host_impact && self.organism.is_none() {
+                let p = phys_states[i];
+                let mut lap = self.lap_damage[i];
+                let st = &mut states[i];
+                crate::honest_car::apply_strain(&mut st.dano, &mut lap, &mut st.life_left, p.drive_torque_out, p.brake_cmd, p.brake_torque_max, dt);
+                self.lap_damage[i] = lap;
             }
             states[i].phys = phys_states[i];
             // ── Rotação de yaw: aplica av_y * dt à orientação do ser ─────────
@@ -1726,6 +2101,10 @@ impl GpuCtx {
         v: &mut LifeView,
     ) -> bool {
         let mut dry = false;
+        // carro `--damage-kills`: a body with damage >= 1 is dead (race_body.wgsl race_life).
+        if crate::honest_car::damage_kills() && v.dano >= 1.0 {
+            v.life_left = 0.0;
+        }
         if wall_near && v.life_left > 0.0 {
             v.wall_ticks += 1;
             // Cost in TIME: each stuck tick consumes extra life. Avoiding the
@@ -1757,7 +2136,7 @@ impl GpuCtx {
         if FUEL_ON.load(Ordering::Relaxed) && v.fuel > 0.0 {
             let thr = phys.throttle.abs() as f64;
             let engine_cost = universe::gpu::body::fuel_load_scale(phys);
-            v.fuel -= (0.002 + thr * thr * 0.004 * engine_cost) / 64.0;
+            v.fuel -= crate::honest_car::fuel_use((0.002 + thr * thr * 0.004 * engine_cost) / 64.0);
             if v.fuel <= 0.0 {
                 v.life_left = 0.0;
                 // Tank-empty CROSSING (the `fuel > 0.0` guard above makes it one).
@@ -1786,6 +2165,14 @@ impl GpuCtx {
         // exactly one round; a tick that did not hand its work to the round (two-submission
         // path, organism, early return) still checks in, with nothing to submit.
         crate::batch::note_tick(tick_idx);
+        // #313 `--brake-torque`: the brakes of every car (a physical body constant, applied
+        // before any path reads the state; host and GPU see the same value).
+        let bt = crate::honest_car::BRAKE_TORQUE.load(Ordering::Relaxed);
+        if bt > 0.0 && self.organism.is_none() {
+            for st in states.iter_mut() {
+                st.phys.brake_torque_max = bt;
+            }
+        }
         // gputick S6c test hook (`--test-panic-tick`, batch only): panic mid tick loop.
         if TEST_PANIC_TICK.load(Ordering::Relaxed) == tick_idx as i64 {
             panic!("--test-panic-tick {tick_idx}: test panic inside the tick loop");
@@ -1848,6 +2235,60 @@ impl GpuCtx {
             || (shadow_host_check()
                 && (tick_idx % shadow_sense_every() == 0 || shadow_inject_tick() == Some(tick_idx)));
         let n_prep = if !s5 || self.cmp_tick { n } else { 0 };
+        // visao step B: obstacle boxes of this tick (pre-physics pose), uploaded to the
+        // physics (collision) and perception (grid samplers) buffers; the sense pass and the
+        // retina bind the physics one.
+        let mut obst_contact_checks: Vec<(usize, f32)> = Vec::new();
+        if let Some(obst) = self.obstacles.as_mut() {
+            let ins: Vec<crate::obstacles::CarIn> = states
+                .iter()
+                .take(n)
+                .map(|st| {
+                    let p = &st.phys;
+                    crate::obstacles::CarIn {
+                        pos: [p.pos[0], p.pos[2]],
+                        fwd: [p.fwd[0], p.fwd[2]],
+                        yaw_rate: p.av_y,
+                        speed: (p.vel[0] * p.vel[0] + p.vel[2] * p.vel[2]).sqrt(),
+                        alive: st.life_left > 0.0,
+                    }
+                })
+                .collect();
+            obst.brake_decel = if motor_head_linear() { 9.0 } else { 6.4 };
+            let track = crate::obstacles::Track {
+                line: &self.racing_line,
+                grid: &self.grid_cpu,
+                size: self.grid_size_cpu as usize,
+                cell: self.cell_size_cpu,
+            };
+            obst.step(tick_idx, &ins, &track);
+            obst_contact_checks = std::mem::take(&mut obst.contact_checks);
+            let words: Vec<i32> = obst.boxes.iter().flatten().copied().collect();
+            self.queue
+                .write_buffer(self.phys_gpu.obstacle_buffer(), 0, bytemuck::cast_slice(&words));
+            self.queue
+                .write_buffer(self.percept.obstacle_buffer(), 0, bytemuck::cast_slice(&words));
+            self.phys_gpu.obstacles_on = true;
+            self.percept.obstacles_on = !obst.cfg.blind;
+        }
+        // Collision is not mirrored on the host (no physics mirror): every GPU box contact of
+        // the last tick must at least be geometrically possible for the 4 body probe points.
+        if shadow_host_check() {
+            for (i, dist) in obst_contact_checks {
+                let mut g = 1.0f32;
+                if shadow_inject_hits(tick_idx, i, "obstacle_contact") {
+                    g = 0.0; // positive control (test only)
+                }
+                let h = if dist <= crate::obstacles::CONTACT_TOL_M { 1.0 } else { 0.0 };
+                self.obstacle_contacts_checked += 1;
+                self.sense_compare_add_at("obstacle.contact_geom", g, h, i, 0);
+            }
+        }
+        // Box of car i as the sensors see it (None when off or `--obstacle-blind`).
+        let sensed_box = |obs: &Option<crate::obstacles::Obstacles>, i: usize| -> Option<[i32; 4]> {
+            obs.as_ref().filter(|o| !o.cfg.blind).and_then(|o| o.box_of(i))
+        };
+        self.obst_host_front.clear();
         if s5 {
             self.path_sensors += 1;
         }
@@ -2168,13 +2609,23 @@ impl GpuCtx {
                 let (px, pz) = (p.pos[0], p.pos[2]);
                 let (fx, fz) = (p.fwd[0], p.fwd[2]);
                 if continuous {
-                    dists.push(crate::wall_probes::sample(
+                    let (d, front_box) = crate::wall_probes::sample_box(
                         &self.grid_cpu,
                         gs,
                         cs,
                         [px, pz],
                         [fx, fz],
-                    ));
+                        sensed_box(&self.obstacles, i),
+                    );
+                    dists.push(d);
+                    self.obst_host_front.push(front_box);
+                    // Host-sensor tick: the host flag is the one the brain's sensors used
+                    // (an S5 tick overwrites it from the GPU readback).
+                    if !s5 {
+                        if let Some(f) = self.obstacles.as_mut().and_then(|o| o.feedback.get_mut(i)) {
+                            f.box_front = front_box;
+                        }
+                    }
                     continue;
                 }
                 let (perp_x, perp_z) = (-fz, fx);
@@ -2427,11 +2878,22 @@ impl GpuCtx {
                     vida_frac,
                     rpm_r,
                     p.current_gear as f32,
-                    tt.clamp(0.0, 1.0),
+                    // #313 --engine-strain: ch70 = damage, ch74 = engine strain
+                    // (race_sense.wgsl, same values).
+                    if crate::honest_car::engine_strain_on() {
+                        states[i].dano.clamp(0.0, 1.0)
+                    } else {
+                        tt.clamp(0.0, 1.0)
+                    },
                     temp_motor,
                     risco_cinetico,
                     on_grass,
-                    p.steer.abs().clamp(0.0, 1.0),
+                    if crate::honest_car::engine_strain_on() {
+                        crate::honest_car::engine_strain(p.drive_torque_out, p.brake_cmd, p.brake_torque_max)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        p.steer.abs().clamp(0.0, 1.0)
+                    },
                     estagnado,
                 ]);
                 // BODY BLOCK slots 6-7 — the body half, filled HERE because the values
@@ -2495,9 +2957,12 @@ impl GpuCtx {
                 let (px, pz) = (p.pos[0], p.pos[2]);
                 let (perp_x, perp_z) = (-fz, fx);
                 let mut fwd_dist = 30.0_f32;
+                let bx = sensed_box(&self.obstacles, i);
                 for sd in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0] {
-                    let v = voxel_at(px + fx * sd, pz + fz * sd);
-                    if v == 2 || v == 3 {
+                    let (wx, wz) = (px + fx * sd, pz + fz * sd);
+                    let v = voxel_at(wx, wz);
+                    let in_box = crate::wall_probes::in_box(bx, [(wx / cs).round() as i32, (wz / cs).round() as i32]);
+                    if v == 2 || v == 3 || in_box {
                         fwd_dist = sd;
                         break;
                     }
@@ -2540,6 +3005,12 @@ impl GpuCtx {
                     // gputick S3: the reverse state machine runs on the GPU (`race_reverse`),
                     // which also writes temporal slot 32; the host state is updated from
                     // the readback before the life loop, as before.
+                } else if manual_reverse() {
+                    // visao: no automatic reverse (same idle state as `race_reverse`).
+                    states[i].reverse_timer = 0.0;
+                    states[i].post_reverse_lockout = 0.0;
+                    states[i].re_falhas = 0;
+                    states[i].re_desde_saida += dt;
                 } else if reverse_controller_v2() {
                     let step = step_v2(
                         ReverseState {
@@ -2781,9 +3252,12 @@ impl GpuCtx {
                     bytes,
                 ));
             }
+            // visao step B: the box hit bit (contact mask 16) needs the diagnostics outputs
+            // of kernel C; they change no physics (energy/damage use `contact_metrics`).
             let contact = self.driving_diagnostics.is_some()
                 || self.collect_contact_metrics
-                || self.brain.lifetime_enabled();
+                || self.brain.lifetime_enabled()
+                || self.obstacles.is_some();
             let mut inputs: Vec<RaceIn> = Vec::with_capacity(n);
             let mut knots: Vec<f32> = Vec::with_capacity(n * KNOTS_PER_BEING);
             fused_phys.reserve(n);
@@ -2819,8 +3293,8 @@ impl GpuCtx {
                     rev_since: st.re_desde_saida,
                     fwd_dist: race_fwd_dist.get(i).copied().unwrap_or(0.0),
                     stagnation: st.stagnation_ticks,
-                    _p0: 0,
-                    _p1: 0,
+                    shift_timer: st.shift_timer_s,
+                    shift_target: st.shift_target_rev,
                 });
                 let head = self.per_being_heads.get(i).unwrap_or(kan_knots);
                 for row in head.iter() {
@@ -2830,6 +3304,12 @@ impl GpuCtx {
                 s.dt = dt;
                 if contact {
                     s.config_flags |= universe::gpu::physics::CONTACT_DIAGNOSTICS_FLAG;
+                }
+                if crate::honest_car::hole_physics() {
+                    s.config_flags |= universe::gpu::physics::HOLE_PHYSICS_FLAG;
+                }
+                if crate::honest_car::honest_grip() {
+                    s.config_flags |= universe::gpu::physics::HONEST_GRIP_FLAG;
                 }
                 fused_phys.push(s);
             }
@@ -2863,15 +3343,29 @@ impl GpuCtx {
                 wall_near_m: WALL_NEAR_M,
                 rev_trigger_dist: revcfg::TRIGGER_DIST_M,
                 rev_trigger_speed: revcfg::TRIGGER_SPEED_MAX_MS,
-                rev_min_duration: revcfg::MIN_DURATION_S,
+                // visao A2: in --manual-reverse mode this field carries the shift time.
+                rev_min_duration: if manual_reverse() { reverse_shift_time() } else { revcfg::MIN_DURATION_S },
                 rev_max_duration: revcfg::MAX_DURATION_S,
                 rev_exit_clear: revcfg::EXIT_CLEAR_M,
                 rev_post_lockout: revcfg::POST_LOCKOUT_S,
                 rev_pedal: revcfg::PEDAL,
                 rev_stag_ticks: revcfg::STAGNATION_TICKS,
                 digest_stride: universe::gpu::retina_digest::EXTRA_OUT_STRIDE as u32,
-                _pad0: 0,
+                // visao: brain A reads its free L2 output 5, the modular brain out[3].
+                manual_rev: if manual_reverse() {
+                    1 + if self.modular.is_some() { 3 } else { MANUAL_REVERSE_INTENT as u32 }
+                } else {
+                    0
+                },
+                honest: crate::honest_car::race_bits(),
+                step_thr: crate::honest_car::steps(dt)[0],
+                step_steer: crate::honest_car::steps(dt)[1],
+                step_brake: crate::honest_car::steps(dt)[2],
             };
+            // carro: the shadow check recomputes the command from the same spline knots.
+            if shadow_host_check() && crate::honest_car::actuators_on() {
+                self.honest_knots = knots.clone();
+            }
             self.race
                 .as_mut()
                 .unwrap()
@@ -2898,6 +3392,8 @@ impl GpuCtx {
             let mut f64s: Vec<f64> = vec![0.0; F64_HEAD + n * F64_STRIDE];
             f64s[f64head::WALL_DRAIN] = WALL_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
             f64s[f64head::STAG_DRAIN] = STAG_LIFE_DRAIN.load(Ordering::Relaxed) as f64;
+            f64s[f64head::IMPACT_LIFE] = crate::honest_car::impact_life_per_j();
+            f64s[f64head::FUEL_RATE] = crate::honest_car::fuel_rate_slot();
             if let Some(c) = chain.as_ref() {
                 f64s[f64head::LIFE_CAP] = c.life_cap;
                 f64s[f64head::HOLE_DRAIN] = c.hole_drain;
@@ -2935,6 +3431,7 @@ impl GpuCtx {
                 b.joy_tick = st.joy_tick;
                 b.joy_streak = st.joy_streak;
                 f64s[fb + f64slot::CENTER_PROG] = st.center_prog;
+                f64s[fb + f64slot::CAP_LOSS] = st.life_cap_loss;
                 body_in.push(b);
             }
             let out_off = |field: usize| (field / 4) as u32;
@@ -2989,8 +3486,12 @@ impl GpuCtx {
                 off_out_av_y: out_off(std::mem::offset_of!(Po, av_y)),
                 dt,
                 half_track: chain.as_ref().map_or(1.0, |c| c.half_track),
-                _pad0: 0,
-                _pad1: 0,
+                honest_life: crate::honest_car::life_bits(),
+                off_brake: off(std::mem::offset_of!(PhysicsStateGpu, brake_cmd)),
+                off_brake_max: off(std::mem::offset_of!(PhysicsStateGpu, brake_torque_max)),
+                off_out_drive: out_off(std::mem::offset_of!(Po, drive_torque_out)),
+                _pad2: 0,
+                _pad3: 0,
             };
             self.race_body
                 .as_mut()
@@ -3046,7 +3547,12 @@ impl GpuCtx {
                     continuous: continuous_wall_probes() as u32,
                     zero_bits: 0,
                     g_mu_bits: (0.9f32 * 9.81f32).to_bits(),
-                    _q2: 0,
+                    vision_flags: vision_flags()
+                        | if self.obstacles.as_ref().is_some_and(|o| !o.cfg.blind) {
+                            universe::gpu::vision::FLAG_OBSTACLES
+                        } else {
+                            0
+                        },
                     cell_size: self.cell_size_cpu,
                     half_width: rl.half_width.max(1.0),
                     total_len: rl.total_len,
@@ -3063,8 +3569,84 @@ impl GpuCtx {
                     off_steer: po(std::mem::offset_of!(Ps, steer)),
                     off_brake: po(std::mem::offset_of!(Ps, brake_cmd)),
                     off_engine_temp: po(std::mem::offset_of!(Ps, engine_temp)),
+                    strain_on: crate::honest_car::engine_strain_on() as u32,
+                    off_drive: po(std::mem::offset_of!(Ps, drive_torque_out)),
+                    off_brake_max: po(std::mem::offset_of!(Ps, brake_torque_max)),
+                    _ps: 0,
                 };
                 self.race_sense.as_mut().unwrap().upload(&sp, &sin, &line);
+            }
+        }
+        // visao: vision rows on the host. A tick without the GPU sensor pass uploads them;
+        // a compare tick keeps them to check the GPU rows bit for bit after the readback.
+        self.vision_host_rows.clear();
+        if vision_flags() != 0 {
+            if self.vision.is_none() {
+                self.vision = Some(universe::gpu::vision::VisionGpu::new(
+                    self.device.clone(),
+                    self.queue.clone(),
+                    self.capacity,
+                ));
+            }
+            if !s5 || self.cmp_tick {
+                let gs = self.grid_size_cpu as usize;
+                let cs = self.cell_size_cpu;
+                for (i, st) in states.iter().take(n).enumerate() {
+                    let p = &st.phys;
+                    let row = crate::wall_probes::vision_row(
+                        &self.grid_cpu,
+                        gs,
+                        cs,
+                        [p.pos[0], p.pos[2]],
+                        [p.fwd[0], p.fwd[2]],
+                        [p.vel[0], p.vel[2]],
+                        p.current_gear,
+                        sensed_box(&self.obstacles, i),
+                    );
+                    self.vision_host_rows.extend_from_slice(&row);
+                }
+                if !s5 {
+                    self.vision.as_ref().unwrap().upload_rows(&self.vision_host_rows);
+                }
+            }
+        }
+        if let Some((w, every)) = self.vision_dump.as_mut() {
+            if tick_idx % (*every).max(1) == 0 {
+                use std::io::Write;
+                use universe::gpu::vision as v;
+                let gs = self.grid_size_cpu as usize;
+                let cs = self.cell_size_cpu;
+                for (i, st) in states.iter().take(n).enumerate() {
+                    let p = &st.phys;
+                    let row = crate::wall_probes::vision_row(
+                        &self.grid_cpu,
+                        gs,
+                        cs,
+                        [p.pos[0], p.pos[2]],
+                        [p.fwd[0], p.fwd[2]],
+                        [p.vel[0], p.vel[2]],
+                        p.current_gear,
+                        sensed_box(&self.obstacles, i),
+                    );
+                    let mut line = format!(
+                        "{tick_idx},{i},{},{:.3},{:.3},{:.4},{},{},{:.3}",
+                        (st.life_left > 0.0) as u8,
+                        p.pos[0],
+                        p.pos[2],
+                        row[v::VLONG_SLOT],
+                        p.current_gear,
+                        row[v::DIR_SLOT] as u8,
+                        st.dist_wall_f,
+                    );
+                    for (k, d) in row.iter().enumerate().take(v::N_RAYS) {
+                        line.push_str(&format!(",{d:.3}"));
+                        let _ = k;
+                    }
+                    for (k, d) in row.iter().enumerate().take(v::N_RAYS) {
+                        line.push_str(&format!(",{}", v::log_code(*d, v::ray_horizon(k))));
+                    }
+                    let _ = writeln!(w, "{line}");
+                }
             }
         }
         // gputick S1: the wave copy into the perception staging buffer is only
@@ -3093,6 +3675,8 @@ impl GpuCtx {
                 temporal: self.percept.temporal_buffer(),
                 poses_retina: &self.buf_poses_retina,
                 poses_percept: self.percept.poses_buffer(),
+                vision: self.vision.as_ref().map(|v| &v.buf_vision),
+                obst: Some(self.phys_gpu.obstacle_buffer()),
             };
             self.race_sense.as_mut().unwrap().encode(&mut enc, n, &sb);
         }
@@ -3133,7 +3717,8 @@ impl GpuCtx {
             // path the kernel had before this field existed.
             beings_on: retina_beings_on() as u32,
             _pad0: universe::visao::road_view_enabled() as u32,
-            _pad1: 0,
+            // visao step B: the retina sees this car's obstacle box.
+            _pad1: self.obstacles.as_ref().is_some_and(|o| !o.cfg.blind) as u32,
             _pad2: 0,
         };
         // gputick S1: uniform + bind group rebuilt when the params bytes or any bound
@@ -3143,6 +3728,7 @@ impl GpuCtx {
             self.buf_grid.clone(),
             self.buf_poses_retina.clone(),
             self.buf_retina_out.clone(),
+            self.phys_gpu.obstacle_buffer().clone(),
         ];
         let rp_hit =
             matches!(&self.retina_bg_cache, Some((k, b, _)) if *k == rp_key && *b == rp_bufs);
@@ -3184,6 +3770,10 @@ impl GpuCtx {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: self.buf_retina_out.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.phys_gpu.obstacle_buffer().as_entire_binding(),
                 },
             ],
         });
@@ -3284,6 +3874,14 @@ impl GpuCtx {
         );
         if let Some(t) = self.timer.as_mut() {
             t.mark_end(&mut enc, t_digest);
+        }
+        // visao: the vision channels overwrite their bytes after every other writer of
+        // the wave (perception trio, digest) and before every reader (brains, gathers).
+        let vflags = vision_flags();
+        if vflags != 0 {
+            let wave = self.percept.buf_output().clone();
+            self.vision.as_mut().unwrap().encode_publish(&mut enc, n, vflags, &wave);
+            self.percept.encode_wave_readback(&mut enc, n);
         }
 
         if let (Some(organism), Some(taxi)) = (&self.organism, &self.taxi) {
@@ -3644,7 +4242,12 @@ impl GpuCtx {
                 .iter()
                 .map(|c| {
                     let mut row = [0.0f32; 96];
-                    row[..3].copy_from_slice(c);
+                    row[..3].copy_from_slice(&c[..3]);
+                    // visao: the reverse command (out[3], 0 without the reverse row)
+                    // lands where the host rule reads it; never in the shift slots 3/4.
+                    if manual_reverse() {
+                        row[MANUAL_REVERSE_INTENT] = c[3];
+                    }
                     row
                 })
                 .collect();
@@ -4006,6 +4609,19 @@ impl GpuCtx {
                     s.throttle = 0.0;
                     s.brake_cmd = 1.0;
                     s.steer = 0.0;
+                    // carro: the dead car's pedals move like any other (actuator stage).
+                    if crate::honest_car::actuators_on() {
+                        let p = &states[i].phys;
+                        let single = crate::honest_car::single_pedal();
+                        let (tt, tb) = if single { crate::honest_car::single_pedal_targets(0.0, 1.0) } else { (0.0, 1.0) };
+                        let o = crate::honest_car::actuate(
+                            [p.throttle, p.steer, p.brake_cmd],
+                            [tt, 0.0, tb],
+                            crate::honest_car::steps(dt),
+                            single,
+                        );
+                        (s.throttle, s.steer, s.brake_cmd) = (o[0], o[1], o[2]);
+                    }
                     s.dt = dt;
                     return s;
                 }
@@ -4085,8 +4701,48 @@ impl GpuCtx {
                 let mut motor_trace =
                     (diagnostic_being == Some(i)).then(|| MotorTrace::from_mapping(mapped));
                 let mut override_cause = OverrideCause::None;
+                // carro C3 (#312): one signed pedal on row 0; its negative half is the
+                // brake at every speed (no low-speed gate); row 2 is not read.
+                let m_brake = if crate::honest_car::single_pedal() {
+                    if let Some(t) = motor_trace.as_mut() {
+                        t.brake_suppression = crate::native_action::BrakeSuppression::SinglePedal;
+                        t.after_modulation[2] = crate::honest_car::signed_pedal(mapped.after_head[0]).1;
+                    }
+                    crate::honest_car::signed_pedal(mapped.after_head[0]).1
+                } else if crate::honest_car::brake_to_zero() {
+                    // #313: the brake works at every speed (no 2 m/s gate).
+                    let bb = mapped.after_modulation[2];
+                    if bb <= 0.0 {
+                        0.0
+                    } else {
+                        if let Some(t) = motor_trace.as_mut() {
+                            t.brake_suppression = crate::native_action::BrakeSuppression::None;
+                        }
+                        bb
+                    }
+                } else {
+                    mapped.command.brake
+                };
 
-                if is_reversing {
+                if manual_reverse() {
+                    // visao --manual-reverse (host reference of race_action.wgsl): the
+                    // brain's pedals and wheel, the reverse gear from its command.
+                    s.throttle = mapped.command.throttle;
+                    s.steer = mapped.command.steer;
+                    s.brake_cmd = m_brake;
+                    let (g, t, tg) = manual_reverse_step(
+                        s.current_gear,
+                        states[i].shift_timer_s,
+                        states[i].shift_target_rev,
+                        speed_now,
+                        intent[MANUAL_REVERSE_INTENT],
+                        reverse_shift_time(),
+                        dt,
+                    );
+                    s.current_gear = g;
+                    states[i].shift_timer_s = t;
+                    states[i].shift_target_rev = tg;
+                } else if is_reversing {
                     // Reverse active: full override, pedal fixed at 0.75, gear=0.
                     // Steering ALTERNATES side on each re-triggered reverse (re_falhas odd =
                     // left) — exiting straight sent the car back to the SAME corner (measured).
@@ -4105,7 +4761,7 @@ impl GpuCtx {
                     // Post-reverse: throttle capped at 0.8.
                     s.throttle = mapped.command.throttle.min(0.8);
                     s.steer = mapped.command.steer;
-                    s.brake_cmd = mapped.command.brake;
+                    s.brake_cmd = m_brake;
                     override_cause = OverrideCause::PostReverseLockout;
                     if s.current_gear <= 1 {
                         s.current_gear = 2;
@@ -4114,7 +4770,7 @@ impl GpuCtx {
                     // Normal mode: full neural intent. NO crutches.
                     s.throttle = mapped.command.throttle;
                     s.steer = mapped.command.steer;
-                    s.brake_cmd = mapped.command.brake;
+                    s.brake_cmd = m_brake;
                     // PHANTOM PILOT (pilots.rs): overrides everything. It isn't a production crutch
                     // — it's a diagnostic instrument, enabled only by flag, to answer "can the body
                     // do it?".
@@ -4159,7 +4815,11 @@ impl GpuCtx {
                 // reverse) and BEFORE the gearbox (the RPM reading doesn't change in the same
                 // tick).
                 let dano_escala = DANO_ESCALA.load(Ordering::Relaxed);
-                if self.organism.is_none() && dano_escala > 0.0 && states[i].life_left > 0.0 {
+                if self.organism.is_none()
+                    && dano_escala > 0.0
+                    && states[i].life_left > 0.0
+                    && !crate::honest_car::no_control_damage()
+                {
                     let rpm_frac = states[i].phys.current_rpm / states[i].phys.max_rpm.max(1.0);
                     let mut inc = 0.0f32;
                     if rpm_frac > 0.9 {
@@ -4184,6 +4844,30 @@ impl GpuCtx {
                         override_cause = OverrideCause::Damage;
                     }
                 }
+                // ── carro: one pedal axis and physical actuators (host reference of
+                // race_action.wgsl; the brain's command is the target) ───────────────
+                if crate::honest_car::actuators_on() {
+                    let p = &states[i].phys;
+                    let single = crate::honest_car::single_pedal();
+                    let (tt, tb) = if single {
+                        crate::honest_car::single_pedal_targets(s.throttle, s.brake_cmd)
+                    } else {
+                        (s.throttle, s.brake_cmd)
+                    };
+                    let prev = [p.throttle, p.steer, p.brake_cmd];
+                    let tgt = [tt, s.steer, tb];
+                    let o = crate::honest_car::actuate(prev, tgt, crate::honest_car::steps(dt), single);
+                    (s.throttle, s.steer, s.brake_cmd) = (o[0], o[1], o[2]);
+                    if let Some(trace) = motor_trace.as_mut() {
+                        trace.actuator = Some(crate::native_action::ActuatorTrace {
+                            pedal_mode: if single { "signed_single_pedal" } else { "two_pedals" },
+                            pedal_command: if single { trace.after_head[0] } else { tt - tb },
+                            previous: prev,
+                            target: tgt,
+                            applied: o,
+                        });
+                    }
+                }
                 // ── GEARBOX (parity with motor.rs:2451-2494) ───────────────────────
                 // This pipeline's physics ALWAYS had a 6-gear box (gear_ratio in
                 // physics_power_*.wgsl moves the force), but nothing here shifted up: only the
@@ -4193,7 +4877,7 @@ impl GpuCtx {
                 // it with RPM auto-shift + neural override; ported here behind
                 // `--cambio auto|neural` (default locked until the A/B validates it).
                 let modo_cambio = CAMBIO_MODO.load(Ordering::Relaxed);
-                if modo_cambio > 0 && !is_reversing {
+                if modo_cambio > 0 && !is_reversing && !(manual_reverse() && s.current_gear <= 1) {
                     let rpm = states[i].phys.current_rpm;
                     let max_rpm = states[i].phys.max_rpm.max(1.0);
                     // Clutch engaged ≈ gear ≥2 and v > 3.5 m/s. Bevy uses wheel_rpm>1200,
@@ -4500,14 +5184,31 @@ impl GpuCtx {
                 &intents,
             );
         }
+        // visao step B: the box hit bit (contact mask 16) needs the diagnostics outputs.
         if self.driving_diagnostics.is_some()
             || self.collect_contact_metrics
             || self.brain.lifetime_enabled()
+            || self.obstacles.is_some()
         {
             for state in &mut phys_states {
                 state.config_flags |= universe::gpu::physics::CONTACT_DIAGNOSTICS_FLAG;
             }
         }
+        if crate::honest_car::hole_physics() && self.organism.is_none() {
+            for state in &mut phys_states {
+                state.config_flags |= universe::gpu::physics::HOLE_PHYSICS_FLAG;
+            }
+        }
+        if crate::honest_car::honest_grip() && self.organism.is_none() {
+            for state in &mut phys_states {
+                state.config_flags |= universe::gpu::physics::HONEST_GRIP_FLAG;
+            }
+        }
+        let obst_cmds: Vec<[f32; 3]> = if self.obstacles.is_some() {
+            phys_states.iter().map(|s| [s.throttle, s.steer, s.brake_cmd]).collect()
+        } else {
+            Vec::new()
+        };
         let ok = if let Some(organism) = self.organism.as_ref() {
             self.phys_gpu.step_with_passes(
                 &mut phys_states,
@@ -4554,6 +5255,14 @@ impl GpuCtx {
         }
         // Body moved into `apply_physics_results` (gputick S3 calls the same code).
         self.apply_physics_results(states, &phys_states, n, dt);
+        // visao step B (two-submission path): this tick's command and box contact for the
+        // obstacle metrics (the fused path does the same in `finish_fused_tick`).
+        if let Some(o) = self.obstacles.as_mut() {
+            for i in 0..n.min(o.feedback.len()).min(obst_cmds.len()) {
+                o.feedback[i].cmd = obst_cmds[i];
+                o.feedback[i].box_contact = phys_states[i].contact_diagnostics().contact_mask & 16 != 0;
+            }
+        }
 
         if self.organism.is_some() && (diagnostic_sample || tick_idx % 64 == 0) {
             if let Err(error) = self.sample_organism(states) {
@@ -4579,7 +5288,13 @@ impl GpuCtx {
         }
 
         // memory0 → temporal.
-        let mem0: Vec<f32> = (0..n).map(|i| intents[i][0].clamp(0.0, 1.0)).collect();
+        // carro (actuator stage on): ch120 = the applied throttle (ch121/122 = applied steer
+        // and brake), where the pedal actually is, instead of the brain's own command echo.
+        let mem0: Vec<f32> = if crate::honest_car::pedal_sense_on() {
+            (0..n).map(|i| states[i].phys.throttle.clamp(0.0, 1.0)).collect()
+        } else {
+            (0..n).map(|i| intents[i][0].clamp(0.0, 1.0)).collect()
+        };
         self.percept.stage_memory0(&self.queue, &mem0[..n]);
 
         // `--kernel-profile <N>`: the deliverable this instrument exists to produce.
@@ -4970,6 +5685,8 @@ mod hostile_world_tests {
 /// computed speculatively without touching the real state).
 #[derive(Clone, Copy)]
 pub(crate) struct LifeView {
+    /// carro `--damage-kills`: damage read by the life loop (never stored back).
+    dano: f32,
     life_left: f64,
     fuel: f64,
     wall_ticks: u32,
@@ -4979,6 +5696,7 @@ pub(crate) struct LifeView {
 impl LifeView {
     fn of(s: &BeingState) -> Self {
         Self {
+            dano: s.dano,
             life_left: s.life_left,
             fuel: s.fuel,
             wall_ticks: s.wall_ticks,
@@ -5084,6 +5802,8 @@ pub struct ChainOut {
     pub fuel: Vec<f64>,
     pub prog_acum: Vec<f64>,
     pub best: Vec<f64>,
+    /// carro: life capacity lost for good after the chain (`--no-life-regen`).
+    pub cap_loss: Vec<f64>,
     pub tick_token: u64,
 }
 
@@ -5195,9 +5915,25 @@ impl GpuCtx {
     /// gputick S4b (review M2/L3): one-line proof of which path the ticks took.
     pub fn path_line(&self) -> String {
         format!(
-            "fused_ticks={} gpu_chain_ticks={} gpu_sensor_ticks={} old_path_ticks={} denormal_fallbacks={} sense_compares={} f64_ok={} {}",
+            "fused_ticks={} gpu_chain_ticks={} gpu_sensor_ticks={} old_path_ticks={} denormal_fallbacks={} sense_compares={} f64_ok={} {}{}{}",
             self.path_fused, self.path_chain, self.path_sensors, self.path_old, self.path_denormal, self.path_sense_cmp, self.f64_ok,
-            crate::libm_probe::summary()
+            crate::libm_probe::summary(),
+            if vision_flags() != 0 || self.manual_gear_compared > 0 || self.obstacles.is_some() {
+                format!(
+                    " vision_fan_compared={} vision_bytes_compared={} vision_box_compared={} obstacle_contacts_checked={} manual_gear_compared={}",
+                    self.vision_fan_compared, self.vision_bytes_compared, self.vision_box_compared, self.obstacle_contacts_checked, self.manual_gear_compared
+                )
+            } else {
+                String::new()
+            },
+            if crate::honest_car::any_on() {
+                format!(
+                    " honest_command_compared={} honest_actuator_compared={} honest_cap_loss_compared={}",
+                    self.honest_cmd_compared, self.honest_act_compared, self.honest_cap_compared
+                )
+            } else {
+                String::new()
+            }
         )
     }
 

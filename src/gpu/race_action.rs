@@ -51,8 +51,24 @@ pub struct RaceParams {
     pub rev_pedal: f32,
     pub rev_stag_ticks: u32,
     pub digest_stride: u32,
-    pub _pad0: u32,
+    /// visao `--manual-reverse`: 0 = automatic reverse (historical); `k + 1` = no
+    /// automatic reverse, the reverse gear is a brain decision read at `intents[ib + k]`.
+    pub manual_rev: u32,
+    /// carro (honest car): bit0 no control damage, bit1 single pedal, bit2 actuator
+    /// stage; 0 = historical path.
+    pub honest: u32,
+    /// Max actuator travel per tick (4.0 = no limit), `honest_car::steps`.
+    pub step_thr: f32,
+    pub step_steer: f32,
+    pub step_brake: f32,
 }
+
+/// `RaceParams::honest` bits.
+pub const HONEST_NO_DAMAGE: u32 = 1;
+pub const HONEST_SINGLE_PEDAL: u32 = 2;
+pub const HONEST_ACTUATORS: u32 = 4;
+/// #313: the brake works at every speed (no 2 m/s gate).
+pub const HONEST_NO_BRAKE_GATE: u32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -75,8 +91,10 @@ pub struct RaceIn {
     pub rev_since: f32,
     pub fwd_dist: f32,
     pub stagnation: u32,
-    pub _p0: u32,
-    pub _p1: u32,
+    /// visao A2 `--manual-reverse`: remaining shift time (s), 0 when not shifting.
+    pub shift_timer: f32,
+    /// visao A2: direction the shift goes to (1 = reverse, 0 = forward).
+    pub shift_target: u32,
 }
 
 #[repr(C)]
@@ -101,7 +119,13 @@ pub struct RaceOut {
     pub raw1: f32,
     pub raw2: f32,
     pub mem0: f32,
-    pub _p0: u32,
+    /// visao: f32 bits of the raw reverse command under `--manual-reverse` (else 0).
+    pub raw_rev_bits: u32,
+    /// carro: the command before the single pedal and the actuators (0 when off).
+    pub cmd_thr: f32,
+    pub cmd_steer: f32,
+    pub cmd_brake: f32,
+    pub _p3: u32,
 }
 
 pub const RACE_OUT_ALIVE: u32 = 1;
@@ -350,6 +374,10 @@ pub mod f64slot {
     pub const DIST_ACUM: usize = 9;
     pub const PASSO: usize = 10;
     pub const CENTER_PROG: usize = 11;
+    /// carro: life capacity lost for good (final, after the chain).
+    pub const CAP_LOSS: usize = 14;
+    /// carro: the same right after the impact pass (shadow check, like LIFE_AFTER_TICK).
+    pub const CAP_LOSS_AFTER_IMPACT: usize = 15;
     /// Life and fuel right after `race_life` (S4b shadow check).
     pub const LIFE_AFTER_LOOP: usize = 12;
     pub const FUEL_AFTER_LOOP: usize = 13;
@@ -360,7 +388,16 @@ pub mod f64head {
     pub const LIFE_CAP: usize = 2;
     pub const HOLE_DRAIN: usize = 3;
     pub const GANHO: usize = 4;
+    /// carro `--impact-life-cost`: life ticks lost per joule of impact energy (0 = off).
+    pub const IMPACT_LIFE: usize = 5;
+    /// carro C5 `--fuel-rate`: consumption multiplier (0 = historical, no multiply).
+    pub const FUEL_RATE: usize = 6;
 }
+/// `BodyParams::honest_life` bits.
+pub const HONEST_CAP_LOSS: u32 = 1;
+pub const HONEST_DAMAGE_KILLS: u32 = 2;
+/// #313 `--engine-strain`: throttle against the brakes adds damage (race_post).
+pub const HONEST_ENGINE_STRAIN: u32 = 4;
 
 pub const LIFE_ALIVE: u32 = 1;
 pub const LIFE_POS: u32 = 2;
@@ -416,8 +453,16 @@ pub struct BodyParams {
     pub off_out_av_y: u32,
     pub dt: f32,
     pub half_track: f32,
-    pub _pad0: u32,
-    pub _pad1: u32,
+    /// carro: bit0 hits lower the life capacity (`--no-life-regen`), bit1 damage >= 1
+    /// kills (`--damage-kills`); 0 = historical.
+    pub honest_life: u32,
+    /// #313 engine strain: word offsets of the applied brake and the brake torque in the
+    /// physics input, and of the drive torque in the physics output.
+    pub off_brake: u32,
+    pub off_brake_max: u32,
+    pub off_out_drive: u32,
+    pub _pad2: u32,
+    pub _pad3: u32,
 }
 
 #[repr(C)]
@@ -692,7 +737,9 @@ pub struct SenseParams {
     pub continuous: u32,
     pub zero_bits: u32,
     pub g_mu_bits: u32,
-    pub _q2: u32,
+    /// visao: bit0 forward fan, bit1 manual-reverse senses (`gpu::vision`), bit2 obstacle
+    /// boxes (step B); 0 = off.
+    pub vision_flags: u32,
     pub cell_size: f32,
     pub half_width: f32,
     pub total_len: f32,
@@ -709,6 +756,11 @@ pub struct SenseParams {
     pub off_steer: u32,
     pub off_brake: u32,
     pub off_engine_temp: u32,
+    /// #313: 1 = ch70 carries the damage and ch74 the engine strain.
+    pub strain_on: u32,
+    pub off_drive: u32,
+    pub off_brake_max: u32,
+    pub _ps: u32,
 }
 
 #[repr(C)]
@@ -742,6 +794,12 @@ pub struct SenseBindings<'a> {
     pub temporal: &'a wgpu::Buffer,
     pub poses_retina: &'a wgpu::Buffer,
     pub poses_percept: &'a wgpu::Buffer,
+    /// visao: per-car vision rows (`gpu::vision::VisionGpu::buf_vision`), or `None`
+    /// (a small internal buffer is bound; nothing writes it while `vision_flags == 0`).
+    pub vision: Option<&'a wgpu::Buffer>,
+    /// visao step B: per-car obstacle boxes (`PhysicsGpu::obstacle_buffer`), or `None`
+    /// (a zero buffer is bound; nothing reads it while `vision_flags & 4 == 0`).
+    pub obst: Option<&'a wgpu::Buffer>,
 }
 
 pub struct RaceSenseGpu {
@@ -761,6 +819,7 @@ pub struct RaceSenseGpu {
     last_params: Option<SenseParams>,
     last_line: Vec<f32>,
     group: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>,
+    buf_vision_none: wgpu::Buffer,
 }
 
 impl RaceSenseGpu {
@@ -774,9 +833,10 @@ impl RaceSenseGpu {
         for b in 1..=5u32 {
             entries.push(storage_entry(b, true));
         }
-        for b in 6..=10u32 {
+        for b in 6..=11u32 {
             entries.push(storage_entry(b, false));
         }
+        entries.push(storage_entry(12, true));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("race-sense-layout"),
             entries: &entries,
@@ -814,6 +874,7 @@ impl RaceSenseGpu {
         let buf_in = mk("race-sense-in", cap * std::mem::size_of::<SenseIn>(), U::STORAGE | U::COPY_DST);
         let buf_out = mk("race-sense-out", cap * std::mem::size_of::<SenseOut>(), U::STORAGE | U::COPY_SRC);
         let buf_line = mk("race-sense-line", 16, U::STORAGE | U::COPY_DST);
+        let buf_vision_none = mk("race-sense-vision-none", 16, U::STORAGE);
         Self {
             device,
             queue,
@@ -828,6 +889,7 @@ impl RaceSenseGpu {
             last_params: None,
             last_line: Vec::new(),
             group: None,
+            buf_vision_none,
         }
     }
 
@@ -867,6 +929,8 @@ impl RaceSenseGpu {
     }
 
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, n: usize, b: &SenseBindings<'_>) {
+        let vision = b.vision.unwrap_or(&self.buf_vision_none).clone();
+        let obst = b.obst.unwrap_or(&self.buf_vision_none).clone();
         let key = vec![
             b.phys.clone(),
             b.grid.clone(),
@@ -876,6 +940,8 @@ impl RaceSenseGpu {
             b.poses_retina.clone(),
             b.poses_percept.clone(),
             self.buf_line.clone(),
+            vision.clone(),
+            obst.clone(),
         ];
         if !matches!(&self.group, Some((k, _)) if *k == key) {
             fn e(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -899,6 +965,8 @@ impl RaceSenseGpu {
                     e(8, b.poses_retina),
                     e(9, b.poses_percept),
                     e(10, &self.buf_out),
+                    e(11, &vision),
+                    e(12, &obst),
                 ],
             });
             self.group = Some((key, group));
