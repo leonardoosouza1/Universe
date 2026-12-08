@@ -1601,7 +1601,11 @@ impl GpuCtx {
                 let ps = &phys_states[i];
                 let speed = (ps.vel[0].powi(2) + ps.vel[2].powi(2)).sqrt();
                 let (st0, tg0) = (states[i].shift_timer_s, states[i].shift_target_rev);
-                let (g, t, tg) = if alive {
+                let (g, t, tg) = if alive && crate::drive::reverse_by_throttle() {
+                    // junto-fix R1: raw_rev_bits carries the signed throttle (checked against the
+                    // host mapping in `honest_shadow`, family rbt_signed).
+                    crate::drive::rbt_step(ps.current_gear, st0, tg0, speed, f32::from_bits(r.raw_rev_bits), crate::drive::deadzone(), reverse_shift_time(), dt)
+                } else if alive {
                     manual_reverse_step(
                         ps.current_gear,
                         st0,
@@ -1624,6 +1628,25 @@ impl GpuCtx {
                     pack(class(g), t, tg),
                 );
                 self.manual_gear_compared += 1;
+                // junto-fix R2: the forward gear the road box chose, against the host rule.
+                if crate::drive::gearbox_road() && alive {
+                    let mut ge = g;
+                    if CAMBIO_MODO.load(Ordering::Relaxed) > 0 && g >= 2 {
+                        let cd = (states[i].shift_cooldown - dt).max(0.0);
+                        if cd <= 0.0 {
+                            let teto = CAMBIO_TETO.load(Ordering::Relaxed);
+                            let req = crate::drive::road_request(g, speed, teto);
+                            if req != 0 {
+                                ge = (g as i32 + req).clamp(2, teto as i32) as u32;
+                            }
+                        }
+                    }
+                    let mut gg = r.gear;
+                    if shadow_inject_hits(self.shadow_tick, i, "road_gear") {
+                        gg ^= 1; // positive control (test only)
+                    }
+                    shadow_eq(self.shadow_tick, i, "road_gear", u64::from(gg), u64::from(ge));
+                }
             }
             states[i].reverse_timer = r.rev_remaining;
             if manual {
@@ -1970,6 +1993,20 @@ impl GpuCtx {
                     mapped.command.brake
                 };
                 (thr, steer, brk) = (mapped.command.throttle, mapped.command.steer, m_brake);
+                // junto-fix R1: the signed throttle the GPU used (raw_rev_bits) is the host
+                // mapping's, and in reverse the drive is its negative half.
+                if crate::drive::reverse_by_throttle() {
+                    let sp = mapped.after_head[0] + mapped.slow_output[0] * 0.5 + mapped.hip_bias[0];
+                    let mut gb = r.raw_rev_bits;
+                    if shadow_inject_hits(t, i, "rbt") {
+                        gb ^= 1; // positive control (test only)
+                    }
+                    shadow_eq(t, i, "rbt_signed", u64::from(gb), u64::from(sp.to_bits()));
+                    if r.gear == 0 {
+                        let cap = 1.0 - mapped.slow_output[1].max(0.0) * 0.8;
+                        thr = (0.0 - sp).clamp(0.0, cap);
+                    }
+                }
                 if !manual_reverse() {
                     if r.rev_remaining > 0.0 {
                         thr = universe::config::iara::reverse_maneuver::PEDAL;
@@ -3399,7 +3436,9 @@ impl GpuCtx {
                 rev_max_duration: revcfg::MAX_DURATION_S,
                 rev_exit_clear: revcfg::EXIT_CLEAR_M,
                 rev_post_lockout: revcfg::POST_LOCKOUT_S,
-                rev_pedal: revcfg::PEDAL,
+                // junto-fix R1: in this mode the automatic maneuver never runs; the field carries the
+                // --reverse-deadzone (default 0) to the rbt branch of race_action.wgsl.
+                rev_pedal: if crate::drive::reverse_by_throttle() { crate::drive::deadzone() } else { revcfg::PEDAL },
                 rev_stag_ticks: revcfg::STAGNATION_TICKS,
                 digest_stride: universe::gpu::retina_digest::EXTRA_OUT_STRIDE as u32,
                 // visao: brain A reads its free L2 output 5, the modular brain out[3].
@@ -4791,15 +4830,36 @@ impl GpuCtx {
                     s.throttle = mapped.command.throttle;
                     s.steer = mapped.command.steer;
                     s.brake_cmd = m_brake;
-                    let (g, t, tg) = manual_reverse_step(
-                        s.current_gear,
-                        states[i].shift_timer_s,
-                        states[i].shift_target_rev,
-                        speed_now,
-                        intent[MANUAL_REVERSE_INTENT],
-                        reverse_shift_time(),
-                        dt,
-                    );
+                    // junto-fix R1: the signed throttle is the direction request (drive.rs;
+                    // race_action.wgsl, same expression and comparisons).
+                    let rbt = crate::drive::reverse_by_throttle();
+                    let sp = mapped.after_head[0] + mapped.slow_output[0] * 0.5 + mapped.hip_bias[0];
+                    let (g, t, tg) = if rbt {
+                        crate::drive::rbt_step(
+                            s.current_gear,
+                            states[i].shift_timer_s,
+                            states[i].shift_target_rev,
+                            speed_now,
+                            sp,
+                            crate::drive::deadzone(),
+                            reverse_shift_time(),
+                            dt,
+                        )
+                    } else {
+                        manual_reverse_step(
+                            s.current_gear,
+                            states[i].shift_timer_s,
+                            states[i].shift_target_rev,
+                            speed_now,
+                            intent[MANUAL_REVERSE_INTENT],
+                            reverse_shift_time(),
+                            dt,
+                        )
+                    };
+                    if rbt && g == 0 {
+                        let cap = 1.0 - mapped.slow_output[1].max(0.0) * 0.8;
+                        s.throttle = (0.0 - sp).clamp(0.0, cap);
+                    }
                     s.current_gear = g;
                     states[i].shift_timer_s = t;
                     states[i].shift_target_rev = tg;
@@ -4948,7 +5008,10 @@ impl GpuCtx {
                     if states[i].shift_cooldown <= 0.0 {
                         let mut req: i32 = 0;
                         let teto = CAMBIO_TETO.load(Ordering::Relaxed);
-                        if engaged && rpm > max_rpm * 0.85 && s.current_gear < teto {
+                        if crate::drive::gearbox_road() {
+                            // junto-fix R2: by speed with hysteresis (race_action.wgsl road branch).
+                            req = crate::drive::road_request(s.current_gear, speed_now, teto);
+                        } else if engaged && rpm > max_rpm * 0.85 && s.current_gear < teto {
                             req = 1; // auto-upshift (motor.rs:2476)
                         } else if engaged && rpm < max_rpm * 0.30 && s.current_gear > 2 {
                             req = -1; // auto-downshift (motor.rs:2480)

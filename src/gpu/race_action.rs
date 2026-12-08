@@ -69,6 +69,10 @@ pub const HONEST_SINGLE_PEDAL: u32 = 2;
 pub const HONEST_ACTUATORS: u32 = 4;
 /// #313: the brake works at every speed (no 2 m/s gate).
 pub const HONEST_NO_BRAKE_GATE: u32 = 8;
+/// junto-fix R1 `--reverse-by-throttle` (gpu_evolve `drive.rs`).
+pub const HONEST_REV_BY_THROTTLE: u32 = 16;
+/// junto-fix R2 `--gearbox-road` (gpu_evolve `drive.rs`).
+pub const HONEST_ROAD_GEARBOX: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]

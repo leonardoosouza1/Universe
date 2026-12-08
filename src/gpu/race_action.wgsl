@@ -127,6 +127,16 @@ const HONEST_NO_DAMAGE: u32 = 1u;
 const HONEST_SINGLE_PEDAL: u32 = 2u;
 const HONEST_ACTUATORS: u32 = 4u;
 const HONEST_NO_BRAKE_GATE: u32 = 8u;   // #313: the brake works at every speed
+const HONEST_REV_BY_THROTTLE: u32 = 16u; // junto-fix R1: negative throttle = reverse (drive.rs)
+const HONEST_ROAD_GEARBOX: u32 = 32u;    // junto-fix R2: speed-based five-gear box (drive.rs)
+// junto-fix R2 upshift (85 % of the gear's redline speed) and downshift (70 % of the lower
+// gear's redline speed) speeds, m/s, of internal gear g (host `drive::ROAD_UP`/`ROAD_DOWN`).
+fn road_up(g: u32) -> f32 {
+    switch g { case 2u: {return 7.103;} case 3u: {return 11.341;} case 4u: {return 15.513;} default: {return 24.993;} }
+}
+fn road_down(g: u32) -> f32 {
+    switch g { case 3u: {return 5.85;} case 4u: {return 9.34;} case 5u: {return 12.775;} default: {return 20.58;} }
+}
 
 // carro: actuator travel toward the target, at most `step` (host `honest_car::toward`).
 fn toward(cur: f32, tgt: f32, step: f32) -> f32 {
@@ -390,13 +400,40 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             // below 0.3 (back to forward), and passes through neutral (gear 1, no drive)
             // for the shift time (p.rev_min_duration in this mode). Host mirror:
             // statics.rs `manual_reverse_step`.
+            // junto-fix R1 --reverse-by-throttle (owner: "a rede o mais livre possível"): the
+            // signed throttle sp asks for the direction at ANY speed; |sp| <= dead zone
+            // (p.rev_pedal in this mode, default 0) asks nothing. The only rule is the car's:
+            // a change passes through neutral for the shift time and no new shift starts
+            // before it ends. Drive is |sp| in the engaged direction. Host `drive::rbt_step`.
+            let rbt = (p.honest & HONEST_REV_BY_THROTTLE) != 0u;
+            let sp = (ah0 + nf(slow0 * 0.5)) + p.hip_zero;
             thr = m_thr;
             steer = filtered;
             brake = m_brake;
             let slow_enough = r.speed < 2.0;
             var timer = r.shift_timer;
             var shift_to = r.shift_target;
-            if (timer > 0.0) {
+            if (rbt) {
+                o.raw_rev_bits = bitcast<u32>(sp);
+                if (timer > 0.0) {
+                    timer = rmax(timer - p.dt, 0.0);
+                    if (timer <= 0.0) { gear = select(2u, 0u, shift_to == 1u); } else { gear = 1u; }
+                } else if (gear == 0u) {
+                    if (sp > p.rev_pedal) {
+                        shift_to = 0u;
+                        timer = p.rev_min_duration;
+                        gear = select(2u, 1u, timer > 0.0);
+                    }
+                } else if (sp < p.hip_zero - p.rev_pedal) {
+                    shift_to = 1u;
+                    timer = p.rev_min_duration;
+                    gear = select(0u, 1u, timer > 0.0);
+                } else {
+                    if (gear <= 1u) { gear = 2u; }
+                    if (gear > 2u && r.speed < 3.0) { gear = gear - 1u; }
+                }
+                if (gear == 0u) { thr = rclamp(p.hip_zero - sp, 0.0, throttle_cap); }
+            } else if (timer > 0.0) {
                 timer = rmax(timer - p.dt, 0.0);
                 if (timer <= 0.0) { gear = select(2u, 0u, shift_to == 1u); } else { gear = 1u; }
             } else if (gear == 0u) {
@@ -462,7 +499,14 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (cd <= 0.0) {
                 var req: i32 = 0;
                 let teto = p.gear_ceiling;
-                if (engaged && r.rpm > r.max_rpm1 * 0.85 && gear < teto) {
+                if ((p.honest & HONEST_ROAD_GEARBOX) != 0u) {
+                    // junto-fix R2: by speed, with hysteresis (host `drive::road_request`).
+                    if (gear >= 2u && gear < teto && gear <= 5u && r.speed >= road_up(gear)) {
+                        req = 1;
+                    } else if (gear > 2u && r.speed < road_down(gear)) {
+                        req = -1;
+                    }
+                } else if (engaged && r.rpm > r.max_rpm1 * 0.85 && gear < teto) {
                     req = 1;
                 } else if (engaged && r.rpm < r.max_rpm1 * 0.30 && gear > 2u) {
                     req = -1;

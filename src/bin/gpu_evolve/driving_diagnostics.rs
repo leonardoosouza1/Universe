@@ -424,6 +424,13 @@ impl DrivingDiagnostics {
             sample["body"]["engine_off"] = json!(p.is_stalled != 0);
             sample["body"]["starter_progress_s"] = json!(p.starter_timer);
             sample["body"]["shift_remaining_s"] = json!(p.shift_timer);
+            // junto-fix R1/R2: forward gear number (-1 reverse, 0 neutral, 1.. forward) and the
+            // direction shift state; `gear` (internal code) is kept. Only with the flags on.
+            if crate::drive::gearbox_road() || crate::drive::reverse_by_throttle() {
+                sample["body"]["forward_gear"] = json!(crate::drive::forward_gear(p.current_gear));
+                sample["body"]["direction_shift_s"] = json!(states[i].shift_timer_s);
+                sample["body"]["direction_target_reverse"] = json!(states[i].shift_target_rev == 1);
+            }
             sample["body"]["starter_requested"] = json!(powertrain.then_some(raw[i][9] > 0.5));
             sample["body"]["starter_authorized"] = json!(powertrain.then_some(p._pad_wind == 1.0));
             sample["body"]["starter_paid_this_tick_j"] =

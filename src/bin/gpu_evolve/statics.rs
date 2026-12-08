@@ -715,7 +715,7 @@ pub fn shadow_sense_every() -> usize {
     SHADOW_SENSE_EVERY.load(Ordering::Relaxed).max(1) as usize
 }
 /// Quantities `--shadow-inject` accepts (the first five map onto their shadow names).
-pub const SHADOW_INJECT_NAMES: [&str; 28] = [
+pub const SHADOW_INJECT_NAMES: [&str; 30] = [
     "life", "fuel", "laps", "impact", "checkpoint", "odometer_step", "odometer_total",
     "center_prog", "wp_near", "joy_tick", "joy_streak", "yaw", "sensor",
     // visao: first fan distance of the car (vision rows) / manual reverse gear decision
@@ -734,6 +734,8 @@ pub const SHADOW_INJECT_NAMES: [&str; 28] = [
     "wheel_slip", "steer_limit",
     // junto-fix #317: the idle clock slot (vision row slot 26 / ch124)
     "idle",
+    // junto-fix R1 signed throttle (raw_rev_bits) / R2 road box gear
+    "rbt", "road_gear",
 ];
 /// gputick S6c (test only, batch only): `--test-panic-tick T` panics at the start of tick T
 /// (proves a failing scenario does not hang the others). -1 = off.

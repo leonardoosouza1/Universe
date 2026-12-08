@@ -133,6 +133,14 @@ fn nor0(v: vec3<f32>) -> vec3<f32> {
     return v / l;
 }
 
+fn gear_ratio_road(g: u32) -> f32 {
+    switch g {
+        case 0u:{return -3.5;} case 1u:{return 0.0;} case 2u:{return 9.5;}
+        case 3u:{return 5.95;} case 4u:{return 4.35;} case 5u:{return 2.7;}
+        default:{return 1.95;}
+    }
+}
+
 fn gear_ratio(g: u32) -> f32 {
     switch g {
         case 0u:{return -3.5;} case 1u:{return 0.0;} case 2u:{return 3.8;}
@@ -191,7 +199,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // === PHASE 3a: engine (no tire loop) ===
-    let gratio       = gear_ratio(c.current_gear);
+    // junto-fix R2 `--gearbox-road` (config bit 17): five forward gears, host table
+    // `drive::ROAD_RATIOS`; reverse and neutral unchanged.
+    let gratio       = select(gear_ratio(c.current_gear), gear_ratio_road(c.current_gear), flag(c.config_flags, 17u));
     let total_ratio  = gratio * FINAL_DRIVE;
     let tra          = abs(total_ratio);
 

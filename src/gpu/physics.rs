@@ -108,6 +108,8 @@ pub const HONEST_GRIP_FLAG: u32 = 1 << 15;
 /// junto-fix M3, carro `--brake-to-zero`: held-wheel Coulomb friction stops the car and
 /// never reverses it within a tick (physics_c.wgsl). Off for every existing path.
 pub const COULOMB_REST_FLAG: u32 = 1 << 16;
+/// junto-fix R2 `--gearbox-road`: the five-forward-gear ratio table (physics_a.wgsl).
+pub const ROAD_GEARBOX_FLAG: u32 = 1 << 17;
 /// Versioned resident stall, paid starter and gearbox contract. Input83 is starter authorization.
 pub const POWERTRAIN_V2_FLAG: u32 = 1 << 13;
 pub const STABLE_WHEEL_FLAGS: u32 = IMPLICIT_WHEEL_FLAG | BOUNDED_TCS_FLAG;

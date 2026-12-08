@@ -230,6 +230,9 @@ pub fn apply_physics_bits(flags: &mut u32) {
     if no_traction_control() {
         *flags &= !((1u32 << 4) | ph::BOUNDED_TCS_FLAG);
     }
+    if crate::drive::gearbox_road() {
+        *flags |= ph::ROAD_GEARBOX_FLAG;
+    }
 }
 
 /// `RaceParams::honest` bits for this scenario (0 = historical path).
@@ -239,6 +242,8 @@ pub fn race_bits() -> u32 {
         | (single_pedal() as u32) * HONEST_SINGLE_PEDAL
         | (actuators_on() as u32) * HONEST_ACTUATORS
         | (brake_to_zero() as u32) * universe::gpu::race_action::HONEST_NO_BRAKE_GATE
+        | (crate::drive::reverse_by_throttle() as u32) * universe::gpu::race_action::HONEST_REV_BY_THROTTLE
+        | (crate::drive::gearbox_road() as u32) * universe::gpu::race_action::HONEST_ROAD_GEARBOX
 }
 
 /// Value of a numeric flag of this front: a finite number >= 0, else exit 2.

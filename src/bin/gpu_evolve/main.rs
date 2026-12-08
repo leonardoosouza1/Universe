@@ -110,6 +110,7 @@ mod visual_telemetry;
 mod wall_probes;
 mod obstacles;
 mod idle;
+mod drive;
 
 use context::GpuCtx;
 use genome_io::{load_genome, population_seed_for, save_genome};
@@ -1365,6 +1366,7 @@ pub(crate) fn run(argv: Vec<String>) {
     let mut ghost_station_rotation: usize = 0;
     let mut frozen_life = false;
     let mut mod_inputs: Option<String> = None;
+    let mut reverse_deadzone_given = false; // junto-fix R1
     let mut mod_layers: Option<String> = None;
     let mut mod_only_new = false;
     let mut mod_p: f32 = 0.1;
@@ -3212,6 +3214,23 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 "--end-when-all-dead" => {
                     crate::idle::END_WHEN_ALL_DEAD.store(true, Ordering::Relaxed);
+                }
+                // junto-fix owner decisions 12-08 (opt-in).
+                "--reverse-by-throttle" => {
+                    crate::drive::REVERSE_BY_THROTTLE.store(true, Ordering::Relaxed);
+                }
+                "--reverse-deadzone" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--reverse-deadzone", args.get(i));
+                    if v >= 1.0 {
+                        eprintln!("ERROR --reverse-deadzone must be in [0, 1)");
+                        crate::batch::exit(2);
+                    }
+                    crate::drive::DEADZONE.store(v, Ordering::Relaxed);
+                    reverse_deadzone_given = true;
+                }
+                "--gearbox-road" => {
+                    crate::drive::GEARBOX_ROAD.store(true, Ordering::Relaxed);
                 }
                 "--brake-torque" => {
                     i += 1;
@@ -5556,6 +5575,42 @@ pub(crate) fn run(argv: Vec<String>) {
     // loaded with one (`--resume` of a v6 file) keeps its own. Either way, when the
     // population carries it, it replaces the fast and slow brains on the race path.
     universe::gpu::modular::set_mutation(mod_p, mod_sigma, mod_only_new);
+    // junto-fix R1/R2 (owner decisions 12-08): resolved before every check that reads the
+    // reverse mode or the gearbox.
+    if crate::drive::reverse_by_throttle() {
+        if manual_reverse() {
+            eprintln!("[ERROR] --reverse-by-throttle and --manual-reverse are two ways to ask for reverse; give one");
+            crate::batch::exit(2);
+        }
+        // R1 uses the --manual-reverse machinery (no automatic maneuver, senses ch89/ch91,
+        // shift through neutral) with the signed throttle as the request.
+        MANUAL_REVERSE.store(true, Ordering::Relaxed);
+    } else if reverse_deadzone_given {
+        eprintln!("[ERROR] --reverse-deadzone needs --reverse-by-throttle");
+        crate::batch::exit(2);
+    }
+    if crate::drive::gearbox_road() {
+        if CAMBIO_MODO.load(Ordering::Relaxed) != 1 || CAMBIO_CURRICULO.load(Ordering::Relaxed) {
+            eprintln!("[ERROR] --gearbox-road is the automatic box (needs --gearbox auto, no --gearbox-curriculum)");
+            crate::batch::exit(2);
+        }
+        CAMBIO_TETO.store(crate::drive::ROAD_CEILING, Ordering::Relaxed);
+        println!(
+            "  [gearbox-road] forward ratios {:?} x final 3.7: redline speeds {:?} km/h; up at 85 % ({:?} m/s), down below 70 % of the lower gear ({:?} m/s); ceiling {}",
+            crate::drive::ROAD_RATIOS,
+            crate::drive::ROAD_RATIOS.iter().map(|r| (crate::drive::speed_at(8500.0, *r) * 3.6).round()).collect::<Vec<_>>(),
+            crate::drive::ROAD_UP,
+            crate::drive::ROAD_DOWN,
+            crate::drive::ROAD_CEILING
+        );
+    }
+    if crate::drive::reverse_by_throttle() {
+        println!(
+            "  [reverse-by-throttle] signed throttle: < -{dz} reverse, > {dz} forward, at any speed; shift through neutral {} s; |throttle| drives the engaged direction",
+            reverse_shift_time(),
+            dz = crate::drive::deadzone()
+        );
+    }
     // visao: --forward-fan / --manual-reverse run on the race path only.
     // visao A2 (review MEDIUM 3): the presets name channels that only mean what they say
     // with their flag on.
