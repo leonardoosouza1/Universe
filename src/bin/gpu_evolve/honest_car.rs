@@ -696,6 +696,7 @@ mod tests_junto_fix {
         assert!(c.contains("if (flag(c.config_flags, 16u) && c.brake_cmd > 0.0 && all(abs(m2.omegas) <= vec4<f32>(0.5))) {"));
         assert!(c.contains("if (v_in * v_out < 0.0 || (abs(v_in) < 0.001 && c.mass * abs(v_out) <= hold_n * dt_safe)) {"));
         assert!(c.contains("if (length(vec2<f32>(final_vel.x, final_vel.z)) < 0.05) {"));
+        assert!(c.contains("&& abs(final_vel.x) < 1e-6 && abs(final_vel.z) < 1e-6) {"));
         let b = include_str!("../../gpu/physics_b.wgsl");
         assert_eq!(b.matches("let chl = select(fll*cs - flal*ss, fll*cs + flal*ss, flag(c.config_flags,10u));").count(), 2);
         // traction control is the bit the flag clears

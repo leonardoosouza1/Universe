@@ -336,6 +336,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
+    // Same bit: a horizontal speed below 1 um/s is set to exact rest in every case, so no
+    // car carries a ~1e-21 m/s residue whose square is subnormal (the GPU flushes it to 0,
+    // the host keeps it: sensor/joy mismatch measured under --shadow-host-check).
+    if (flag(c.config_flags, 16u)
+        && abs(final_vel.x) < 1e-6 && abs(final_vel.z) < 1e-6) {
+        final_vel.x = 0.0;
+        final_vel.z = 0.0;
+    }
 
     // Lateral scrub friction (CPU lines 727-735). carro `--honest-grip` (config bit 15):
     // off. It removed 3/s of sideways velocity OUTSIDE the tyre force limit (free
