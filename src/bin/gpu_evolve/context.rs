@@ -1641,11 +1641,8 @@ impl GpuCtx {
                             }
                         }
                     }
-                    let mut gg = r.gear;
-                    if shadow_inject_hits(self.shadow_tick, i, "road_gear") {
-                        gg ^= 1; // positive control (test only)
-                    }
-                    shadow_eq(self.shadow_tick, i, "road_gear", u64::from(gg), u64::from(ge));
+                    // `shadow_eq` itself flips the GPU bit under `--shadow-inject road_gear`.
+                    shadow_eq(self.shadow_tick, i, "road_gear", u64::from(r.gear), u64::from(ge));
                 }
             }
             states[i].reverse_timer = r.rev_remaining;
