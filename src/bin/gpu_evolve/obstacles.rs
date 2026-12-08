@@ -254,6 +254,8 @@ struct Active {
     latency: Option<usize>,
     tick_seen: Option<usize>,
     hit: bool,
+    /// First tick whose physics reported a box contact.
+    tick_hit: Option<usize>,
     min_clear: f32,
     postponed_m: f64,
     /// World rectangle of the box `[x0, z0, x1, z1]` m (cell edges), for the replay.
@@ -397,7 +399,7 @@ impl Obstacles {
         if let Some(w) = self.writer.as_mut() {
             let line = serde_json::json!({
                 "gen": self.generation, "car": car, "j": a.j,
-                "tick_appear": a.tick_appear, "tick_seen": a.tick_seen, "tick_end": tick,
+                "tick_appear": a.tick_appear, "tick_seen": a.tick_seen, "tick_hit": a.tick_hit, "tick_end": tick,
                 "d": a.d, "T": a.t_warn, "v_in": a.v_in, "v_min": a.v_min, "v_out": a.v_out,
                 "required_shift_m": a.shift_m, "brake_feasible": a.brake_ok, "dodge_feasible": a.dodge_ok,
                 "latency_ticks": a.latency, "outcome": outcome, "min_clearance_m": a.min_clear,
@@ -455,6 +457,9 @@ impl Obstacles {
                 let a = self.cars[i].active.as_mut().unwrap();
                 a.hit |= fb.box_contact;
                 let contact_now = fb.box_contact;
+                if contact_now && a.tick_hit.is_none() {
+                    a.tick_hit = Some(tick - 1);
+                }
                 if fb.box_front && a.tick_seen.is_none() {
                     a.tick_seen = Some(tick - 1);
                 }
@@ -569,6 +574,7 @@ impl Obstacles {
                                 latency: None,
                                 tick_seen: None,
                                 hit: false,
+                                tick_hit: None,
                                 min_clear: f32::INFINITY,
                                 postponed_m: c.postpone,
                                 rect_m: [
