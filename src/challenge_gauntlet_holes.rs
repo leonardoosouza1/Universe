@@ -51,6 +51,17 @@ impl Line {
 /// Hole anchor cells for a gauntlet seed on its own waypoints (cells). Empty for a seed
 /// outside the band, a zero density or a width below `HOLES_MIN_WIDTH_M`.
 pub fn holes_cells(seed: u64, wps_cells: &[Vec2], width_m: f32) -> Vec<Vec2> {
+    holes_cells_scaled(seed, wps_cells, width_m, 1.0)
+}
+
+/// junto: `holes_cells` under carro's `--hole-density X`. The seed's own rule with
+/// `round(holes_per_km * X * lap_km)` holes instead of `round(holes_per_km * lap_km)`:
+/// same sites (apex / after the bend / anywhere), same start-free zone, same 45 m spacing
+/// and axis clearance. The draws are sequential, so the holes of a smaller X are the first
+/// holes of a larger X (X = 1 is bit-identical to `holes_cells`). A seed with 0 holes/km
+/// stays without holes; when the spacing leaves no free site (30 tries per hole) the count
+/// stops short of the target.
+pub fn holes_cells_scaled(seed: u64, wps_cells: &[Vec2], width_m: f32, density: f32) -> Vec<Vec2> {
     let Some(Ok(g)) = classify(seed) else {
         return Vec::new();
     };
@@ -89,7 +100,7 @@ pub fn holes_cells(seed: u64, wps_cells: &[Vec2], width_m: f32) -> Vec<Vec2> {
             bends.push(c);
         }
     }
-    let count = (g.holes_per_km as f32 * lap / 1000.0).round() as usize;
+    let count = (g.holes_per_km as f32 * density.max(0.0) * lap / 1000.0).round() as usize;
     let half = 0.5 * width_m;
     let mut rng = Rng::novo(seed ^ 0x4F1E_5B0C_A11E);
     let mut placed: Vec<f32> = Vec::new();

@@ -113,6 +113,23 @@ fn hole_density_changes_only_the_holes() {
     assert!(holes::holes_cells(encode(8, 30, 5, 4).unwrap(), &t5.wps_cells, 8.0).is_empty());
 }
 
+/// junto: carro's --hole-density on a gauntlet seed scales holes/km with the seed's own
+/// placement rule; X = 1 is the seed's list, a smaller X is a prefix of a larger one.
+#[test]
+fn hole_density_scales_gauntlet_holes_per_km() {
+    let t = make(12, 30, 3, 4);
+    let base = holes::holes_cells(t.world_seed, &t.wps_cells, 12.0);
+    assert_eq!(base, holes::holes_cells_scaled(t.world_seed, &t.wps_cells, 12.0, 1.0));
+    let h2 = holes::holes_cells_scaled(t.world_seed, &t.wps_cells, 12.0, 2.0);
+    assert!(h2.len() > base.len(), "{} vs {}", h2.len(), base.len());
+    assert_eq!(&h2[..base.len()], &base[..], "X = 1 holes are the first X = 2 holes");
+    let h_half = holes::holes_cells_scaled(t.world_seed, &t.wps_cells, 12.0, 0.5);
+    assert!(h_half.len() <= base.len() && base.starts_with(&h_half));
+    assert!(holes::holes_cells_scaled(t.world_seed, &t.wps_cells, 12.0, 0.0).is_empty());
+    let none = make(12, 30, 0, 4);
+    assert!(holes::holes_cells_scaled(none.world_seed, &none.wps_cells, 12.0, 4.0).is_empty());
+}
+
 #[test]
 fn dubins_words_reach_the_goal() {
     // drive each word with the turtle formula and land on the goal pose

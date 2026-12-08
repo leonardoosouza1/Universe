@@ -1439,6 +1439,8 @@ pub(crate) fn run(argv: Vec<String>) {
     /// mostrou que a versão que o Leonardo lembra rodava com 28 m; pista mais larga deixa
     /// carregar velocidade na curva, que é exatamente onde os seres perdem tempo hoje.
     let mut track_width: f32 = 28.0;
+    // junto: `--width` given on the command line (else a band seed may supply it).
+    let mut width_explicit = false;
     /// `--fitness dist` volta ao hodômetro antigo. Padrão: progresso na pista.
     /// `checkpoint` (padrão) · `prog` · `dist`. Ver o `match` que monta a fitness.
     let mut modo_fitness = String::from("checkpoint");
@@ -2895,6 +2897,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     i += 1;
                     if i < args.len() {
                         track_width = args[i].parse().unwrap_or(18.0);
+                        width_explicit = true;
                     }
                 }
                 "--fitness" => {
@@ -4310,6 +4313,22 @@ pub(crate) fn run(argv: Vec<String>) {
     // isso). Valida TODAS as seeds de `--pistas`/`--pista-held-out` ANTES de subir
     // GPU/gastar uma geração sequer — mesma checagem de `pista_check.rs`
     // (`VoxelWorld::validar_pista`), sem precisar rodar o binário à parte.
+    // junto: challenge and gauntlet seeds carry the width they were validated for. Without
+    // `--width`, when EVERY seed of --tracks/--track-held-out is such a seed and they all
+    // agree, that width is used (printed below). Seeds of different widths, or a mix with
+    // seeds that carry no width, keep the default and the gate below refuses any mismatch
+    // by name; an explicit `--width` is never overridden (a mismatch is refused, rc 1).
+    if !width_explicit {
+        let seeds: Vec<u64> = pistas.iter().copied().chain(pista_held_out).collect();
+        let widths: Vec<Option<u32>> =
+            seeds.iter().map(|&s| universe::challenge_track::band_width_m(s)).collect();
+        if let Some(Some(w0)) = widths.first().copied() {
+            if widths.iter().all(|w| *w == Some(w0)) {
+                track_width = w0 as f32;
+                println!("[width] {w0} m taken from the track seed(s) (no --width given)");
+            }
+        }
+    }
     if !pistas.is_empty() || pista_held_out.is_some() {
         let mut seeds_a_checar: Vec<u64> = pistas.clone();
         if let Some(ho) = pista_held_out {

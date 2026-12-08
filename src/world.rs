@@ -243,6 +243,20 @@ impl VoxelWorld {
             Vec::new()
         } else if let Some(density) = holes_density {
             track_holes_with_density(&waypoints, track_width / cell_size, density)
+        } else if honour_no_holes
+            && hole_density() != 1.0
+            && crate::challenge_track::gauntlet::in_band(_seed)
+        {
+            // junto: a gauntlet seed carries holes/km; --hole-density X multiplies that rate
+            // and keeps the band's own placement rule (start-free zone, 45 m spacing, axis
+            // clearance), not the apex rule of `scale_holes`.
+            crate::challenge_track::gauntlet::holes::holes_cells_scaled(
+                _seed,
+                &waypoints,
+                // same width expression as `track_holes_for_seed` (X = 1 path)
+                track_width / cell_size * 3.0,
+                hole_density(),
+            )
         } else if honour_no_holes && hole_density() != 1.0 {
             scale_holes(
                 track_holes_for_seed(_seed, &waypoints, track_width / cell_size),
