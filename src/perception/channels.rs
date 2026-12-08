@@ -207,7 +207,7 @@ pub enum Channel {
     /// Normalised average tyre temperature: 0 = cold, 0.5 = optimum, 1 = hot. [0, 127].
     /// BODY BLOCK: with `BODY_CHANNELS_ON` the SOURCE becomes slot 6 of the block
     /// (CPU-side thermal model), same encoding — see `BODY_SLOTS`.
-    TireTemp = 70,
+    TireTempOrDamage = 70,
     /// Temperatura do motor normalizada ((engine_temp - 20) / 130). [0, 127].
     /// BODY BLOCK: with `BODY_CHANNELS_ON` the SOURCE becomes slot 7 of the block,
     /// same formula — see `BODY_SLOTS`.
@@ -216,9 +216,9 @@ pub enum Channel {
     RiscoCinetico = 72,
     /// Flag de grama. Shader: `select(0, -128, voxel==0)` — codificação é
     /// {0, -128}, NÃO {0, 127} como as outras flags do registro.
-    OnGrass = 73,
+    OnGrassOrWheelSlip = 73,
     /// |steer| atual clamped. [0, 127].
-    SteerAbs = 74,
+    SteerAbsOrStrain = 74,
     /// Estagnação: stagnation_ticks / 64. [0, 127].
     Estagnacao = 75,
 
@@ -390,7 +390,7 @@ pub enum Channel {
     /// `select(0, -128, is_spinning>0.5)` — codificação {0, -128}, NÃO {0,127}.
     /// BODY BLOCK: with `BODY_CHANNELS_ON` it changes MEANING AND RANGE — it
     /// becomes `PredatorProx` (slot 5), [0,127] instead of {0,-128}. See `BODY_SLOTS`.
-    Spinning = 124,
+    SpinningOrSteerLimit = 124,
     /// Estresse de proximidade (congestionamento): 0.0 = líder/ninguém perto,
     /// 0.5 = no meio do pelotão sem vizinho perto, 1.0 = alguém <20m à frente
     /// (ângulo <~72° do fwd). NÃO é "velocidade × curvatura" — é distância a
@@ -427,11 +427,11 @@ impl Channel {
             Channel::VidaFrac => "VidaFrac",
             Channel::RpmNorm => "RpmNorm",
             Channel::Gear => "Gear",
-            Channel::TireTemp => "TireTemp",
+            Channel::TireTempOrDamage => "TireTempOrDamage",
             Channel::TempMotor => "TempMotor",
             Channel::RiscoCinetico => "RiscoCinetico",
-            Channel::OnGrass => "OnGrass",
-            Channel::SteerAbs => "SteerAbs",
+            Channel::OnGrassOrWheelSlip => "OnGrassOrWheelSlip",
+            Channel::SteerAbsOrStrain => "SteerAbsOrStrain",
             Channel::Estagnacao => "Estagnacao",
             Channel::DistLateral0 => "DistLateral0",
             Channel::DistLateral1 => "DistLateral1",
@@ -469,7 +469,7 @@ impl Channel {
             Channel::SteerMem => "SteerMem",
             Channel::BrakeMem => "BrakeMem",
             Channel::WhiskerNorm => "WhiskerNorm",
-            Channel::Spinning => "Spinning",
+            Channel::SpinningOrSteerLimit => "SpinningOrSteerLimit",
             Channel::CompStress => "CompStress",
             Channel::JoyTick => "JoyTick",
             Channel::JoyStreak => "JoyStreak",
@@ -506,15 +506,15 @@ impl Channel {
             Channel::VidaFrac
             | Channel::RpmNorm
             | Channel::Gear
-            | Channel::TireTemp
+            | Channel::TireTempOrDamage
             | Channel::TempMotor
             | Channel::RiscoCinetico
-            | Channel::SteerAbs
+            | Channel::SteerAbsOrStrain
             | Channel::Estagnacao => (0, 127),
 
             // Flags com codificação NEGATIVA (select(0, -128, cond)) — não são
             // {0,127} como as outras flags do registro.
-            Channel::OnGrass | Channel::Spinning => (-128, 0),
+            Channel::OnGrassOrWheelSlip | Channel::SpinningOrSteerLimit => (-128, 0),
 
             // Distância lateral e urgência
             Channel::DistLateral0
@@ -627,11 +627,11 @@ impl Channel {
             Channel::VidaFrac => "life_left / life_cap, [0,127] = [0%,100%]",
             Channel::RpmNorm => "current_rpm / max_rpm, [0,127] = [0%,100%]",
             Channel::Gear => "clamp(current_gear * 20.0, 0, 127) — NÃO é cast puro",
-            Channel::TireTemp => "avg(wheels[*].temp) / 120°C, [0,127]",
+            Channel::TireTempOrDamage => "avg(wheels[*].temp) / 120°C, [0,127]; with --engine-strain: damage [0,1] -> [0,127]",
             Channel::TempMotor => "(engine_temp - 20) / 130, [0,127]",
             Channel::RiscoCinetico => "clamp(v² × |κ média nos próximos 30m| / (0.9g), 0, 1)",
-            Channel::OnGrass => "select(0, -128, voxel == 0) — {0,-128}, NÃO {0,127}",
-            Channel::SteerAbs => "|steer| atual, clamped [0,127]",
+            Channel::OnGrassOrWheelSlip => "select(0, -128, voxel == 0) — {0,-128}, NÃO {0,127}; with --sense-wheel-slip: floor(127 max|wheel slip ratio|) [0,127]",
+            Channel::SteerAbsOrStrain => "|steer| atual, clamped [0,127]; with --engine-strain: engine strain min(|drive|, brake*bmax)/4000 N m clamped [0,127]",
             Channel::Estagnacao => "stagnation_ticks / 64, [0,127]",
             Channel::DistLateral0 | Channel::DistLateral1 => {
                 "GPU: clamp(dist/40*127,0,127). CPU legado: clamp(dist/15*127,0,127) — DIVERGE (F33)"
@@ -711,7 +711,7 @@ impl Channel {
             Channel::SteerMem => "phys.steer do tick anterior, [-127,127]",
             Channel::BrakeMem => "phys.brake_cmd do tick anterior, [0,127]",
             Channel::WhiskerNorm => "min(dist_l, dist_r) / (half_width * 1.5), [0,127]",
-            Channel::Spinning => "select(0, -128, |av_y|>1.5 && speed<2.0) — {0,-128}, NÃO {0,127}",
+            Channel::SpinningOrSteerLimit => "select(0, -128, |av_y|>1.5 && speed<2.0) — {0,-128}, NÃO {0,127}; with --sense-steer-limit: floor(msd * 127/35), msd = steering lock in degrees [12,35]",
             Channel::CompStress => {
                 "0.0=líder/ninguém, 0.5=pelotão, 1.0=alguém <20m à frente — NÃO é veloc.×curvatura"
             }
@@ -1088,11 +1088,11 @@ pub fn name_for(ch: usize) -> &'static str {
         67 => Channel::VidaFrac.name(),
         68 => Channel::RpmNorm.name(),
         69 => Channel::Gear.name(),
-        70 => Channel::TireTemp.name(),
+        70 => Channel::TireTempOrDamage.name(),
         71 => Channel::TempMotor.name(),
         72 => Channel::RiscoCinetico.name(),
-        73 => Channel::OnGrass.name(),
-        74 => Channel::SteerAbs.name(),
+        73 => Channel::OnGrassOrWheelSlip.name(),
+        74 => Channel::SteerAbsOrStrain.name(),
         75 => Channel::Estagnacao.name(),
         76 => Channel::DistLateral0.name(),
         77 => Channel::DistLateral1.name(),
@@ -1130,7 +1130,7 @@ pub fn name_for(ch: usize) -> &'static str {
         121 => Channel::SteerMem.name(),
         122 => Channel::BrakeMem.name(),
         123 => Channel::WhiskerNorm.name(),
-        124 => Channel::Spinning.name(),
+        124 => Channel::SpinningOrSteerLimit.name(),
         125 => Channel::CompStress.name(),
         126 => Channel::JoyTick.name(),
         127 => Channel::JoyStreak.name(),
@@ -1173,11 +1173,11 @@ pub fn doc_for(ch: usize) -> &'static str {
         67 => Channel::VidaFrac.formula_doc(),
         68 => Channel::RpmNorm.formula_doc(),
         69 => Channel::Gear.formula_doc(),
-        70 => Channel::TireTemp.formula_doc(),
+        70 => Channel::TireTempOrDamage.formula_doc(),
         71 => Channel::TempMotor.formula_doc(),
         72 => Channel::RiscoCinetico.formula_doc(),
-        73 => Channel::OnGrass.formula_doc(),
-        74 => Channel::SteerAbs.formula_doc(),
+        73 => Channel::OnGrassOrWheelSlip.formula_doc(),
+        74 => Channel::SteerAbsOrStrain.formula_doc(),
         75 => Channel::Estagnacao.formula_doc(),
         76 => Channel::DistLateral0.formula_doc(),
         77 => Channel::DistLateral1.formula_doc(),
@@ -1215,7 +1215,7 @@ pub fn doc_for(ch: usize) -> &'static str {
         121 => Channel::SteerMem.formula_doc(),
         122 => Channel::BrakeMem.formula_doc(),
         123 => Channel::WhiskerNorm.formula_doc(),
-        124 => Channel::Spinning.formula_doc(),
+        124 => Channel::SpinningOrSteerLimit.formula_doc(),
         125 => Channel::CompStress.formula_doc(),
         126 => Channel::JoyTick.formula_doc(),
         127 => Channel::JoyStreak.formula_doc(),
@@ -1342,7 +1342,7 @@ mod tests {
             Channel::EdgeRow7,
             Channel::SteerMem,
             Channel::BrakeMem,
-            Channel::Spinning,
+            Channel::SpinningOrSteerLimit,
             Channel::CompStress,
             Channel::JoyTick,
             Channel::JoyStreak,
@@ -1377,7 +1377,7 @@ mod tests {
         assert_eq!(Channel::LineLookAheadRL.index(), 110);
         // Família joy/spin/stress — CORRIGIDA (estava JoyTick=124, JoyStreak=125,
         // Spinning=126, CompStress=127 na primeira versão deste arquivo).
-        assert_eq!(Channel::Spinning.index(), 124);
+        assert_eq!(Channel::SpinningOrSteerLimit.index(), 124);
         assert_eq!(Channel::CompStress.index(), 125);
         assert_eq!(Channel::JoyTick.index(), 126);
         assert_eq!(Channel::JoyStreak.index(), 127);
@@ -1559,7 +1559,7 @@ mod tests {
         assert_eq!(source_for(98), "motion.wgsl");
         assert!(source_for_with_body(98, true).starts_with("temporal.wgsl"));
         assert_eq!(name_for_with_body(124, true), "PredatorProx");
-        assert_eq!(name_for_with_body(124, false), "Spinning");
+        assert_eq!(name_for_with_body(124, false), "SpinningOrSteerLimit");
     }
 
     /// Retorna todas as variantes do enum (lista mantida manualmente).
@@ -1578,11 +1578,11 @@ mod tests {
             Channel::VidaFrac,
             Channel::RpmNorm,
             Channel::Gear,
-            Channel::TireTemp,
+            Channel::TireTempOrDamage,
             Channel::TempMotor,
             Channel::RiscoCinetico,
-            Channel::OnGrass,
-            Channel::SteerAbs,
+            Channel::OnGrassOrWheelSlip,
+            Channel::SteerAbsOrStrain,
             Channel::Estagnacao,
             Channel::DistLateral0,
             Channel::DistLateral1,
@@ -1620,7 +1620,7 @@ mod tests {
             Channel::SteerMem,
             Channel::BrakeMem,
             Channel::WhiskerNorm,
-            Channel::Spinning,
+            Channel::SpinningOrSteerLimit,
             Channel::CompStress,
             Channel::JoyTick,
             Channel::JoyStreak,

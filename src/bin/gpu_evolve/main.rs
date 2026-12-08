@@ -109,6 +109,7 @@ mod types;
 mod visual_telemetry;
 mod wall_probes;
 mod obstacles;
+mod idle;
 
 use context::GpuCtx;
 use genome_io::{load_genome, population_seed_for, save_genome};
@@ -288,6 +289,10 @@ fn avaliar_held_out(
     rules: EvalRules,
 ) -> f64 {
     let mut world_ho = VoxelWorld::new(held_out_seed, track_width);
+    if let Some(o) = ctx.obstacles.as_mut() {
+        o.set_pass_label("held_out", held_out_seed);
+    }
+    ctx.pass_label = ("held_out", held_out_seed);
     let ev = evaluate_on_world(
         ctx,
         genomes,
@@ -708,6 +713,7 @@ fn evaluate_on_world(
         );
     }
 
+    let mut ticks_simulated = n_ticks;
     let dt = 1.0_f32 / 64.0;
     for tick_i in 0..n_ticks {
         ctx.force_organism_sample = tick_i + 1 == n_ticks;
@@ -828,6 +834,20 @@ fn evaluate_on_world(
             }
             pos_prev[i] = p1;
         }
+        // junto-fix #317 T2: nothing left to simulate in this pass.
+        if crate::idle::end_when_all_dead() && states[..n_seres].iter().all(|s| !(s.life_left > 0.0)) {
+            ticks_simulated = tick_i + 1;
+            break;
+        }
+    }
+    // junto-fix O-M2: every box still active at the end of THIS pass gets its line now
+    // (it used to be closed at the next pass's tick 0, or lost after the last pass).
+    if let Some(o) = ctx.obstacles.as_mut() {
+        o.finish(n_ticks);
+    }
+    if crate::idle::end_when_all_dead() || crate::idle::idle_on() {
+        println!("  [ticks] pass {} track {} simulated {ticks_simulated}/{n_ticks}", ctx.pass_label.0, ctx.pass_label.1);
+        ctx.pass_ticks.push(serde_json::json!({"kind": ctx.pass_label.0, "track": ctx.pass_label.1, "simulated": ticks_simulated, "horizon": n_ticks}));
     }
 
     let mut fitness_ho: Vec<f64> = match modo_fitness {
@@ -3163,6 +3183,35 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 "--engine-strain" => {
                     crate::honest_car::ENGINE_STRAIN.store(true, Ordering::Relaxed);
+                }
+                // junto-fix (opt-in; NOT in --honest-car, owner decision pending).
+                "--no-traction-control" => {
+                    crate::honest_car::NO_TRACTION_CONTROL.store(true, Ordering::Relaxed);
+                }
+                "--sense-wheel-slip" => {
+                    crate::honest_car::SENSE_WHEEL_SLIP.store(true, Ordering::Relaxed);
+                }
+                "--sense-steer-limit" => {
+                    crate::honest_car::SENSE_STEER_LIMIT.store(true, Ordering::Relaxed);
+                }
+                // junto-fix #317 (opt-in).
+                "--idle-timeout" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--idle-timeout", args.get(i));
+                    if v <= 0.0 {
+                        eprintln!("ERROR --idle-timeout needs seconds > 0");
+                        crate::batch::exit(2);
+                    }
+                    crate::idle::IDLE_TIMEOUT_S.store(v, Ordering::Relaxed);
+                }
+                "--idle-min-progress" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--idle-min-progress", args.get(i));
+                    crate::idle::IDLE_MIN_SET.store(true, Ordering::Relaxed);
+                    crate::idle::IDLE_MIN_PROGRESS_M.store(v, Ordering::Relaxed);
+                }
+                "--end-when-all-dead" => {
+                    crate::idle::END_WHEN_ALL_DEAD.store(true, Ordering::Relaxed);
                 }
                 "--brake-torque" => {
                     i += 1;
@@ -5515,6 +5564,11 @@ pub(crate) fn run(argv: Vec<String>) {
             let missing = match tok {
                 "fan" if !forward_fan() => Some("--forward-fan"),
                 "reverse" if !manual_reverse() => Some("--manual-reverse"),
+                // junto-fix L3
+                "health" if !crate::honest_car::engine_strain_on() => Some("--engine-strain (or --honest-car)"),
+                "wheel-slip" if !crate::honest_car::sense_wheel_slip() => Some("--sense-wheel-slip"),
+                "steer-limit" if !crate::honest_car::sense_steer_limit() => Some("--sense-steer-limit"),
+                "idle" if !crate::idle::idle_on() => Some("--idle-timeout"),
                 _ => None,
             };
             if let Some(flag) = missing {
@@ -5538,6 +5592,12 @@ pub(crate) fn run(argv: Vec<String>) {
             && (PILOTO_GANHO.load(Ordering::Relaxed) != 0.0 || PILOTO_SENSOR.load(Ordering::Relaxed) != 0.0)
         {
             Some("--pilot / --pilot-sensor (they drive the car instead of the brain)")
+        } else if crate::honest_car::sense_steer_limit() && body_channels_on() {
+            Some("--sense-steer-limit with body channels (both own ch124)")
+        } else if crate::idle::idle_on() && body_channels_on() {
+            Some("--idle-timeout with body channels (both own ch124)")
+        } else if crate::idle::idle_on() && crate::honest_car::sense_steer_limit() {
+            Some("--idle-timeout with --sense-steer-limit (both use ch124; the steering lock is a function of the speed already on ch65)")
         } else {
             None
         };
@@ -5605,6 +5665,36 @@ pub(crate) fn run(argv: Vec<String>) {
             hc::pedal_sense_on(),
             if hc::single_pedal() { "ONE signed pedal on output row 0 (+ throttle, - brake), output row 2 not read" } else { "two pedals (rows 0 and 2)" }
         );
+    }
+    if crate::idle::IDLE_MIN_SET.load(Ordering::Relaxed) && !crate::idle::idle_on() {
+        eprintln!("[ERROR] --idle-min-progress needs --idle-timeout");
+        crate::batch::exit(2);
+    }
+    if crate::idle::idle_on() && (organism_taxi || ecology_on || bench.is_some()) {
+        eprintln!("[ERROR] --idle-timeout runs on the race path only");
+        crate::batch::exit(2);
+    }
+    if crate::idle::idle_on() || crate::idle::end_when_all_dead() {
+        println!(
+            "  [idle] timeout={} s ({} ticks) min_progress={} m (best-so-far centre-line progress; retired = life 0, sensed on ch124) end_when_all_dead={}",
+            crate::idle::IDLE_TIMEOUT_S.load(Ordering::Relaxed),
+            if crate::idle::idle_on() { crate::idle::window_ticks() } else { 0 },
+            crate::idle::min_progress_m(),
+            crate::idle::end_when_all_dead()
+        );
+    }
+    {
+        use crate::honest_car as hc;
+        if hc::any_on() || hc::sense_wheel_slip() || hc::sense_steer_limit() {
+            println!(
+                "  [junto-fix] steering tyre frame power-conjugate (bit 10)={} held-wheel rest (bit 16)={} traction_control={} sense_wheel_slip (ch73)={} sense_steer_limit (ch124)={}",
+                hc::honest_grip(),
+                hc::brake_to_zero(),
+                if hc::no_traction_control() { "off" } else { "body default" },
+                hc::sense_wheel_slip(),
+                hc::sense_steer_limit()
+            );
+        }
     }
     if crate::honest_car::FUEL_RATE_SET.load(Ordering::Relaxed) || universe::world::hole_density() != 1.0 {
         println!(
@@ -5781,6 +5871,18 @@ pub(crate) fn run(argv: Vec<String>) {
             eprintln!("[ERROR] --obstacles runs on the race path with continuous wall probes only");
             crate::batch::exit(2);
         }
+        // junto-fix O-H1: without --manual-reverse the automatic reverse maneuver fires when
+        // the box is in its trigger distance and backs the car off the box (gear 0 the brain
+        // never commanded, #303).
+        if !manual_reverse() {
+            eprintln!("[ERROR] --obstacles needs --manual-reverse (the automatic reverse maneuver would back the car off the box for the brain)");
+            crate::batch::exit(2);
+        }
+        // junto-fix O-M1: a plain --resume restarts the generation count at 0, so every chunk
+        // of a chunked training would replay the same box schedule.
+        if retomar && gen_offset == 0 {
+            eprintln!("[WARN] --obstacles with --resume and no --gen-offset: the box schedule restarts at generation 0 (pass --gen-offset to continue it)");
+        }
         std::fs::create_dir_all(&out_dir).expect("create output directory");
         let path = format!("{out_dir}/obstacles.jsonl");
         println!(
@@ -5792,7 +5894,9 @@ pub(crate) fn run(argv: Vec<String>) {
             obstacle_opts.size_cells,
             if obstacle_opts.blind { " BLIND (test control: collides, no sensor sees it)" } else { "" }
         );
-        ctx.obstacles = Some(crate::obstacles::Obstacles::new(obstacle_opts.clone(), Some(&path)));
+        let mut o = crate::obstacles::Obstacles::new(obstacle_opts.clone(), Some(&path));
+        o.run_seed = pop_seed;
+        ctx.obstacles = Some(o);
     }
     if vision_dump_every > 0 {
         use std::io::Write;
@@ -7878,6 +7982,11 @@ pub(crate) fn run(argv: Vec<String>) {
             )
             .expect("organism manifest write");
         }
+        // junto-fix O-M2: lines of this pass carry its kind and track.
+        if let Some(o) = ctx.obstacles.as_mut() {
+            o.set_pass_label("train", world_seed_atual);
+        }
+        ctx.pass_label = ("train", world_seed_atual);
         if !organism_taxi && !ctx.tick(&mut states, n_seres, 1.0 / 64.0, 0, &kan_knots_global) {
             eprintln!("[ERROR] warmup failed; no valid generation result can be reported");
             crate::batch::exit(1);
@@ -8661,6 +8770,14 @@ pub(crate) fn run(argv: Vec<String>) {
                 .expect("runtime checkpoint save failed");
             }
             executed_ticks = tick_i + 1;
+            // junto-fix #317 T2 `--end-when-all-dead`: nothing left to simulate in this pass.
+            if crate::idle::end_when_all_dead()
+                && !organism_taxi
+                && states[..n_seres].iter().all(|s| !(s.life_left > 0.0))
+            {
+                episode_end_reason = "all_dead";
+                break;
+            }
             if organism_taxi
                 && executed_ticks % 64 == 0
                 && ctx.organism_samples.iter().all(|s| s.values[29] == 0.0)
@@ -8670,11 +8787,23 @@ pub(crate) fn run(argv: Vec<String>) {
             }
         }
         batch::set_tick_loop(false);
+        // junto-fix #317 T2: an early end keeps the horizon for everything computed after the
+        // loop (results equal to running the dead ticks); the ticks simulated are reported.
+        // junto-fix #317: the training pass's clocks (later passes reuse ctx.idle).
+        let idle_train = ctx.idle.clone();
+        let ticks_simulated = executed_ticks;
+        let executed_ticks = if episode_end_reason == "all_dead" { n_ticks } else { executed_ticks };
+        if crate::idle::end_when_all_dead() || crate::idle::idle_on() {
+            println!(
+                "  [ticks] gen {gen_abs} pass train simulated {ticks_simulated}/{n_ticks} end {episode_end_reason} idle_retired_total {}",
+                ctx.idle_retired_total
+            );
+            ctx.pass_ticks.push(serde_json::json!({"gen": gen_abs, "kind": ctx.pass_label.0, "track": ctx.pass_label.1, "simulated": ticks_simulated, "horizon": n_ticks, "end": episode_end_reason}));
+        }
         let n_ticks = executed_ticks;
         println!("  [gputick] gen {gen_abs} {}", ctx.path_line());
         if let Some(o) = ctx.obstacles.as_mut() {
             o.finish(n_ticks);
-            println!("  [obstacles] gen {gen_abs} (cumulative) {}", o.summary());
         }
         if sense_compare() {
             ctx.sense_compare_report(&format!("gen {gen_abs}"));
@@ -9183,6 +9312,10 @@ pub(crate) fn run(argv: Vec<String>) {
                         let _q = universe::world::silence_map_diag();
                         VoxelWorld::new(s, track_width)
                     });
+                    if let Some(o) = ctx.obstacles.as_mut() {
+                        o.set_pass_label("multitrack", s);
+                    }
+                    ctx.pass_label = ("multitrack", s);
                     let ev = evaluate_on_world(
                         &mut ctx,
                         &genomes,
@@ -9358,7 +9491,7 @@ pub(crate) fn run(argv: Vec<String>) {
         // Record every being, separating physical death from low track progress.
         let population: Vec<_> = (0..n_seres)
             .map(|i| {
-                serde_json::json!({
+                let mut rec =                 serde_json::json!({
                     "being": i, "progress_m": if organism_taxi {None} else {Some(prog_acum[i])}, "distance_m": dist_acum[i],
                     "scenario": if organism_taxi {"organism-taxi-v1"} else {"race-v1"},
                     "deliveries": if organism_taxi {Some(ctx.organism_samples[i].values[68])} else {None},
@@ -9371,7 +9504,13 @@ pub(crate) fn run(argv: Vec<String>) {
                     "low_progress": if organism_taxi {dist_acum[i] < 10.0} else {prog_acum[i].max(0.0) < 10.0},
                     "life_exhausted": states[i].life_left <= 0.0,
                     "x": states[i].phys.pos[0], "z": states[i].phys.pos[2],
-                })
+                });
+                // junto-fix #317: death reason of the stuck clock (key only with --idle-timeout).
+                if crate::idle::idle_on() {
+                    rec["idle_retired"] = serde_json::json!(idle_train.get(i).is_some_and(|c| c.retired));
+                    rec["idle_best_progress_m"] = serde_json::json!(idle_train.get(i).map(|c| c.best));
+                }
+                rec
             })
             .collect();
         let population_path = format!("{out_dir}/population_gen{gen_abs:04}.json");
@@ -10647,6 +10786,12 @@ pub(crate) fn run(argv: Vec<String>) {
                 genomes = school_batch::expand_replicas(&genomes, school_eval_starts);
             }
         }
+        // junto-fix O-M2: printed after every evaluation pass of the generation (training,
+        // --tracks-per-gen, held-out), each of which closed its own boxes.
+        if let Some(o) = ctx.obstacles.as_mut() {
+            o.flush();
+            println!("  [obstacles] gen {gen_abs} (cumulative, all passes) {}", o.summary());
+        }
     }
 
     if let Some(b) = bench.as_mut() {
@@ -10812,6 +10957,13 @@ pub(crate) fn run(argv: Vec<String>) {
         audit::auditoria_relatorio();
     }
 
+    // junto-fix #317 T2: ticks simulated by every evaluation pass (only with T1/T2 on).
+    if crate::idle::end_when_all_dead() || crate::idle::idle_on() {
+        let _ = std::fs::write(
+            format!("{out_dir}/pass_ticks.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({"schema_version": 1, "idle_timeout_s": crate::idle::IDLE_TIMEOUT_S.load(Ordering::Relaxed), "idle_min_progress_m": crate::idle::min_progress_m(), "end_when_all_dead": crate::idle::end_when_all_dead(), "idle_retired_total": ctx.idle_retired_total, "passes": ctx.pass_ticks})).unwrap(),
+        );
+    }
     // gputick S4b (review M2/L3): which path the ticks took, on stdout and in a file.
     println!("[gputick] run {}", ctx.path_line());
     let _ = std::fs::write(

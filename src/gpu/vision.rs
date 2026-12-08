@@ -28,6 +28,8 @@
 //! | 61, 62, 63 | `--forward-fan` or `--manual-reverse` | rear rays: straight back, back-left (-150°), back-right (+150°), 40 m, log code | byte copies of ch60 (block I) |
 //! | 89 | `--manual-reverse` | 127 = reverse gear engaged, 64 = shifting (neutral, no drive), 0 = forward | reverse-maneuver timer (always 0 when the automatic reverse is off) |
 //! | 91 | `--manual-reverse` | signed longitudinal speed `vel·fwd`, 4 codes per m/s, ±127 | byte copy of ch90 (block M) |
+//! | 73 | `--sense-wheel-slip` (junto-fix) | max over the 4 wheels of the physics slip ratio \|s\| of the last step, `floor(127 \|s\|)`: 127 = a wheel locked or spinning | on_grass (`select(0,-128)`): constant 0 on walled race tracks (measured constant in every honest-car observation; see junto-fix report) |
+//! | 124 | `--sense-steer-limit` (junto-fix) | current steering lock as a fraction of 35°, `floor(msd · 127/35)` with msd = 35° below 15 m/s, `max(35 − 0.4 (v − 15), 12)` above (physics_b.wgsl), v = horizontal speed | is_spinning (`select(0,-128)`): constant 0 in every honest-car observation measured |
 //!
 //! Log distance code (0 = touching, 127 = horizon), ≈ `round(127 ln(1 + d/2) / ln(1 + H/2))`,
 //! computed EXACTLY (host = GPU) as the number of f32 thresholds `t_k <= d`, k = 1..127,
@@ -58,6 +60,57 @@ pub const VLONG_SLOT: usize = 22;
 /// Gear direction of the physics input: 1.0 reverse (gear 0), 0.5 shifting (gear 1,
 /// neutral), 0.0 forward.
 pub const DIR_SLOT: usize = 23;
+/// junto-fix `--sense-wheel-slip`: max |slip ratio| of the 4 wheels (physics output).
+pub const WHEEL_SLIP_SLOT: usize = 24;
+/// junto-fix `--sense-steer-limit`: current steering lock in degrees (12..=35).
+pub const STEER_LIMIT_SLOT: usize = 25;
+/// junto-fix #317 `--idle-timeout`: fraction of the idle window used (host value, written
+/// into the buffer by the host on every tick).
+pub const IDLE_SLOT: usize = 26;
+/// Last slot written by any flag (the compare loop runs 0..=LAST_SLOT).
+pub const LAST_SLOT: usize = IDLE_SLOT;
+/// Wave channel of the idle clock (shared with `--sense-steer-limit`: refused together).
+pub const IDLE_CH: usize = 124;
+/// Wave channel of the wheel slip (replaces on_grass, constant 0 on walled race tracks).
+pub const WHEEL_SLIP_CH: usize = 73;
+/// Wave channel of the steering lock (replaces the is_spinning flag).
+pub const STEER_LIMIT_CH: usize = 124;
+/// `127 / 35` as f32 (the WGSL literal `3.6285715` is the same f32; test-checked).
+pub const STEER_LIMIT_SCALE: f32 = 3.628_571_5;
+
+/// Max |slip ratio| over the four wheels (`wheels[2k][1]` of the physics state). Exact
+/// (abs and max only) on both sides.
+pub fn wheel_slip_value(slips: [f32; 4]) -> f32 {
+    slips[0].abs().max(slips[1].abs()).max(slips[2].abs().max(slips[3].abs()))
+}
+
+/// Steering lock (degrees) the physics applies at horizontal speed `sqrt(vx²+vz²)`
+/// (`physics_b.wgsl` msd: 35 below 15 m/s, then `max(35 - 0.4 (v - 15), 12)`). Plain f32
+/// products, sums and a correctly rounded sqrt (the WGSL uses `sq`, `nf`, `rmax`).
+pub fn steer_limit_deg(vx: f32, vz: f32) -> f32 {
+    let v = (vx * vx + vz * vz).sqrt();
+    if v < 15.0 {
+        35.0
+    } else {
+        let d = 35.0 - (v - 15.0) * 0.4;
+        if d > 12.0 { d } else { 12.0 }
+    }
+}
+
+/// Byte of ch124 under `--idle-timeout`: `floor(127 f)`, f = fraction of the window used.
+pub fn idle_code(f: f32) -> i32 {
+    ((f * 127.0).floor() as i32).clamp(0, 127)
+}
+
+/// Byte of ch73: `floor(127 |s|)` in [0, 127].
+pub fn wheel_slip_code(s: f32) -> i32 {
+    ((s * 127.0).floor() as i32).clamp(0, 127)
+}
+
+/// Byte of ch124: `floor(msd * 127/35)` in [0, 127] (127 = full 35°).
+pub fn steer_limit_code(msd: f32) -> i32 {
+    ((msd * STEER_LIMIT_SCALE).floor() as i32).clamp(0, 127)
+}
 /// Rays in the table below (fan + rear + side + centre).
 pub const N_RAYS: usize = 22;
 /// Thresholds per horizon table (codes 1..=127).
@@ -71,6 +124,14 @@ pub const SIDE_HORIZON_M: f32 = 150.0;
 pub const FLAG_FAN: u32 = 1;
 pub const FLAG_MANUAL_REVERSE: u32 = 2;
 pub const FLAG_OBSTACLES: u32 = 4;
+/// junto-fix `--sense-wheel-slip` (slot 24 → ch73).
+pub const FLAG_WHEEL_SLIP: u32 = 8;
+/// junto-fix `--sense-steer-limit` (slot 25 → ch124).
+pub const FLAG_STEER_LIMIT: u32 = 16;
+/// junto-fix #317 `--idle-timeout` (slot 26 → ch124).
+pub const FLAG_IDLE: u32 = 32;
+/// Bits that need the 22 DDA rays (fan or manual reverse).
+pub const FLAGS_RAYS: u32 = FLAG_FAN | FLAG_MANUAL_REVERSE;
 
 /// `(cos, sin)` f32 bits of each ray angle (negative = left of the nose).
 /// fan k = -45 + 6k degrees; rear 180, -150, +150; side -67.5, +67.5; centre 0.
@@ -196,6 +257,15 @@ pub fn owned_codes(flags: u32, row: &[f32]) -> Vec<(usize, i32)> {
         v.push((89, dir_code(row[DIR_SLOT])));
         v.push((91, speed_code(row[VLONG_SLOT])));
     }
+    if flags & FLAG_WHEEL_SLIP != 0 {
+        v.push((WHEEL_SLIP_CH, wheel_slip_code(row[WHEEL_SLIP_SLOT])));
+    }
+    if flags & FLAG_STEER_LIMIT != 0 {
+        v.push((STEER_LIMIT_CH, steer_limit_code(row[STEER_LIMIT_SLOT])));
+    }
+    if flags & FLAG_IDLE != 0 {
+        v.push((IDLE_CH, idle_code(row[IDLE_SLOT])));
+    }
     v
 }
 
@@ -293,6 +363,15 @@ impl VisionGpu {
         if !rows.is_empty() {
             self.queue
                 .write_buffer(&self.buf_vision, 0, bytemuck::cast_slice(rows));
+        }
+    }
+
+    /// junto-fix #317: one slot of every car (host values the sensor pass does not compute,
+    /// e.g. the idle clock) on a tick whose rows come from the GPU.
+    pub fn upload_slot(&self, slot: usize, values: &[f32]) {
+        assert!(slot < VISION_STRIDE && values.len() <= self.capacity);
+        for (i, v) in values.iter().enumerate() {
+            self.queue.write_buffer(&self.buf_vision, ((i * VISION_STRIDE + slot) * 4) as u64, bytemuck::bytes_of(v));
         }
     }
 
@@ -417,5 +496,55 @@ mod tests {
             assert!(c >= last);
             last = c;
         }
+    }
+}
+
+#[cfg(test)]
+mod junto_fix_sense_tests {
+    use super::*;
+
+    #[test]
+    fn steer_limit_scale_is_127_over_35_and_the_wgsl_uses_the_same_literals() {
+        assert_eq!(STEER_LIMIT_SCALE.to_bits(), (127.0f32 / 35.0f32).to_bits());
+        let publish = include_str!("vision_publish.wgsl");
+        assert!(publish.contains("set_channel(i, 73u, clamp(i32(floor(vision[b + 24u] * 127.0)), 0, 127));"));
+        assert!(publish.contains("set_channel(i, 124u, clamp(i32(floor(vision[b + 25u] * 3.6285715)), 0, 127));"));
+        let sense = include_str!("race_sense.wgsl");
+        assert!(sense.contains("if (vs >= 15.0) { msd = rmax(35.0 - nf(nf(vs - 15.0) * 0.4), 12.0); }"));
+        // the physics rule it mirrors
+        let phys = include_str!("physics_b.wgsl");
+        assert!(phys.contains("if (speed < 15.0) { msd = 35.0; }"));
+        assert!(phys.contains("else              { msd = max(35.0 - (speed-15.0)*0.4, 12.0); }"));
+    }
+
+    #[test]
+    fn steer_limit_follows_the_physics_lock() {
+        assert_eq!(steer_limit_deg(0.0, 0.0), 35.0);
+        assert_eq!(steer_limit_deg(14.99, 0.0), 35.0);
+        assert_eq!(steer_limit_deg(0.0, -25.0), 31.0);
+        assert_eq!(steer_limit_deg(60.0, 0.0), 17.0);
+        assert_eq!(steer_limit_deg(80.0, 0.0), 12.0);
+        assert_eq!(steer_limit_code(35.0), 127);
+        assert_eq!(steer_limit_code(12.0), 43);
+        assert_eq!(steer_limit_code(31.0), 112);
+    }
+
+    #[test]
+    fn wheel_slip_is_the_largest_magnitude_and_codes_it() {
+        assert_eq!(wheel_slip_value([0.1, -0.7, 0.3, 0.0]), 0.7);
+        assert_eq!(wheel_slip_value([0.0; 4]), 0.0);
+        assert_eq!(wheel_slip_code(1.0), 127);
+        assert_eq!(wheel_slip_code(0.0), 0);
+        assert_eq!(wheel_slip_code(0.5), 63);
+    }
+
+    #[test]
+    fn owned_codes_publish_the_new_channels_only_with_their_flag() {
+        let mut row = [0.0f32; VISION_STRIDE];
+        row[WHEEL_SLIP_SLOT] = 1.0;
+        row[STEER_LIMIT_SLOT] = 35.0;
+        assert!(owned_codes(FLAG_FAN | FLAG_MANUAL_REVERSE, &row).iter().all(|&(c, _)| c != 73 && c != 124));
+        assert_eq!(owned_codes(FLAG_WHEEL_SLIP, &row), vec![(73, 127)]);
+        assert_eq!(owned_codes(FLAG_STEER_LIMIT, &row), vec![(124, 127)]);
     }
 }

@@ -715,7 +715,7 @@ pub fn shadow_sense_every() -> usize {
     SHADOW_SENSE_EVERY.load(Ordering::Relaxed).max(1) as usize
 }
 /// Quantities `--shadow-inject` accepts (the first five map onto their shadow names).
-pub const SHADOW_INJECT_NAMES: [&str; 25] = [
+pub const SHADOW_INJECT_NAMES: [&str; 28] = [
     "life", "fuel", "laps", "impact", "checkpoint", "odometer_step", "odometer_total",
     "center_prog", "wp_near", "joy_tick", "joy_streak", "yaw", "sensor",
     // visao: first fan distance of the car (vision rows) / manual reverse gear decision
@@ -730,6 +730,10 @@ pub const SHADOW_INJECT_NAMES: [&str; 25] = [
     "command", "actuator", "cap_loss", "pedal_sense",
     // carro #313: damage after the impact and strain passes
     "dano", "damage_sense", "strain_sense",
+    // junto-fix: --sense-wheel-slip / --sense-steer-limit vision slots
+    "wheel_slip", "steer_limit",
+    // junto-fix #317: the idle clock slot (vision row slot 26 / ch124)
+    "idle",
 ];
 /// gputick S6c (test only, batch only): `--test-panic-tick T` panics at the start of tick T
 /// (proves a failing scenario does not hang the others). -1 = off.
@@ -757,6 +761,9 @@ pub const MANUAL_REVERSE_ENGAGE_SPEED: f32 = 2.0;
 pub fn vision_flags() -> u32 {
     (forward_fan() as u32) * universe::gpu::vision::FLAG_FAN
         | (manual_reverse() as u32) * universe::gpu::vision::FLAG_MANUAL_REVERSE
+        | (crate::honest_car::sense_wheel_slip() as u32) * universe::gpu::vision::FLAG_WHEEL_SLIP
+        | (crate::honest_car::sense_steer_limit() as u32) * universe::gpu::vision::FLAG_STEER_LIMIT
+        | (crate::idle::idle_on() as u32) * universe::gpu::vision::FLAG_IDLE
 }
 /// visao A2: `--reverse-shift-time S` (default 0.3 s): a change of direction passes
 /// through neutral (gear 1, no drive torque) for this long. Per scenario (thread-local).

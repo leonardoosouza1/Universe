@@ -143,7 +143,8 @@ pub const INPUT_PRESETS: &[(&str, &[u16])] = &[
     ("walls", &[76, 77, 118]),
     // forward speed |v| (65)
     ("speed", &[65]),
-    // body: velocity alignment, lateral velocity, rpm, gear, |steer|, stagnation
+    // body: velocity alignment, lateral velocity, rpm, gear, ch74 (|steer|; with
+    // --engine-strain it carries the engine strain instead), stagnation
     ("body", &[64, 66, 68, 69, 74, 75]),
     // track curvature lookahead: 3 near/mid/far + 200/260/275/350 m
     ("curve", &[78, 79, 80, 112, 101, 113, 111]),
@@ -159,6 +160,14 @@ pub const INPUT_PRESETS: &[(&str, &[u16])] = &[
     // carro (actuator stage on): applied throttle (120), steer (121), brake (122) — where
     // the pedals and the wheel actually are
     ("pedals", &[120, 121, 122]),
+    // junto-fix (needs --engine-strain): damage (70) and engine strain (74), the car's health
+    ("health", &[70, 74]),
+    // junto-fix (needs --sense-wheel-slip): largest wheel slip ratio (73)
+    ("wheel-slip", &[73]),
+    // junto-fix (needs --sense-steer-limit): current steering lock / 35 deg (124)
+    ("steer-limit", &[124]),
+    // junto-fix #317 (needs --idle-timeout): fraction of the stuck-clock window used (124)
+    ("idle", &[124]),
 ];
 
 /// Parses `--mod-inputs`: presets above, family names from `CHANNEL_FAMILIES`,

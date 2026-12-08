@@ -314,6 +314,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         final_vel.x = 0.0;
         final_vel.z = 0.0;
     }
+    // junto-fix M3 (config bit 16, carro `--brake-to-zero`): Coulomb friction of held wheels
+    // stops the car, it never reverses it. Without this the explicit step applies the full
+    // sliding force (mu * load, ~20 kN) to a car creeping at 0.05 m/s, overshoots to -0.18
+    // and back every tick: a period-2 cycle whose mean is a drift (measured 0.8 m in 12 s).
+    // Acts only when every wheel is held (|omega| <= 0.5 rad/s) with the brake pressed and the
+    // forward velocity would change sign this tick, or starts at rest (|v| < 1 mm/s) and the
+    // needed static impulse fits in mu * load * dt. The forward part is removed; when the
+    // sideways part is also below 5 cm/s the car is at rest and both components are set to
+    // EXACT zero (a 1e-19 m/s residue makes the sensors' v^2 terms subnormal, numeric edge).
+    if (flag(c.config_flags, 16u) && c.brake_cmd > 0.0 && all(abs(m2.omegas) <= vec4<f32>(0.5))) {
+        let v_in  = dot(vel_col, fwd);
+        let v_out = dot(final_vel, fwd);
+        let hold_n = c.mu_peak * c.terrain_grip * c.env_grip
+            * (m.normal_loads.x + m.normal_loads.y + m.normal_loads.z + m.normal_loads.w);
+        if (v_in * v_out < 0.0 || (abs(v_in) < 0.001 && c.mass * abs(v_out) <= hold_n * dt_safe)) {
+            final_vel = final_vel - fwd * v_out;
+            if (length(vec2<f32>(final_vel.x, final_vel.z)) < 0.05) {
+                final_vel.x = 0.0;
+                final_vel.z = 0.0;
+            }
+        }
+    }
 
     // Lateral scrub friction (CPU lines 727-735). carro `--honest-grip` (config bit 15):
     // off. It removed 3/s of sideways velocity OUTSIDE the tyre force limit (free

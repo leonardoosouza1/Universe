@@ -46,7 +46,9 @@ pub fn record_with_control(
             "tank_scale":if enabled {genome.organs.tank_scale()} else {1.0},
             "cooling_scale":1.0+p._pad_before_wind,
             "mass_kg":p.mass,"engine_max_torque_nm":p.max_torque,
-            "brake_max_torque_nm":p.brake_torque_max,
+            // junto-fix L4: `--brake-torque` overrides the body value at run time (context.rs);
+            // the record carries the torque the physics applies (flag off: the body value).
+            "brake_max_torque_nm":crate::honest_car::applied_brake_torque(p.brake_torque_max),
             "fuel_load_scale":universe::gpu::body::fuel_load_scale(&p)})
         })
         .collect();

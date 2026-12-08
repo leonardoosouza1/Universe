@@ -61,4 +61,16 @@ fn vision_publish(@builtin(global_invocation_id) gid: vec3<u32>) {
         set_channel(i, 89u, select(select(0, 64, dir > 0.25), 127, dir > 0.75));
         set_channel(i, 91u, clamp(i32(floor(vision[b + 22u] * 4.0 + 0.5)), -127, 127));
     }
+    // junto-fix --sense-wheel-slip: max |wheel slip ratio| (vision.rs `wheel_slip_code`).
+    if ((p.flags & 8u) != 0u) {
+        set_channel(i, 73u, clamp(i32(floor(vision[b + 24u] * 127.0)), 0, 127));
+    }
+    // junto-fix --sense-steer-limit: steering lock / 35 deg (vision.rs `steer_limit_code`).
+    if ((p.flags & 16u) != 0u) {
+        set_channel(i, 124u, clamp(i32(floor(vision[b + 25u] * 3.6285715)), 0, 127));
+    }
+    // junto-fix #317 --idle-timeout: fraction of the idle window used (vision.rs `idle_code`).
+    if ((p.flags & 32u) != 0u) {
+        set_channel(i, 124u, clamp(i32(floor(vision[b + 26u] * 127.0)), 0, 127));
+    }
 }

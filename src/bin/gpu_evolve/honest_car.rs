@@ -108,25 +108,33 @@ pub fn brake_to_zero() -> bool {
 /// historical body has 4000). 0 = the body's own value.
 pub static BRAKE_TORQUE: AtomicF32 = AtomicF32::new();
 pub const DEFAULT_BRAKE_TORQUE_NM: f32 = 12000.0;
+/// Brake torque the physics applies for a body whose own value is `body_nm` (junto-fix
+/// L4: telemetry used the body value while `--brake-torque` replaced it).
+pub fn applied_brake_torque(body_nm: f32) -> f32 {
+    let bt = BRAKE_TORQUE.load(Ordering::Relaxed);
+    if bt > 0.0 { bt } else { body_nm }
+}
 /// #313 `--engine-strain`: throttle against the brakes strains the drivetrain into damage,
 /// sensed on ch70 (damage) and ch74 (strain).
 pub static ENGINE_STRAIN: crate::tl::TlBool = crate::tl::TlBool::new(false);
 pub fn engine_strain_on() -> bool {
     ENGINE_STRAIN.load(Ordering::Relaxed)
 }
-/// Brake pedal above this counts as "pressed" for the strain.
-pub const STRAIN_BRAKE_ON: f32 = 0.05;
+/// Brake pedal above this counts as "pressed" for the strain (junto-fix L1: 0, so the
+/// strain is continuous in the brake: `min(|drive|, brake * brake_max)` goes to 0 with it).
+pub const STRAIN_BRAKE_ON: f32 = 0.0;
 /// 1 / torque (N m) that gives strain 1: 4000 N m of engine torque held by the brakes.
 pub const STRAIN_INV_REF_NM: f32 = 0.00025;
 /// Damage per second at strain 1.
 pub const STRAIN_DAMAGE_PER_S: f32 = 0.2;
 /// #313 engine/drivetrain strain (WGSL `race_body.wgsl` and `race_sense.wgsl`
 /// `engine_strain`, same operations): the engine torque at the wheels that the applied
-/// brakes are holding, `min(drive, brake * brake_max) / 4000 N m`, while the brake pedal is
-/// above 0.05 and the engine pushes (drive > 0); else 0. Not clamped (the sensor clamps).
+/// brakes are holding, `min(|drive|, brake * brake_max) / 4000 N m`, while the brake pedal is
+/// pressed (> 0) and the engine pushes either way (junto-fix M1: the reverse drive torque is
+/// negative and strains the same); else 0. Not clamped (the sensor clamps).
 pub fn engine_strain(drive_nm: f32, brake: f32, brake_max_nm: f32) -> f32 {
-    if brake > STRAIN_BRAKE_ON && drive_nm > 0.0 {
-        rmin(drive_nm, brake * brake_max_nm) * STRAIN_INV_REF_NM
+    if brake > STRAIN_BRAKE_ON && drive_nm != 0.0 {
+        rmin(drive_nm.abs(), brake * brake_max_nm) * STRAIN_INV_REF_NM
     } else {
         0.0
     }
@@ -176,6 +184,52 @@ pub fn any_on() -> bool {
         || brake_to_zero()
         || BRAKE_TORQUE.load(Ordering::Relaxed) > 0.0
         || engine_strain_on()
+        || no_traction_control()
+}
+
+/// junto-fix `--no-traction-control` (opt-in, owner decision pending): clears physics bit 4
+/// (and the bounded-TCS bit 12), so the engine torque is never cut by the wheel slip.
+pub static NO_TRACTION_CONTROL: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub fn no_traction_control() -> bool {
+    NO_TRACTION_CONTROL.load(Ordering::Relaxed)
+}
+
+/// junto-fix `--sense-wheel-slip` (opt-in): ch73 carries the largest |wheel slip ratio| of
+/// the last physics step (127 = a wheel locked or spinning), so the brain can sense a lock
+/// (`gpu::vision` slot 24; replaces on_grass, constant 0 on walled race tracks).
+pub static SENSE_WHEEL_SLIP: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub fn sense_wheel_slip() -> bool {
+    SENSE_WHEEL_SLIP.load(Ordering::Relaxed)
+}
+/// junto-fix `--sense-steer-limit` (opt-in): ch124 carries the current steering lock as a
+/// fraction of 35 degrees (`gpu::vision` slot 25; replaces the is_spinning flag).
+pub static SENSE_STEER_LIMIT: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub fn sense_steer_limit() -> bool {
+    SENSE_STEER_LIMIT.load(Ordering::Relaxed)
+}
+
+/// Physics config bits of this front on the race path (fused and two-submission paths call
+/// this same function). Everything off = the flags are untouched (bit-identical).
+/// * `--hole-physics` → bit 14.
+/// * `--honest-grip` → bit 15 and (junto-fix C-H2) bit 10: the power-conjugate tyre force
+///   transform; the legacy signs let the sideways tyre force push the car forward while
+///   steering (coasting at 20 m/s with steer 0.5 measured +0.44 m/s^2).
+/// * `--brake-to-zero` → (junto-fix M3) bit 16: held-wheel friction stops, never reverses.
+/// * `--no-traction-control` → bits 4 and 12 cleared.
+pub fn apply_physics_bits(flags: &mut u32) {
+    use universe::gpu::physics as ph;
+    if hole_physics() {
+        *flags |= ph::HOLE_PHYSICS_FLAG;
+    }
+    if honest_grip() {
+        *flags |= ph::HONEST_GRIP_FLAG | ph::POWER_CONSISTENT_STEERING_FLAG;
+    }
+    if brake_to_zero() {
+        *flags |= ph::COULOMB_REST_FLAG;
+    }
+    if no_traction_control() {
+        *flags &= !((1u32 << 4) | ph::BOUNDED_TCS_FLAG);
+    }
 }
 
 /// `RaceParams::honest` bits for this scenario (0 = historical path).
@@ -519,8 +573,15 @@ mod tests_c2 {
     fn engine_strain_only_with_both_pedals() {
         assert_eq!(engine_strain(5000.0, 0.0, 12000.0), 0.0, "throttle only");
         assert_eq!(engine_strain(0.0, 1.0, 12000.0), 0.0, "brake only");
-        assert_eq!(engine_strain(-300.0, 1.0, 12000.0), 0.0, "engine braking");
-        assert_eq!(engine_strain(5000.0, 0.05, 12000.0), 0.0, "pedal at the threshold");
+        // junto-fix M1: reverse gear (negative drive torque) strains like forward
+        assert_eq!(engine_strain(-5000.0, 0.3, 12000.0), engine_strain(5000.0, 0.3, 12000.0), "reverse");
+        assert_eq!(engine_strain(-2000.0, 1.0, 12000.0), 0.5, "reverse");
+        // junto-fix L1: continuous at low brake (no step at 0.05)
+        assert_eq!(engine_strain(5000.0, 0.05, 12000.0), (0.05f32 * 12000.0) * STRAIN_INV_REF_NM);
+        let lo = engine_strain(5000.0, 0.049, 12000.0);
+        let hi = engine_strain(5000.0, 0.051, 12000.0);
+        assert!(lo > 0.0 && (hi - lo) < 0.01, "{lo} {hi}: no step");
+        assert!(engine_strain(5000.0, 1e-6, 12000.0) < 1e-5, "goes to 0 with the pedal");
         assert_eq!(engine_strain(5000.0, 0.3, 12000.0), (0.3f32 * 12000.0) * STRAIN_INV_REF_NM);
         assert_eq!(engine_strain(2000.0, 1.0, 12000.0), 0.5);
         ENGINE_STRAIN.store(true, Ordering::Relaxed);
@@ -541,9 +602,9 @@ mod tests_c2 {
     #[test]
     fn wgsl_strain_matches_the_host_rule() {
         for f in [include_str!("../../gpu/race_body.wgsl"), include_str!("../../gpu/race_sense.wgsl")] {
-            assert!(f.contains("if (brake > 0.05 && drive > 0.0) { return nf(rmin(drive, nf(brake * bmax)) * 0.00025); }"));
+            assert!(f.contains("if (brake > 0.0 && drive != 0.0) { return nf(rmin(abs(drive), nf(brake * bmax)) * 0.00025); }"));
         }
-        assert_eq!(STRAIN_BRAKE_ON, 0.05);
+        assert_eq!(STRAIN_BRAKE_ON, 0.0);
         assert_eq!(STRAIN_INV_REF_NM, 0.00025);
         assert!(include_str!("../../gpu/race_body.wgsl").contains("o.dano = rmin(before + nf(s * nf(0.2 * p.dt)), 1.0);"));
         assert_eq!(STRAIN_DAMAGE_PER_S, 0.2);
@@ -598,5 +659,74 @@ mod tests_c2 {
             }
         }
         assert!(universe::world::scale_holes(Vec::new(), &wps, 5.0, 4.0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests_junto_fix {
+    use super::*;
+    use universe::gpu::physics as ph;
+
+    #[test]
+    fn physics_bits_follow_the_flags_and_leave_the_body_alone_when_off() {
+        // the flags are thread-local per scenario: this thread starts with all off
+        let body = 0xC07Fu32; // the race body's flags (49279)
+        let mut f = body;
+        apply_physics_bits(&mut f);
+        assert_eq!(f, body, "everything off = untouched");
+        HONEST_GRIP.store(true, Ordering::Relaxed);
+        BRAKE_TO_ZERO.store(true, Ordering::Relaxed);
+        let mut f = body;
+        apply_physics_bits(&mut f);
+        assert_eq!(f, body | ph::HONEST_GRIP_FLAG | ph::POWER_CONSISTENT_STEERING_FLAG | ph::COULOMB_REST_FLAG);
+        NO_TRACTION_CONTROL.store(true, Ordering::Relaxed);
+        let mut f = body | ph::BOUNDED_TCS_FLAG;
+        apply_physics_bits(&mut f);
+        assert_eq!(f & ((1 << 4) | ph::BOUNDED_TCS_FLAG), 0, "traction control off");
+        HONEST_GRIP.store(false, Ordering::Relaxed);
+        BRAKE_TO_ZERO.store(false, Ordering::Relaxed);
+        NO_TRACTION_CONTROL.store(false, Ordering::Relaxed);
+        assert_eq!(ph::POWER_CONSISTENT_STEERING_FLAG, 1 << 10);
+        assert_eq!(ph::COULOMB_REST_FLAG, 1 << 16);
+    }
+
+    #[test]
+    fn wgsl_carries_the_rest_rule_and_the_power_conjugate_frame() {
+        let c = include_str!("../../gpu/physics_c.wgsl");
+        assert!(c.contains("if (flag(c.config_flags, 16u) && c.brake_cmd > 0.0 && all(abs(m2.omegas) <= vec4<f32>(0.5))) {"));
+        assert!(c.contains("if (v_in * v_out < 0.0 || (abs(v_in) < 0.001 && c.mass * abs(v_out) <= hold_n * dt_safe)) {"));
+        assert!(c.contains("if (length(vec2<f32>(final_vel.x, final_vel.z)) < 0.05) {"));
+        let b = include_str!("../../gpu/physics_b.wgsl");
+        assert_eq!(b.matches("let chl = select(fll*cs - flal*ss, fll*cs + flal*ss, flag(c.config_flags,10u));").count(), 2);
+        // traction control is the bit the flag clears
+        let a = include_str!("../../gpu/physics_a.wgsl");
+        assert!(a.contains("if (flag(c.config_flags,4u) && c.drivetrain==1u) {"));
+    }
+
+    #[test]
+    fn applied_brake_torque_is_the_flag_value_when_given() {
+        assert_eq!(applied_brake_torque(4000.0), 4000.0);
+        BRAKE_TORQUE.store(12000.0, Ordering::Relaxed);
+        assert_eq!(applied_brake_torque(4000.0), 12000.0);
+        BRAKE_TORQUE.store(0.0, Ordering::Relaxed);
+    }
+
+    /// C-H1: on the narrow challenge seeds the review refused, every extra hole of
+    /// `--hole-density 2/3` keeps the axis clear (gauntlet rule) and density 1 is the seed.
+    #[test]
+    fn extra_holes_keep_the_axis_clear_on_narrow_challenge_tracks() {
+        for (seed, w) in [(5122000002u64, 12.0f32), (5142000003, 14.0), (5162000009, 16.0)] {
+            let wps = universe::world::track_waypoints_for_seed(seed);
+            let lc = w / 3.0;
+            let base = universe::world::track_holes_for_seed(seed, &wps, lc);
+            for x in [2.0f32, 3.0] {
+                let all = universe::world::scale_holes(base.clone(), &wps, lc, x);
+                assert!(all.len() > base.len(), "seed {seed} x {x}: no extra hole");
+                assert_eq!(all[..base.len()], base[..]);
+                for h in &all[base.len()..] {
+                    assert!(universe::world::hole_block_clear(&wps, *h, lc), "seed {seed} x {x} hole {h:?}");
+                }
+            }
+        }
     }
 }

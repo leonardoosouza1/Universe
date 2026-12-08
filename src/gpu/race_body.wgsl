@@ -373,7 +373,7 @@ fn race_life(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // #313 (host `honest_car::engine_strain`): engine torque held by the applied brakes / 4000 N m.
 fn engine_strain(drive: f32, brake: f32, bmax: f32) -> f32 {
-    if (brake > 0.05 && drive > 0.0) { return nf(rmin(drive, nf(brake * bmax)) * 0.00025); }
+    if (brake > 0.0 && drive != 0.0) { return nf(rmin(abs(drive), nf(brake * bmax)) * 0.00025); }
     return 0.0;
 }
 

@@ -145,6 +145,7 @@ pub fn vision_row(
     velocity: [f32; 2],
     gear: u32,
     bx: Option<[i32; 4]>,
+    slips: [f32; 4],
 ) -> [f32; universe::gpu::vision::VISION_STRIDE] {
     use universe::gpu::vision as v;
     let mut row = [0.0f32; v::VISION_STRIDE];
@@ -158,6 +159,9 @@ pub fn vision_row(
         1 => 0.5,
         _ => 0.0,
     };
+    // junto-fix --sense-wheel-slip / --sense-steer-limit (race_sense.wgsl, same operations)
+    row[v::WHEEL_SLIP_SLOT] = v::wheel_slip_value(slips);
+    row[v::STEER_LIMIT_SLOT] = v::steer_limit_deg(velocity[0], velocity[1]);
     row
 }
 
@@ -240,7 +244,7 @@ mod tests {
             let z = 20.0 + (i % 50) as f32 * 5.1;
             let pos = [150.0, z]; // on the mirror axis x = 50 * 3 m
             let fwd = [0.0f32, if i % 2 == 0 { 1.0 } else { -1.0 }];
-            let row = vision_row(&grid, size, 3.0, pos, fwd, [0.0, 3.0], 2, None);
+            let row = vision_row(&grid, size, 3.0, pos, fwd, [0.0, 3.0], 2, None, [0.0; 4]);
             for k in 0..v::N_RAYS {
                 let d = distance(&grid, size, 3.0, pos, v::ray_dir(fwd[0], fwd[1], k), v::ray_horizon(k), true);
                 assert_eq!(row[k].to_bits(), d.to_bits());
@@ -255,7 +259,7 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 2000);
-        let r = vision_row(&grid, size, 3.0, [150.0, 150.0], [0.0, 1.0], [0.0, -2.5], 0, None);
+        let r = vision_row(&grid, size, 3.0, [150.0, 150.0], [0.0, 1.0], [0.0, -2.5], 0, None, [0.0; 4]);
         assert_eq!(r[v::VLONG_SLOT], -2.5);
         assert_eq!(r[v::DIR_SLOT], 1.0);
     }
@@ -318,5 +322,46 @@ mod tests {
         assert!(
             (distance(&grid, 100, 3.0, [68.6, 120.0], [1.0, 0.0], 50.0, true) - 49.9).abs() < 1e-4
         );
+    }
+}
+
+#[cfg(test)]
+mod junto_fix_box_tests {
+    //! junto-fix O-M4 (review mutation M4): the box is inclusive on every edge, and a ray
+    //! stops at the box's first cell from either side.
+    use super::*;
+
+    #[test]
+    fn box_is_inclusive_on_all_edges() {
+        let b = Some([10, 20, 11, 21]);
+        for c in [[10, 20], [11, 20], [10, 21], [11, 21]] {
+            assert!(in_box(b, c), "{c:?}");
+        }
+        for c in [[9, 20], [12, 20], [10, 19], [10, 22]] {
+            assert!(!in_box(b, c), "{c:?}");
+        }
+        assert!(!in_box(None, [10, 20]));
+    }
+
+    #[test]
+    fn rays_stop_at_the_near_edge_of_the_box_from_both_sides() {
+        let size = 60usize;
+        let mut grid = vec![1u32; size * size];
+        for k in 0..size {
+            grid[k] = 2;
+            grid[(size - 1) * size + k] = 2;
+            grid[k * size] = 2;
+            grid[k * size + size - 1] = 2;
+        }
+        let b = Some([30, 29, 31, 30]); // x 30..=31 (metres 88.5..94.5), z 29..=30
+        // from the west, moving +x: box edge at x = 30*3 - 1.5 = 88.5 m
+        let (d, hit) = distance_box(&grid, size, 3.0, [60.0, 88.5], [1.0, 0.0], 80.0, true, b);
+        assert!(hit && (d - 28.5).abs() < 1e-3, "{d} {hit}");
+        // from the east, moving -x: box edge at x = 31*3 + 1.5 = 94.5 m
+        let (d, hit) = distance_box(&grid, size, 3.0, [120.0, 88.5], [-1.0, 0.0], 80.0, true, b);
+        assert!(hit && (d - 25.5).abs() < 1e-3, "{d} {hit}");
+        // from the north, moving -z, on the box's last column x = 31
+        let (d, hit) = distance_box(&grid, size, 3.0, [93.0, 150.0], [0.0, -1.0], 80.0, true, b);
+        assert!(hit && (d - 58.5).abs() < 1e-3, "{d} {hit}");
     }
 }

@@ -151,6 +151,13 @@ pub struct GpuCtx {
     pub vision_dump: Option<(std::io::BufWriter<std::fs::File>, usize)>,
     /// visao step B: per-car surprise obstacle box (`--obstacles`).
     pub obstacles: Option<crate::obstacles::Obstacles>,
+    /// junto-fix #317 `--idle-timeout`: one stuck clock per car of the current pass.
+    pub idle: Vec<crate::idle::IdleClock>,
+    pub idle_retired_total: u64,
+    /// junto-fix #317 T2: kind and track seed of the current evaluation pass, and the ticks
+    /// simulated by every pass (written to gputick.meta.json when T1/T2 are on).
+    pub pass_label: (&'static str, u64),
+    pub pass_ticks: Vec<serde_json::Value>,
     /// visao step B: host flag "the box set the front distance" of this tick (compare).
     obst_host_front: Vec<bool>,
     pub grid_size: u32,
@@ -878,6 +885,10 @@ impl GpuCtx {
             honest_cap_compared: 0,
             vision_dump: None,
             obstacles: None,
+            idle: Vec::new(),
+            idle_retired_total: 0,
+            pass_label: ("train", 0),
+            pass_ticks: Vec::new(),
             obst_host_front: Vec::new(),
             brain_skip: 1,
             brain_control_direct: false,
@@ -1510,18 +1521,39 @@ impl GpuCtx {
                         crate::batch::exit(1);
                     }
                 } else {
+                    use universe::gpu::vision as uv;
+                    let vfl = vision_flags();
+                    let rays = vfl & uv::FLAGS_RAYS != 0;
                     for i in 0..n {
-                        for k in 0..=DIR_SLOT {
+                        for k in 0..=uv::LAST_SLOT {
+                            // junto-fix: each slot only where its flag makes the GPU write it.
+                            let written = match k {
+                                0..=DIR_SLOT => rays,
+                                uv::WHEEL_SLIP_SLOT => vfl & uv::FLAG_WHEEL_SLIP != 0,
+                                uv::STEER_LIMIT_SLOT => vfl & uv::FLAG_STEER_LIMIT != 0,
+                                uv::IDLE_SLOT => vfl & uv::FLAG_IDLE != 0,
+                                _ => false,
+                            };
+                            if !written {
+                                continue;
+                            }
                             let fam = match k {
                                 0..=15 => "vision.fan",
                                 16..=18 => "vision.rear",
                                 19..=20 => "vision.side",
                                 21 => "vision.fan_centre",
                                 22 => "vision.v_long",
+                                uv::WHEEL_SLIP_SLOT => "vision.wheel_slip",
+                                uv::STEER_LIMIT_SLOT => "vision.steer_limit",
+                                uv::IDLE_SLOT => "vision.idle",
                                 _ => "vision.direction",
                             };
                             let mut g = f32::from_bits(vision_words[i * vs + k]);
-                            if k == 0 && shadow_inject_hits(self.shadow_tick, i, "fan") {
+                            if (k == 0 && shadow_inject_hits(self.shadow_tick, i, "fan"))
+                                || (k == uv::WHEEL_SLIP_SLOT && shadow_inject_hits(self.shadow_tick, i, "wheel_slip"))
+                                || (k == uv::STEER_LIMIT_SLOT && shadow_inject_hits(self.shadow_tick, i, "steer_limit"))
+                                || (k == uv::IDLE_SLOT && shadow_inject_hits(self.shadow_tick, i, "idle"))
+                            {
                                 g = f32::from_bits(g.to_bits() ^ 1); // positive control (test only)
                             }
                             self.sense_compare_add_at(fam, g, host[i * vs + k], i, k);
@@ -2205,6 +2237,30 @@ impl GpuCtx {
                 .is_ok();
         }
 
+        // junto-fix #317 `--idle-timeout`: the stuck clock (idle.rs), before anything reads
+        // this tick's life: a retired car enters the tick with life 0 on every path.
+        if crate::idle::idle_on() {
+            if tick_idx == 0 || self.idle.len() != n {
+                self.idle = vec![crate::idle::IdleClock::default(); n];
+            }
+            let total = f64::from(self.racing_line.total_len.max(1e-3));
+            let (min_m, window) = (crate::idle::min_progress_m(), crate::idle::window_ticks());
+            for i in 0..n {
+                if self.idle[i].retired {
+                    states[i].life_left = 0.0; // retired for the rest of the pass
+                    continue;
+                }
+                if !(states[i].life_left > 0.0) {
+                    continue;
+                }
+                let p = &states[i].phys;
+                let Some(s) = crate::idle::arc_of(&self.racing_line, p.pos[0], p.pos[2]) else { continue };
+                if self.idle[i].step(s, total, min_m, window) {
+                    states[i].life_left = 0.0;
+                    self.idle_retired_total += 1;
+                }
+            }
+        }
         // gputick S3: one submission + one readback when nothing on the host needs the
         // command between the brain and the physics (see `fused_tick_eligible`).
         // Subnormal guard (review L2): the GPU may flush f32 subnormals to zero while the
@@ -2791,14 +2847,14 @@ impl GpuCtx {
             assert!(Channel::VidaFrac.index() == 67, "prop[3] = vida_frac");
             assert!(Channel::RpmNorm.index() == 68, "prop[4] = rpm_r");
             assert!(Channel::Gear.index() == 69, "prop[5] = current_gear");
-            assert!(Channel::TireTemp.index() == 70, "prop[6] = tire_temp");
+            assert!(Channel::TireTempOrDamage.index() == 70, "prop[6] = tire_temp");
             assert!(Channel::TempMotor.index() == 71, "prop[7] = temp_motor");
             assert!(
                 Channel::RiscoCinetico.index() == 72,
                 "prop[8] = risco_cinetico"
             );
-            assert!(Channel::OnGrass.index() == 73, "prop[9] = on_grass");
-            assert!(Channel::SteerAbs.index() == 74, "prop[10] = |steer|");
+            assert!(Channel::OnGrassOrWheelSlip.index() == 73, "prop[9] = on_grass");
+            assert!(Channel::SteerAbsOrStrain.index() == 74, "prop[10] = |steer|");
             assert!(Channel::Estagnacao.index() == 75, "prop[11] = estagnado");
         };
         let t_prep_prop = prints_this_tick.then(std::time::Instant::now);
@@ -3118,7 +3174,7 @@ impl GpuCtx {
                 assert!(Channel::JoyTick.index() == 126, "ch126 = joy_tick");
                 assert!(Channel::JoyStreak.index() == 127, "ch127 = joy_streak");
                 assert!(
-                    Channel::Spinning.index() == 124,
+                    Channel::SpinningOrSteerLimit.index() == 124,
                     "ch124 = is_spinning (dor de rodopio)"
                 );
                 assert!(
@@ -3305,12 +3361,7 @@ impl GpuCtx {
                 if contact {
                     s.config_flags |= universe::gpu::physics::CONTACT_DIAGNOSTICS_FLAG;
                 }
-                if crate::honest_car::hole_physics() {
-                    s.config_flags |= universe::gpu::physics::HOLE_PHYSICS_FLAG;
-                }
-                if crate::honest_car::honest_grip() {
-                    s.config_flags |= universe::gpu::physics::HONEST_GRIP_FLAG;
-                }
+                crate::honest_car::apply_physics_bits(&mut s.config_flags);
                 fused_phys.push(s);
             }
             let off = |field: usize| (field / 4) as u32;
@@ -3602,12 +3653,21 @@ impl GpuCtx {
                         [p.vel[0], p.vel[2]],
                         p.current_gear,
                         sensed_box(&self.obstacles, i),
+                        [p.wheels[0][1], p.wheels[2][1], p.wheels[4][1], p.wheels[6][1]],
                     );
+                    let mut row = row;
+                    row[universe::gpu::vision::IDLE_SLOT] = idle_frac(&self.idle, i);
                     self.vision_host_rows.extend_from_slice(&row);
                 }
                 if !s5 {
                     self.vision.as_ref().unwrap().upload_rows(&self.vision_host_rows);
                 }
+            }
+            // junto-fix #317: the idle clock is a host value; on a tick whose rows the GPU
+            // sensor pass computes, its slot is uploaded alone (the pass never writes it).
+            if s5 && crate::idle::idle_on() {
+                let f: Vec<f32> = (0..n).map(|i| idle_frac(&self.idle, i)).collect();
+                self.vision.as_ref().unwrap().upload_slot(universe::gpu::vision::IDLE_SLOT, &f);
             }
         }
         if let Some((w, every)) = self.vision_dump.as_mut() {
@@ -3627,6 +3687,7 @@ impl GpuCtx {
                         [p.vel[0], p.vel[2]],
                         p.current_gear,
                         sensed_box(&self.obstacles, i),
+                        [p.wheels[0][1], p.wheels[2][1], p.wheels[4][1], p.wheels[6][1]],
                     );
                     let mut line = format!(
                         "{tick_idx},{i},{},{:.3},{:.3},{:.4},{},{},{:.3}",
@@ -5194,14 +5255,9 @@ impl GpuCtx {
                 state.config_flags |= universe::gpu::physics::CONTACT_DIAGNOSTICS_FLAG;
             }
         }
-        if crate::honest_car::hole_physics() && self.organism.is_none() {
+        if self.organism.is_none() {
             for state in &mut phys_states {
-                state.config_flags |= universe::gpu::physics::HOLE_PHYSICS_FLAG;
-            }
-        }
-        if crate::honest_car::honest_grip() && self.organism.is_none() {
-            for state in &mut phys_states {
-                state.config_flags |= universe::gpu::physics::HONEST_GRIP_FLAG;
+                crate::honest_car::apply_physics_bits(&mut state.config_flags);
             }
         }
         let obst_cmds: Vec<[f32; 3]> = if self.obstacles.is_some() {
@@ -6019,10 +6075,12 @@ fn slot_family(slot: usize) -> &'static str {
         23 => "prop.life",
         24 => "prop.rpm",
         25 => "prop.gear",
+        26 if crate::honest_car::engine_strain_on() => "prop.damage",
         26 => "prop.tyre_temp",
         27 => "prop.engine_temp",
         28 => "prop.curve_risk",
         29 => "prop.grass",
+        30 if crate::honest_car::engine_strain_on() => "prop.strain",
         30 => "prop.steer",
         31 => "prop.stagnation",
         32..=48 => "extra",
@@ -6049,4 +6107,9 @@ pub(crate) fn host_yaw_step(fwd: &mut [f32; 3], lat: &mut [f32; 3], theta: f32) 
     fwd[2] /= fn_;
     lat[0] /= ln_;
     lat[2] /= ln_;
+}
+
+/// junto-fix #317: fraction of the idle window used by car `i` (0 without the clock).
+fn idle_frac(clocks: &[crate::idle::IdleClock], i: usize) -> f32 {
+    clocks.get(i).map_or(0.0, |c| c.fraction(crate::idle::window_ticks()))
 }

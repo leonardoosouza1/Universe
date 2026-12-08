@@ -198,7 +198,7 @@ fn rmin(a: f32, b: f32) -> f32 {
 }
 // #313 (host `honest_car::engine_strain`, race_body.wgsl): engine torque held by the brakes / 4000 N m.
 fn engine_strain(drive: f32, brake: f32, bmax: f32) -> f32 {
-    if (brake > 0.05 && drive > 0.0) { return nf(rmin(drive, nf(brake * bmax)) * 0.00025); }
+    if (brake > 0.0 && drive != 0.0) { return nf(rmin(abs(drive), nf(brake * bmax)) * 0.00025); }
     return 0.0;
 }
 fn rclamp(x: f32, lo: f32, hi: f32) -> f32 {
@@ -540,6 +540,23 @@ fn sense_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         vision[vb + 22u] = nf(nf(vx * fx) + nf(vz * fz));
         let g = phys[i * p.phys_stride_words + p.off_gear];
         vision[vb + 23u] = select(select(0.0, 0.5, g == 1u), 1.0, g == 0u);
+    }
+    // junto-fix --sense-wheel-slip / --sense-steer-limit (host `wall_probes::vision_row`,
+    // `vision::wheel_slip_value` / `steer_limit_deg`, same operations).
+    if ((p.vision_flags & 8u) != 0u) {
+        let vb = i * VISION_STRIDE;
+        let w = p.off_wheels;
+        vision[vb + 24u] = rmax(rmax(abs(ph(i, w + 1u)), abs(ph(i, w + 9u))),
+            rmax(abs(ph(i, w + 17u)), abs(ph(i, w + 25u))));
+    }
+    if ((p.vision_flags & 16u) != 0u) {
+        let vb = i * VISION_STRIDE;
+        let vx = ph(i, p.off_vel);
+        let vz = ph(i, p.off_vel + 2u);
+        let vs = sq(nf(vx * vx) + nf(vz * vz));
+        var msd = 35.0;
+        if (vs >= 15.0) { msd = rmax(35.0 - nf(nf(vs - 15.0) * 0.4), 12.0); }
+        vision[vb + 25u] = msd;
     }
     sense_out[i] = SenseOut(dist_l, dist_r, dist_f,
         grass | select(0u, 2u, numeric_edge) | select(0u, 4u, box_front));

@@ -2103,12 +2103,82 @@ pub fn scale_holes(base: Vec<Vec2>, waypoints: &[Vec2], largura_cells: f32, dens
         if out.len() >= n {
             break;
         }
-        let h = hole_position(waypoints, i, largura_cells);
+        // junto-fix C-H1: an extra hole keeps a drivable lane (the gauntlet's clearance
+        // rule); a turn with no clear site is skipped.
+        let Some(h) = clear_hole_position(waypoints, i, largura_cells) else {
+            continue;
+        };
         if out.iter().all(|o| o.distance(h) >= MIN_GAP_CELLS) {
             out.push(h);
         }
     }
     out
+}
+
+/// junto-fix C-H1: the gauntlet's axis clearance (`challenge_gauntlet_holes.rs`
+/// `AXIS_CLEAR_M`): every cell of the 2x2 hole block has its centre at least this far
+/// from the centre line, so the block's edge stays >= 1 m off the axis whatever the road's
+/// orientation and the other side of the road stays free.
+pub const EXTRA_HOLE_AXIS_CLEAR_M: f32 = 1.5 * std::f32::consts::SQRT_2 + 1.0;
+
+/// Distance (cells) from `q` to the whole centre line (every segment, so a block also
+/// stays off another part of the lap that passes nearby).
+fn axis_dist_cells(waypoints: &[Vec2], q: Vec2) -> f32 {
+    waypoints
+        .windows(2)
+        .map(|w| dist_to_segment(q, w[0], w[1]))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// The hole block anchored at `a` (cells `round(a) + {0,1}^2`, as the world overlays it)
+/// is clear of the axis by `EXTRA_HOLE_AXIS_CLEAR_M` and has at least one cell on the road.
+pub fn hole_block_clear(waypoints: &[Vec2], a: Vec2, largura_cells: f32) -> bool {
+    let cell = crate::pista_gen::CELULA;
+    let half_m = 0.5 * largura_cells * cell;
+    let (hx, hy) = (a.x.round(), a.y.round());
+    let mut on_road = 0;
+    for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let d = axis_dist_cells(waypoints, Vec2::new(hx + dx, hy + dy)) * cell;
+        if d < EXTRA_HOLE_AXIS_CLEAR_M {
+            return false;
+        }
+        if d < half_m {
+            on_road += 1;
+        }
+    }
+    on_road >= 1
+}
+
+/// junto-fix C-H1: the apex site of `hole_position` when it is clear; else the block is
+/// pushed out on the same side (offsets `AXIS_CLEAR + 1 + 0.5 k` m, at most half width + 3
+/// m, the gauntlet's search); `None` when no offset is clear.
+fn clear_hole_position(waypoints: &[Vec2], i: usize, largura_cells: f32) -> Option<Vec2> {
+    let h = hole_position(waypoints, i, largura_cells);
+    if hole_block_clear(waypoints, h, largura_cells) {
+        return Some(h);
+    }
+    let cell = crate::pista_gen::CELULA;
+    let prev = waypoints[i.saturating_sub(1)];
+    let cur = waypoints[i];
+    let next = waypoints[(i + 1).min(waypoints.len() - 1)];
+    let dir_in = (cur - prev).normalize_or_zero();
+    let dir_out = (next - cur).normalize_or_zero();
+    let normal = Vec2::new(-dir_in.y, dir_in.x);
+    let lado = if dir_in.perp_dot(dir_out) > 0.0 { 1.0 } else { -1.0 };
+    let on_axis = prev + (cur - prev) * 0.7;
+    let half_m = 0.5 * largura_cells * cell;
+    for k in 0..8 {
+        let off_m = EXTRA_HOLE_AXIS_CLEAR_M + 1.0 + 0.5 * k as f32;
+        if off_m > half_m + 3.0 {
+            break;
+        }
+        let c = on_axis + normal * lado * (off_m / cell); // block centre, cells
+        let anchor = Vec2::new((c.x - 0.5).round(), (c.y - 0.5).round());
+        if hole_block_clear(waypoints, anchor, largura_cells) {
+            return Some(anchor);
+        }
+    }
+    None
 }
 
 pub fn track_start_for_seed(seed: u64) -> Vec2 {
