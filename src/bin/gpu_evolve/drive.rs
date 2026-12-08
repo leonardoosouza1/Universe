@@ -276,3 +276,26 @@ mod tests {
         assert_eq!(forward_gear(6), 5);
     }
 }
+
+/// junto-fix K4 (review 2): the speed forward re-engage uses: 0 when the car rolls backward
+/// (vel·fwd < 0; it would otherwise pick a high forward gear), else `speed` (race_action.wgsl
+/// `engage_speed`, same operations).
+pub fn engage_speed(vel: [f32; 3], fwd: [f32; 3], speed: f32) -> f32 {
+    let vl = vel[0] * fwd[0] + vel[2] * fwd[2];
+    if vl < 0.0 { 0.0 } else { speed }
+}
+
+#[cfg(test)]
+mod k4_tests {
+    use super::*;
+
+    #[test]
+    fn k4_rolling_backward_re_engages_first() {
+        // 15 m/s backward: 1st (internal 2), not 4th
+        let v = engage_speed([0.0, 0.0, -15.0], [0.0, 0.0, 1.0], 15.0);
+        assert_eq!(engage_gear(v, 6), 2);
+        // the same speed forward keeps the F3 rule
+        let v = engage_speed([0.0, 0.0, 15.0], [0.0, 0.0, 1.0], 15.0);
+        assert_eq!(engage_gear(v, 6), 4);
+    }
+}

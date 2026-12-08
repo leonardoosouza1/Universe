@@ -210,6 +210,10 @@ pub struct DrivingDiagnostics {
     slow_captured: std::cell::Cell<bool>,
     /// Layers of the modular state copied into this sample: `(kind, width, offset)`.
     modular_captured: std::cell::RefCell<Option<Vec<(&'static str, usize, usize)>>>,
+    /// junto-fix H3 (dynamic holes): (layout id, cells to report once). Every sample carries
+    /// `hole_layout_id`; the first sample after a pass start or a redraw also carries
+    /// `hole_layout_cells` (the full hole cell list `[[x, z], ...]`, grid cells of `cell_size` m).
+    pub hole_layout: Option<(u64, Option<Vec<[i32; 2]>>)>,
 }
 
 impl DrivingDiagnostics {
@@ -357,6 +361,7 @@ impl DrivingDiagnostics {
             service_events: Vec::new(),
             slow_captured: std::cell::Cell::new(false),
             modular_captured: std::cell::RefCell::new(None),
+            hole_layout: None,
         })
     }
 
@@ -746,6 +751,12 @@ impl DrivingDiagnostics {
         );
         if let (Some(modular), Some(sample)) = (modular, self.pending.as_mut()) {
             sample["modular"] = modular;
+        }
+        if let (Some((id, cells)), Some(sample)) = (self.hole_layout.as_mut(), self.pending.as_mut()) {
+            sample["hole_layout_id"] = json!(*id);
+            if let Some(c) = cells.take() {
+                sample["hole_layout_cells"] = json!(c);
+            }
         }
         drop(bytes);
         self.staging.unmap();

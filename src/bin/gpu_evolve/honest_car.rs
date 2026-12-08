@@ -187,6 +187,7 @@ pub fn any_on() -> bool {
         || no_traction_control()
         || implicit_wheels()
         || heat_by_load()
+        || engine_brake_continuous()
         || ENGINE_TORQUE_SCALE_SET.load(Ordering::Relaxed)
 }
 
@@ -201,6 +202,12 @@ pub fn engine_torque_scale() -> f32 {
 pub static HEAT_BY_LOAD: crate::tl::TlBool = crate::tl::TlBool::new(false);
 pub fn heat_by_load() -> bool {
     HEAT_BY_LOAD.load(Ordering::Relaxed)
+}
+/// junto-fix K3 `--engine-brake-continuous` (LEAD SUGGESTION, off; not in templates): engine braking
+/// continuous in the throttle and scaled with the engine (physics bit 19, physics_a.wgsl).
+pub static ENGINE_BRAKE_CONTINUOUS: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub fn engine_brake_continuous() -> bool {
+    ENGINE_BRAKE_CONTINUOUS.load(Ordering::Relaxed)
 }
 
 /// junto-fix F4 `--implicit-wheels` (in `--honest-car`): physics bits 11 and 12. Root cause of the
@@ -265,6 +272,9 @@ pub fn apply_physics_bits(flags: &mut u32) {
     }
     if heat_by_load() {
         *flags |= ph::HEAT_BY_LOAD_FLAG;
+    }
+    if engine_brake_continuous() {
+        *flags |= ph::ENGINE_BRAKE_CONTINUOUS_FLAG;
     }
 }
 

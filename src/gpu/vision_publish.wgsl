@@ -75,4 +75,8 @@ fn vision_publish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((p.flags & 32u) != 0u) {
         set_channel(i, 75u, clamp(i32(floor(vision[b + 26u] * 127.0)), 0, 127));
     }
+    // junto-fix H2 --no-progress-timeout: fraction of the no-progress window used, ch127.
+    if ((p.flags & 128u) != 0u) {
+        set_channel(i, 127u, clamp(i32(floor(vision[b + 27u] * 127.0)), 0, 127));
+    }
 }

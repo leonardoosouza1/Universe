@@ -715,7 +715,7 @@ pub fn shadow_sense_every() -> usize {
     SHADOW_SENSE_EVERY.load(Ordering::Relaxed).max(1) as usize
 }
 /// Quantities `--shadow-inject` accepts (the first five map onto their shadow names).
-pub const SHADOW_INJECT_NAMES: [&str; 31] = [
+pub const SHADOW_INJECT_NAMES: [&str; 33] = [
     "life", "fuel", "laps", "impact", "checkpoint", "odometer_step", "odometer_total",
     "center_prog", "wp_near", "joy_tick", "joy_streak", "yaw", "sensor",
     // visao: first fan distance of the car (vision rows) / manual reverse gear decision
@@ -738,6 +738,10 @@ pub const SHADOW_INJECT_NAMES: [&str; 31] = [
     "rbt", "road_gear",
     // junto-fix G2: GPU grid vs host grid after a hole relayout
     "hole_layout",
+    // junto-fix H2: the no-progress clock slot (vision slot 27 / ch127)
+    "no_progress",
+    // junto-fix K2 (review 2 N4): the engine torque the GPU physics holds vs one birth scaling
+    "torque_scale",
 ];
 /// gputick S6c (test only, batch only): `--test-panic-tick T` panics at the start of tick T
 /// (proves a failing scenario does not hang the others). -1 = off.
@@ -769,6 +773,7 @@ pub fn vision_flags() -> u32 {
         | (crate::honest_car::sense_steer_limit() as u32) * universe::gpu::vision::FLAG_STEER_LIMIT
         | (crate::idle::idle_on() as u32) * universe::gpu::vision::FLAG_IDLE
         | (crate::drive::reverse_by_throttle() as u32) * universe::gpu::vision::FLAG_RBT
+        | (crate::idle::noprog_on() as u32) * universe::gpu::vision::FLAG_NOPROG
 }
 /// visao A2: `--reverse-shift-time S` (default 0.3 s): a change of direction passes
 /// through neutral (gear 1, no drive torque) for this long. Per scenario (thread-local).
@@ -879,5 +884,19 @@ mod visao_tests {
             }
         }
         assert!(changes <= (2000.0 * DT / 0.3) as i32 + 1, "changes {changes}");
+    }
+}
+
+/// junto-fix H1 (owner: "treinar em pista diferentes"): without `--width`, gauntlet/challenge
+/// seeds of DIFFERENT widths in one run each use the width encoded in their seed (world, holes,
+/// gate, sensors, fitness half width, records). Off when `--width` is given or all seeds agree
+/// (then the single width is used exactly as before).
+pub static PER_TRACK_WIDTH: crate::tl::TlBool = crate::tl::TlBool::new(false);
+/// Width of `seed`'s track: its band width under `PER_TRACK_WIDTH`, else `default`.
+pub fn width_for(seed: u64, default: f32) -> f32 {
+    if PER_TRACK_WIDTH.load(Ordering::Relaxed) {
+        universe::challenge_track::band_width_m(seed).map_or(default, |w| w as f32)
+    } else {
+        default
     }
 }

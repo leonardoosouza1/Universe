@@ -177,3 +177,27 @@ pub fn apply_research_control(
         }
     }
 }
+
+/// junto-fix K2 (review 2 mutation N4 survived every test): `--engine-torque-scale X` is applied
+/// exactly ONCE, at birth, fixed or evolved body. The runtime counterpart is the shadow family
+/// `torque_scale` (GPU-held torque after the warm-up tick vs one birth scaling).
+#[cfg(test)]
+mod torque_scale_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn k2_engine_torque_scale_is_applied_exactly_once() {
+        let genome = Genome::random(7);
+        for evolved in [false, true] {
+            crate::honest_car::ENGINE_TORQUE_SCALE_SET.store(false, Ordering::Relaxed);
+            let base = at_birth(&genome, evolved, [0.0; 3], [1.0, 0.0, 0.0]).max_torque;
+            crate::honest_car::ENGINE_TORQUE_SCALE.store(0.4, Ordering::Relaxed);
+            crate::honest_car::ENGINE_TORQUE_SCALE_SET.store(true, Ordering::Relaxed);
+            let scaled = at_birth(&genome, evolved, [0.0; 3], [1.0, 0.0, 0.0]).max_torque;
+            crate::honest_car::ENGINE_TORQUE_SCALE_SET.store(false, Ordering::Relaxed);
+            assert!(base > 0.0);
+            assert_eq!(scaled.to_bits(), (base * 0.4).to_bits(), "evolved={evolved}: {scaled} vs {base} x 0.4");
+        }
+    }
+}

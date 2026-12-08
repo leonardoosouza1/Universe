@@ -61,6 +61,12 @@ pub struct RaceParams {
     pub step_thr: f32,
     pub step_steer: f32,
     pub step_brake: f32,
+    /// junto-fix K4: word offsets of `vel` and `fwd` in the physics state (re-engage reads the
+    /// sign of vel·fwd: a car rolling backward re-engages 1st).
+    pub off_vel: u32,
+    pub off_fwd: u32,
+    pub _pad_k4a: u32,
+    pub _pad_k4b: u32,
 }
 
 /// `RaceParams::honest` bits.

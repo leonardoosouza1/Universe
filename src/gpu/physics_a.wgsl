@@ -324,8 +324,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (speed>0.05) { forces += -nor0(c.vel)*(0.015*total_load_rr); }
 
     let fwd_vel = dot(c.vel, fwd);
-    if (is_stalled==0u && c.throttle<0.05 && abs(fwd_vel)>1.0) {
+    if (is_stalled==0u && c.throttle<0.05 && abs(fwd_vel)>1.0 && !flag(c.config_flags, 19u)) {
         let eb  = tra*80.0;
+        let meb = abs(fwd_vel)*c.mass/dt_safe;
+        forces += -fwd*sign(fwd_vel)*min(eb,meb);
+    }
+    // junto-fix K3 --engine-brake-continuous (bit 19, opt-in): pumping loss of a throttled
+    // engine, continuous in the pedal (full at a closed throttle, zero wide open) and scaled
+    // with the engine like the drive (max_torque / 620 N·m: x0.4 under --engine-torque-scale
+    // 0.4), instead of the full step below 5 % throttle.
+    if (is_stalled==0u && abs(fwd_vel)>1.0 && flag(c.config_flags, 19u)) {
+        let eb  = tra*80.0*(c.max_torque/620.0)*clamp(1.0-c.throttle, 0.0, 1.0);
         let meb = abs(fwd_vel)*c.mass/dt_safe;
         forces += -fwd*sign(fwd_vel)*min(eb,meb);
     }

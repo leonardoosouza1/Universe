@@ -56,6 +56,10 @@ struct RaceParams {
     step_thr: f32,           // max throttle travel per tick (4.0 = no limit)
     step_steer: f32,
     step_brake: f32,
+    off_vel: u32,            // junto-fix K4: physics-state word offsets of vel and fwd
+    off_fwd: u32,
+    _pad_k4a: u32,
+    _pad_k4b: u32,
 }
 
 // Host → GPU, one per being (20 words).
@@ -141,6 +145,13 @@ fn road_engage(v: f32, teto: u32) -> u32 {
         if (g < teto && g <= 5u && v >= road_up(g)) { g = g + 1u; }
     }
     return g;
+}
+// junto-fix K4: the speed re-engage uses: 0 when the car rolls backward (vel·fwd < 0), else |v|
+// (host `drive::engage_speed`, same operations).
+fn engage_speed(pb: u32, speed: f32) -> f32 {
+    let vl = nf(bitcast<f32>(phys_in[pb + p.off_vel]) * bitcast<f32>(phys_in[pb + p.off_fwd]))
+        + nf(bitcast<f32>(phys_in[pb + p.off_vel + 2u]) * bitcast<f32>(phys_in[pb + p.off_fwd + 2u]));
+    return select(speed, 0.0, vl < 0.0);
 }
 fn road_down(g: u32) -> f32 {
     switch g { case 3u: {return 5.85;} case 4u: {return 9.34;} case 5u: {return 12.775;} default: {return 20.58;} }
@@ -487,7 +498,7 @@ fn race_action(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // junto-fix F3: forward (re)engaged from neutral or reverse takes the gear of the speed.
         if ((p.honest & HONEST_ROAD_GEARBOX) != 0u && gear == 2u && gear_in <= 1u) {
-            gear = road_engage(r.speed, p.gear_ceiling);
+            gear = road_engage(engage_speed(pb, r.speed), p.gear_ceiling);
         }
         // ── D4 hidden damage ──
         if (p.damage_scale > 0.0 && life_pos && (p.honest & HONEST_NO_DAMAGE) == 0u) {

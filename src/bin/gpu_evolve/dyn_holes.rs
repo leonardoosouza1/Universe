@@ -13,7 +13,7 @@
 //! `--obstacles` shows what that costs. Instead the scenario's layout changes when the LEADER
 //! (best progress of the live cars) completes a lap (`--holes-per-lap`) or passes a multiple of
 //! D metres (`--holes-redraw-every-m D`). A car never sees a hole appear (or disappear) close
-//! to it: every cell within `PROTECT_BEHIND_M` behind to `PROTECT_AHEAD_M` ahead of ANY live car,
+//! to it: every cell within `PROTECT_BEHIND_M` behind to `PROTECT_AHEAD_M` ahead (along its travel direction, K4) of ANY live car,
 //! measured along the track, keeps its state at the switch. Layout k of a pass is a new draw of
 //! the same gauntlet rule, deterministic from (run seed, track seed, k); layout 0 is the
 //! world's own, restored at the start of every pass. Only gauntlet-band tracks (they carry
@@ -32,9 +32,22 @@ pub fn on() -> bool {
     PER_LAP.load(Ordering::Relaxed) || EVERY_M.load(Ordering::Relaxed) > 0.0
 }
 
-/// Cells this far behind / ahead of a live car (along the track) keep their state at a switch.
+/// Cells this far behind / ahead of a live car, along its TRAVEL direction on the track, keep
+/// their state at a switch (junto-fix K4: a car moving backward gets the 40 m on its rear side).
 pub const PROTECT_BEHIND_M: f32 = 10.0;
 pub const PROTECT_AHEAD_M: f32 = 40.0;
+/// K4: how far ahead in time (s) the velocity is followed to tell the travel direction.
+const DIRECTION_PROBE_S: f32 = 0.25;
+
+/// K4: -1 when the car at (x, z) with velocity (vx, vz) moves backward along the track, else +1
+/// (a stopped car counts as forward, the previous rule).
+pub fn travel_sign(world: &VoxelWorld, x: f32, z: f32, vx: f32, vz: f32) -> f32 {
+    let lap = world.lap_distance.max(1.0);
+    let s0 = world.get_track_progress(x, z);
+    let s1 = world.get_track_progress(x + vx * DIRECTION_PROBE_S, z + vz * DIRECTION_PROBE_S);
+    let d = (s1 - s0 + lap * 0.5).rem_euclid(lap) - lap * 0.5;
+    if d < 0.0 { -1.0 } else { 1.0 }
+}
 
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -117,7 +130,7 @@ impl DynHoles {
     /// One tick of a pass: switch to the layout the leader asks for. `cars` = (alive, x, z).
     /// Returns true when the grid changed.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, world: &mut VoxelWorld, leader_m: f64, cars: &[(bool, f32, f32)], tick: usize, generation: u64, kind: &str, track_seed: u64, width_m: f32, density: f32) -> bool {
+    pub fn step(&mut self, world: &mut VoxelWorld, leader_m: f64, cars: &[(bool, f32, f32, f32, f32)], tick: usize, generation: u64, kind: &str, track_seed: u64, width_m: f32, density: f32) -> bool {
         let k = wanted(leader_m, world.lap_distance as f64);
         if k <= self.layout {
             return false;
@@ -126,7 +139,11 @@ impl DynHoles {
         let wps: Vec<Vec2> = world.waypoints_world.iter().map(|p| *p / cell).collect();
         let anchors = draw(self.run_seed, track_seed, k, &wps, width_m, density);
         let lap = world.lap_distance.max(1.0);
-        let arcs: Vec<f32> = cars.iter().filter(|c| c.0).map(|c| world.get_track_progress(c.1, c.2)).collect();
+        let arcs: Vec<(f32, f32)> = cars
+            .iter()
+            .filter(|c| c.0)
+            .map(|c| (world.get_track_progress(c.1, c.2), travel_sign(world, c.1, c.2, c.3, c.4)))
+            .collect();
         // every cell the switch could touch: current holes and the new blocks
         let mut cand: HashSet<[i32; 2]> = self.cur.clone();
         for a in &anchors {
@@ -139,8 +156,9 @@ impl DynHoles {
             .into_iter()
             .filter(|c| {
                 let s = world.get_track_progress(c[0] as f32 * cell, c[1] as f32 * cell);
-                arcs.iter().any(|si| {
-                    let d = (s - si).rem_euclid(lap);
+                arcs.iter().any(|&(si, sign)| {
+                    // distance along the car's travel direction
+                    let d = (sign * (s - si)).rem_euclid(lap);
                     d <= PROTECT_AHEAD_M || d >= lap - PROTECT_BEHIND_M
                 })
             })
@@ -254,7 +272,7 @@ mod tests {
         let orig = w.hole_cells();
         assert!(!d.begin_pass(&mut w, seed, 0, "train"));
         // a live car at the start; snapshot the cells within its protected zone
-        let car = (true, w.start_pos.x, w.start_pos.z);
+        let car = (true, w.start_pos.x, w.start_pos.z, 0.0, 0.0);
         let s0 = w.get_track_progress(car.1, car.2);
         let lap = w.lap_distance;
         let zone = |w: &VoxelWorld| -> Vec<usize> {
@@ -279,5 +297,141 @@ mod tests {
         assert_eq!(w.hole_cells(), orig, "pass start restores layout 0");
         EVERY_M.store(0.0, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// review-fix (reviewer's own test, taken into the tree by junto-fix K2; review 2 item 7): several live cars spread over the lap,
+/// placed where holes are dense; at every switch no cell in [-10 m, +40 m] of ANY live car changes,
+/// and dead cars give no protection.
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn review_every_live_car_is_protected_at_every_switch() {
+        for seed in [6165030101u64, 6125030102, 6105030103] {
+            let width = match seed / 10_000_000 % 100 { 16 => 16.0, 12 => 12.0, _ => 10.0 };
+            let mut w = {
+                let _q = universe::world::silence_map_diag();
+                VoxelWorld::new(seed, width)
+            };
+            let dir = std::env::temp_dir().join(format!("dyn-holes-review-{}-{seed}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut d = DynHoles::new(dir.join("d.jsonl").to_str().unwrap(), 3);
+            EVERY_M.store(50.0, Ordering::Relaxed);
+            d.begin_pass(&mut w, seed, 0, "train");
+            let lap = w.lap_distance;
+            // cars right in front of existing holes: for each hole cell, a car 20 m before it
+            let holes = w.hole_cells();
+            assert!(!holes.is_empty());
+            let wp = w.waypoints_world.clone();
+            let arcs = w.waypoint_arcs.clone();
+            let pos_at = |s: f32| -> (f32, f32) {
+                let s = s.rem_euclid(lap);
+                let j = arcs.partition_point(|a| *a <= s).clamp(1, wp.len() - 1) - 1;
+                let t = ((s - arcs[j]) / (arcs[j + 1] - arcs[j]).max(1e-6)).clamp(0.0, 1.0);
+                let p = wp[j] + (wp[j + 1] - wp[j]) * t;
+                (p.x, p.y)
+            };
+            let mut total_checked = 0usize;
+            for k in 1..12u64 {
+                let mut cars = Vec::new();
+                for (n, h) in holes.iter().enumerate().skip(k as usize).step_by(7).take(6) {
+                    let s = w.get_track_progress(h[0] as f32 * w.cell_size, h[1] as f32 * w.cell_size);
+                    let (x, z) = pos_at(s - 5.0 - (n % 30) as f32);
+                    cars.push((true, x, z, 0.0, 0.0));
+                }
+                cars.push((false, pos_at(400.0).0, pos_at(400.0).1, 0.0, 0.0)); // a dead car: no protection
+                let car_s: Vec<f32> = cars.iter().filter(|c| c.0).map(|c| w.get_track_progress(c.1, c.2)).collect();
+                let snapshot: Vec<(usize, universe::world::VoxelType)> = (0..w.grid.len())
+                    .filter(|&i| {
+                        let (x, z) = ((i % w.size) as f32 * w.cell_size, (i / w.size) as f32 * w.cell_size);
+                        let s = w.get_track_progress(x, z);
+                        car_s.iter().any(|si| {
+                            let dd = (s - si).rem_euclid(lap);
+                            dd <= PROTECT_AHEAD_M || dd >= lap - PROTECT_BEHIND_M
+                        }) && matches!(w.grid[i], universe::world::VoxelType::Hole | universe::world::VoxelType::Road)
+                    })
+                    .map(|i| (i, w.grid[i]))
+                    .collect();
+                let switched = d.step(&mut w, 50.0 * k as f64 + 1.0, &cars, k as usize, 0, "train", seed, width, 2.0);
+                assert!(switched, "seed {seed} layout {k}: no switch");
+                for (i, v) in &snapshot {
+                    assert_eq!(w.grid[*i], *v, "seed {seed} layout {k}: protected cell {i} changed");
+                }
+                total_checked += snapshot.iter().filter(|(_, v)| *v == universe::world::VoxelType::Hole).count();
+            }
+            assert!(total_checked > 20, "seed {seed}: protection checked on only {total_checked} hole cells");
+            EVERY_M.store(0.0, Ordering::Relaxed);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// junto-fix K4: a car moving BACKWARD along the track is protected 40 m on its rear side (its
+/// travel direction) and 10 m on its front side. Cars are placed 20 m past holes, reversing
+/// toward them at 5 m/s; the old rule (40 m ahead of the nose only) leaves those holes free to
+/// change.
+#[cfg(test)]
+mod k4_tests {
+    use super::*;
+
+    #[test]
+    fn k4_a_reversing_car_is_protected_in_its_travel_direction() {
+        let mut total_checked = 0usize;
+        for seed in [6165030101u64, 6125030102, 6105030103] {
+            let width = match seed / 10_000_000 % 100 { 16 => 16.0, 12 => 12.0, _ => 10.0 };
+            let mut w = {
+                let _q = universe::world::silence_map_diag();
+                VoxelWorld::new(seed, width)
+            };
+            let dir = std::env::temp_dir().join(format!("dyn-holes-k4-{}-{seed}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut d = DynHoles::new(dir.join("d.jsonl").to_str().unwrap(), 5);
+            EVERY_M.store(50.0, Ordering::Relaxed);
+            d.begin_pass(&mut w, seed, 0, "train");
+            let lap = w.lap_distance;
+            let holes = w.hole_cells();
+            let wp = w.waypoints_world.clone();
+            let arcs = w.waypoint_arcs.clone();
+            let pos_at = |s: f32| -> Vec2 {
+                let s = s.rem_euclid(lap);
+                let j = arcs.partition_point(|a| *a <= s).clamp(1, wp.len() - 1) - 1;
+                let t = ((s - arcs[j]) / (arcs[j + 1] - arcs[j]).max(1e-6)).clamp(0.0, 1.0);
+                wp[j] + (wp[j + 1] - wp[j]) * t
+            };
+            for k in 1..12u64 {
+                let mut cars = Vec::new();
+                for h in holes.iter().skip(k as usize).step_by(7).take(6) {
+                    let s = w.get_track_progress(h[0] as f32 * w.cell_size, h[1] as f32 * w.cell_size) + 20.0;
+                    let p = pos_at(s);
+                    let back = (pos_at(s - 1.0) - p).normalize_or_zero() * 5.0;
+                    cars.push((true, p.x, p.y, back.x, back.y));
+                }
+                let car_s: Vec<f32> = cars.iter().map(|c| w.get_track_progress(c.1, c.2)).collect();
+                for (c, si) in cars.iter().zip(&car_s) {
+                    assert_eq!(travel_sign(&w, c.1, c.2, c.3, c.4), -1.0, "seed {seed}: car at {si} not seen reversing");
+                }
+                let snapshot: Vec<(usize, universe::world::VoxelType)> = (0..w.grid.len())
+                    .filter(|&i| {
+                        let (x, z) = ((i % w.size) as f32 * w.cell_size, (i / w.size) as f32 * w.cell_size);
+                        let s = w.get_track_progress(x, z);
+                        car_s.iter().any(|si| {
+                            let behind = (si - s).rem_euclid(lap); // metres behind the car = ahead in travel
+                            (15.0..=PROTECT_AHEAD_M).contains(&behind)
+                        }) && matches!(w.grid[i], universe::world::VoxelType::Hole | universe::world::VoxelType::Road)
+                    })
+                    .map(|i| (i, w.grid[i]))
+                    .collect();
+                assert!(d.step(&mut w, 50.0 * k as f64 + 1.0, &cars, k as usize, 0, "train", seed, width, 2.0));
+                for (i, v) in &snapshot {
+                    assert_eq!(w.grid[*i], *v, "seed {seed} layout {k}: cell {i} in the reversing car's path changed");
+                }
+                total_checked += snapshot.iter().filter(|(_, v)| *v == universe::world::VoxelType::Hole).count();
+            }
+            EVERY_M.store(0.0, Ordering::Relaxed);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(total_checked > 20, "checked only {total_checked} hole cells");
     }
 }

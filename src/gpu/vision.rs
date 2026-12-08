@@ -67,8 +67,12 @@ pub const STEER_LIMIT_SLOT: usize = 25;
 /// junto-fix #317 `--idle-timeout`: fraction of the idle window used (host value, written
 /// into the buffer by the host on every tick), published on ch75.
 pub const IDLE_SLOT: usize = 26;
+/// junto-fix H2 `--no-progress-timeout`: fraction of the no-progress window used (host value).
+pub const NOPROG_SLOT: usize = 27;
+/// Wave channel of the no-progress clock (replaces the joy streak while the flag is on).
+pub const NOPROG_CH: usize = 127;
 /// Last slot written by any flag (the compare loop runs 0..=LAST_SLOT).
-pub const LAST_SLOT: usize = IDLE_SLOT;
+pub const LAST_SLOT: usize = NOPROG_SLOT;
 /// Wave channel of the idle clock (junto-fix F2: ch75, whose stagnation signal 'ticks below
 /// 1.5 m/s, saturating at 1 s' the still clock supersedes; ch124 stays with the steering lock).
 pub const IDLE_CH: usize = 75;
@@ -133,6 +137,8 @@ pub const FLAG_STEER_LIMIT: u32 = 16;
 pub const FLAG_IDLE: u32 = 32;
 /// junto-fix F5 `--reverse-by-throttle`: ch89 also tells which way a shift is going.
 pub const FLAG_RBT: u32 = 64;
+/// junto-fix H2 `--no-progress-timeout` (slot 27 → ch127).
+pub const FLAG_NOPROG: u32 = 128;
 /// Bits that need the 22 DDA rays (fan or manual reverse).
 pub const FLAGS_RAYS: u32 = FLAG_FAN | FLAG_MANUAL_REVERSE;
 
@@ -286,6 +292,9 @@ pub fn owned_codes(flags: u32, row: &[f32]) -> Vec<(usize, i32)> {
     }
     if flags & FLAG_IDLE != 0 {
         v.push((IDLE_CH, idle_code(row[IDLE_SLOT])));
+    }
+    if flags & FLAG_NOPROG != 0 {
+        v.push((NOPROG_CH, idle_code(row[NOPROG_SLOT])));
     }
     v
 }

@@ -3,7 +3,7 @@
 //! geração, pq nem ré o carro deu...".
 //!
 //! T1 `--idle-timeout S` (opt-in): a per-car "stuck clock". junto-fix F1: by default it counts
-//! DOING NOTHING (speed below `STILL_SPEED_MPS`, see `step_still`); the paragraph below is the
+//! DOING NOTHING (net displacement under `STILL_NET_M` over `STILL_SPAN_TICKS`, see `step_still`); the paragraph below is the
 //! `--idle-mode progress` rule. Progress is the car's BEST-SO-FAR
 //! unwrapped racing-line arc since the start of the pass, so backing off a few metres to get
 //! free and then going on is not punished. Each tick the clock counts up; it restarts when the
@@ -64,6 +64,8 @@ pub struct IdleClock {
     /// Ticks since the last restart.
     pub ticks: u32,
     pub retired: bool,
+    /// K1: the last `STILL_SPAN_TICKS` horizontal positions (still mode only).
+    pub trail: std::collections::VecDeque<[f32; 2]>,
 }
 
 impl IdleClock {
@@ -198,25 +200,39 @@ mod tests {
     }
 }
 
-/// junto-fix F1 (owner: "se o modelo não fizer nada, vai para a próxima geração"): the default
-/// clock counts DOING NOTHING — ticks with horizontal speed below `STILL_SPEED_MPS`; any real
-/// motion (forward, reversing, sliding) resets it. `--idle-mode progress` keeps the old rule
-/// (no new best centre-line progress), which also retired cars that were reversing out of
-/// trouble (review: recover pilot retired at 3.7 m/s in reverse).
-pub const STILL_SPEED_MPS: f32 = 0.3;
+/// junto-fix F1 + K1 (owner: "se o modelo não fizer nada, vai para a próxima geração"): the
+/// default clock counts DOING NOTHING. K1 (review 2: a car rocking against a wall dodged the
+/// old instantaneous-speed rule with speed spikes): a tick is "still" when the car's NET
+/// horizontal displacement over the last `STILL_SPAN_TICKS` (2 s) is below `STILL_NET_M`
+/// (0.5 m), both components. Real motion (forward, reversing, sliding, sustained >= 0.25 m/s)
+/// resets it; circling is motion and stays alive (that case is the opt-in
+/// `--no-progress-timeout`). `--idle-mode progress` keeps the old rule (no new best centre-line
+/// progress), which also retired cars that were reversing out of trouble (review: recover
+/// pilot retired at 3.7 m/s in reverse).
+pub const STILL_NET_M: f32 = 0.5;
+/// K1: span of the net-displacement check (ticks; 2 s at 64 Hz).
+pub const STILL_SPAN_TICKS: usize = 128;
 pub static IDLE_MODE_PROGRESS: crate::tl::TlBool = crate::tl::TlBool::new(false);
 pub fn mode_progress() -> bool {
     IDLE_MODE_PROGRESS.load(Ordering::Relaxed)
 }
 
 impl IdleClock {
-    /// One tick of the "doing nothing" clock at horizontal speed `speed` (m/s). Returns true
-    /// when the car is retired by this tick (exactly `window` consecutive still ticks).
-    pub fn step_still(&mut self, speed: f32, window: u32) -> bool {
+    /// One tick of the "doing nothing" clock with the car at horizontal position (`x`, `z`)
+    /// (m). Returns true when the car is retired by this tick (exactly `window` consecutive
+    /// still ticks).
+    pub fn step_still(&mut self, x: f32, z: f32, window: u32) -> bool {
         if self.retired {
             return false;
         }
-        if speed < STILL_SPEED_MPS {
+        // position STILL_SPAN_TICKS ago (or the oldest one this pass)
+        let [x0, z0] = self.trail.front().copied().unwrap_or([x, z]);
+        self.trail.push_back([x, z]);
+        if self.trail.len() > STILL_SPAN_TICKS {
+            self.trail.pop_front();
+        }
+        let (dx, dz) = (x - x0, z - z0);
+        if (dx * dx + dz * dz).sqrt() < STILL_NET_M {
             self.ticks += 1;
             if self.ticks >= window {
                 self.retired = true;
@@ -233,37 +249,102 @@ impl IdleClock {
 mod still_tests {
     use super::*;
 
-    #[test]
-    fn a_reversing_car_is_never_retired_and_a_parked_car_is_at_exactly_the_window() {
-        // the review's case: reversing at 3.7 m/s for 30 s (no new best progress) stays alive
-        let mut c = IdleClock::default();
-        for _ in 0..(30 * 64) {
-            assert!(!c.step_still(3.7, 512));
-        }
-        assert_eq!(c.ticks, 0);
-        // stop -> shift (0.3 s) -> reverse -> stop -> shift -> forward: the clock only runs
-        // while still and restarts at every motion
-        let mut c = IdleClock::default();
-        let plan: [(f32, u32); 6] = [(0.0, 300), (2.0, 200), (0.1, 30), (1.5, 400), (0.0, 400), (5.0, 50)];
-        for (v, n) in plan {
-            for _ in 0..n {
-                assert!(!c.step_still(v, 512));
-            }
-        }
-        // parked: retired on tick 512 exactly
+    /// Feed positions `f(t)` for `n` ticks; tick (1-based) of retirement, if any.
+    fn run(n: u32, f: impl Fn(u32) -> (f32, f32)) -> (Option<u32>, IdleClock) {
         let mut c = IdleClock::default();
         let mut at = None;
-        for t in 1..=600u32 {
-            if c.step_still(0.0, 512) {
-                at = Some(t);
+        for t in 0..n {
+            let (x, z) = f(t);
+            if c.step_still(x, z, 512) {
+                at = Some(t + 1);
             }
         }
-        assert_eq!(at, Some(512));
-        // creeping below the threshold counts as still
+        (at, c)
+    }
+    const DT: f32 = 1.0 / 64.0;
+
+    #[test]
+    fn parked_is_retired_at_exactly_the_window_and_reversing_never() {
+        assert_eq!(run(600, |_| (10.0, 20.0)).0, Some(512));
+        // the review's case: reversing at 3.7 m/s for 30 s stays alive
+        let (at, c) = run(30 * 64, |t| (0.0, -3.7 * t as f32 * DT));
+        assert_eq!(at, None);
+        assert_eq!(c.ticks, 0);
+        // stop -> shift -> reverse -> stop -> forward: never retired
+        let plan: [(f32, u32); 5] = [(0.0, 300), (-2.0, 200), (0.0, 400), (1.5, 300), (0.0, 400)];
         let mut c = IdleClock::default();
-        for _ in 0..511 {
-            assert!(!c.step_still(0.29, 512));
+        let mut s = 0.0f32;
+        for (v, n) in plan {
+            for _ in 0..n {
+                s += v * DT;
+                assert!(!c.step_still(s, 0.0, 512));
+            }
         }
-        assert!(c.step_still(0.29, 512));
+    }
+
+    #[test]
+    fn k1_rocking_against_a_wall_with_speed_spikes_is_retired() {
+        // +-0.2 m at ~8 Hz: peak speed ~10 m/s (spikes far above the old 0.3 m/s), 0 m net
+        let (at, _) = run(2000, |t| (5.0 + 0.2 * (t as f32 * 0.8).sin(), 7.0));
+        assert_eq!(at, Some(512));
+        // a slow crawl (0.2 m/s = 0.4 m per 2 s) is doing nothing; 0.3 m/s is motion
+        assert!(run(2000, |t| (0.2 * t as f32 * DT, 0.0)).0.is_some());
+        assert_eq!(run(4000, |t| (0.3 * t as f32 * DT, 0.0)).0, None);
+    }
+
+    #[test]
+    fn k2_n2_both_components_count_and_circling_is_motion() {
+        // N2 (review mutation: one speed component): motion along z only, and along x only
+        assert_eq!(run(4000, |t| (3.0, 1.0 * t as f32 * DT)).0, None);
+        assert_eq!(run(4000, |t| (1.0 * t as f32 * DT, 3.0)).0, None);
+        // circling at full lock, radius 5 m at 6.7 m/s: alive (H2's clock is for this)
+        let w = 6.7 / 5.0;
+        assert_eq!(run(4000, |t| { let a = w * t as f32 * DT; (5.0 * a.cos(), 5.0 * a.sin()) }).0, None);
+    }
+}
+
+
+/// junto-fix H2 (LEAD SUGGESTION, opt-in, off): `--no-progress-timeout S`, a second clock
+/// independent of `--idle-timeout`: a car whose best centre-line progress has not advanced by
+/// `--idle-min-progress` metres (default 5) for S seconds is retired even if it is moving (a
+/// car circling or oscillating in place). Uses the progress rule of `IdleClock::step`. Sensed on
+/// ch127 (fraction of its window used; `gpu::vision` slot 27).
+pub static NOPROG_TIMEOUT_S: crate::statics::AtomicF32 = crate::statics::AtomicF32::new();
+pub fn noprog_on() -> bool {
+    NOPROG_TIMEOUT_S.load(Ordering::Relaxed) > 0.0
+}
+pub fn noprog_window_ticks() -> u32 {
+    ((NOPROG_TIMEOUT_S.load(Ordering::Relaxed) * 64.0).round() as u32).max(1)
+}
+
+#[cfg(test)]
+mod noprog_tests {
+    use super::*;
+
+    #[test]
+    fn a_circling_car_is_retired_by_the_progress_window_and_a_reverse_escape_is_not_if_short() {
+        // circling: arc position oscillates within +-3 m forever
+        let mut c = IdleClock::default();
+        let mut at = None;
+        for t in 0..4000u32 {
+            let s = 100.0 + 3.0 * ((t as f32) * 0.05).sin();
+            if c.step(s, 1e6, 5.0, 1920) {
+                at = Some(t);
+                break;
+            }
+        }
+        assert!(at.is_some_and(|t| t >= 1919 && t < 1925), "{at:?}");
+        // escape: 10 s of backing off and coming back, then +5 m: survives a 30 s window
+        let mut c = IdleClock::default();
+        let mut s = 200.0f32;
+        for _ in 0..320 {
+            s -= 0.05;
+            assert!(!c.step(s, 1e6, 5.0, 1920));
+        }
+        for _ in 0..500 {
+            s += 0.05;
+            assert!(!c.step(s, 1e6, 5.0, 1920));
+        }
+        assert!(c.ticks < 1920 && !c.retired);
     }
 }

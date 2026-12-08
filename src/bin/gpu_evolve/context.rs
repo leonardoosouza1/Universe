@@ -154,6 +154,9 @@ pub struct GpuCtx {
     /// junto-fix #317 `--idle-timeout`: one stuck clock per car of the current pass.
     pub idle: Vec<crate::idle::IdleClock>,
     pub idle_retired_total: u64,
+    /// junto-fix H2: the no-progress clock of every car (`--no-progress-timeout`).
+    pub noprog: Vec<crate::idle::IdleClock>,
+    pub noprog_retired_total: u64,
     /// junto-fix #317 T2: kind and track seed of the current evaluation pass, and the ticks
     /// simulated by every pass (written to gputick.meta.json when T1/T2 are on).
     pub pass_label: (&'static str, u64),
@@ -891,6 +894,8 @@ impl GpuCtx {
             obstacles: None,
             idle: Vec::new(),
             idle_retired_total: 0,
+            noprog: Vec::new(),
+            noprog_retired_total: 0,
             pass_label: ("train", 0),
             pass_ticks: Vec::new(),
             dyn_holes: None,
@@ -1538,6 +1543,7 @@ impl GpuCtx {
                                 uv::WHEEL_SLIP_SLOT => vfl & uv::FLAG_WHEEL_SLIP != 0,
                                 uv::STEER_LIMIT_SLOT => vfl & uv::FLAG_STEER_LIMIT != 0,
                                 uv::IDLE_SLOT => vfl & uv::FLAG_IDLE != 0,
+                                uv::NOPROG_SLOT => vfl & uv::FLAG_NOPROG != 0,
                                 _ => false,
                             };
                             if !written {
@@ -1552,6 +1558,7 @@ impl GpuCtx {
                                 uv::WHEEL_SLIP_SLOT => "vision.wheel_slip",
                                 uv::STEER_LIMIT_SLOT => "vision.steer_limit",
                                 uv::IDLE_SLOT => "vision.idle",
+                                uv::NOPROG_SLOT => "vision.no_progress",
                                 _ => "vision.direction",
                             };
                             let mut g = f32::from_bits(vision_words[i * vs + k]);
@@ -1559,6 +1566,7 @@ impl GpuCtx {
                                 || (k == uv::WHEEL_SLIP_SLOT && shadow_inject_hits(self.shadow_tick, i, "wheel_slip"))
                                 || (k == uv::STEER_LIMIT_SLOT && shadow_inject_hits(self.shadow_tick, i, "steer_limit"))
                                 || (k == uv::IDLE_SLOT && shadow_inject_hits(self.shadow_tick, i, "idle"))
+                                || (k == uv::NOPROG_SLOT && shadow_inject_hits(self.shadow_tick, i, "no_progress"))
                             {
                                 g = f32::from_bits(g.to_bits() ^ 1); // positive control (test only)
                             }
@@ -1638,7 +1646,7 @@ impl GpuCtx {
                 if crate::drive::gearbox_road() && alive {
                     let mut ge = g;
                     if g == 2 && ps.current_gear <= 1 {
-                        ge = crate::drive::engage_gear(speed, CAMBIO_TETO.load(Ordering::Relaxed)); // F3
+                        ge = crate::drive::engage_gear(crate::drive::engage_speed(ps.vel, ps.fwd, speed), CAMBIO_TETO.load(Ordering::Relaxed)); // F3 + K4
                     }
                     if CAMBIO_MODO.load(Ordering::Relaxed) > 0 && ge >= 2 {
                         let cd = (states[i].shift_cooldown - dt).max(0.0);
@@ -2301,12 +2309,35 @@ impl GpuCtx {
                     let Some(s) = crate::idle::arc_of(&self.racing_line, p.pos[0], p.pos[2]) else { continue };
                     self.idle[i].step(s, total, min_m, window)
                 } else {
-                    // junto-fix F1: doing nothing = horizontal speed below 0.3 m/s.
-                    self.idle[i].step_still((p.vel[0] * p.vel[0] + p.vel[2] * p.vel[2]).sqrt(), window)
+                    // junto-fix F1/K1: doing nothing = net displacement < 0.5 m over the last 2 s.
+                    self.idle[i].step_still(p.pos[0], p.pos[2], window)
                 };
                 if retired {
                     states[i].life_left = 0.0;
                     self.idle_retired_total += 1;
+                }
+            }
+        }
+        // junto-fix H2 `--no-progress-timeout`: no new best progress for S seconds, moving or not.
+        if crate::idle::noprog_on() {
+            if tick_idx == 0 || self.noprog.len() != n {
+                self.noprog = vec![crate::idle::IdleClock::default(); n];
+            }
+            let total = f64::from(self.racing_line.total_len.max(1e-3));
+            let (min_m, window) = (crate::idle::min_progress_m(), crate::idle::noprog_window_ticks());
+            for i in 0..n {
+                if self.noprog[i].retired {
+                    states[i].life_left = 0.0;
+                    continue;
+                }
+                if !(states[i].life_left > 0.0) {
+                    continue;
+                }
+                let p = &states[i].phys;
+                let Some(s) = crate::idle::arc_of(&self.racing_line, p.pos[0], p.pos[2]) else { continue };
+                if self.noprog[i].step(s, total, min_m, window) {
+                    states[i].life_left = 0.0;
+                    self.noprog_retired_total += 1;
                 }
             }
         }
@@ -3463,6 +3494,10 @@ impl GpuCtx {
                 step_thr: crate::honest_car::steps(dt)[0],
                 step_steer: crate::honest_car::steps(dt)[1],
                 step_brake: crate::honest_car::steps(dt)[2],
+                off_vel: off(std::mem::offset_of!(PhysicsStateGpu, vel)),
+                off_fwd: off(std::mem::offset_of!(PhysicsStateGpu, fwd)),
+                _pad_k4a: 0,
+                _pad_k4b: 0,
             };
             // carro: the shadow check recomputes the command from the same spline knots.
             if shadow_host_check() && crate::honest_car::actuators_on() {
@@ -3709,6 +3744,7 @@ impl GpuCtx {
                     );
                     let mut row = row;
                     row[universe::gpu::vision::IDLE_SLOT] = idle_frac(&self.idle, i);
+                    row[universe::gpu::vision::NOPROG_SLOT] = noprog_frac(&self.noprog, i);
                     self.vision_host_rows.extend_from_slice(&row);
                 }
                 if !s5 {
@@ -3720,6 +3756,10 @@ impl GpuCtx {
             if s5 && crate::idle::idle_on() {
                 let f: Vec<f32> = (0..n).map(|i| idle_frac(&self.idle, i)).collect();
                 self.vision.as_ref().unwrap().upload_slot(universe::gpu::vision::IDLE_SLOT, &f);
+            }
+            if s5 && crate::idle::noprog_on() {
+                let f: Vec<f32> = (0..n).map(|i| noprog_frac(&self.noprog, i)).collect();
+                self.vision.as_ref().unwrap().upload_slot(universe::gpu::vision::NOPROG_SLOT, &f);
             }
         }
         if let Some((w, every)) = self.vision_dump.as_mut() {
@@ -4948,7 +4988,7 @@ impl GpuCtx {
                 // junto-fix F3 (race_action.wgsl, same rule): forward (re)engaged from neutral or
                 // reverse takes the gear of the speed under the road box.
                 if crate::drive::gearbox_road() && s.current_gear == 2 && gear_in <= 1 {
-                    s.current_gear = crate::drive::engage_gear(speed_now, CAMBIO_TETO.load(Ordering::Relaxed));
+                    s.current_gear = crate::drive::engage_gear(crate::drive::engage_speed(s.vel, s.fwd, speed_now), CAMBIO_TETO.load(Ordering::Relaxed)); // K4
                 }
                 // ── D4: HIDDEN DAMAGE (see DANO_ESCALA in statics.rs) ─────────────
                 // Accumulates from high revs and walls; degrades throttle and steering. Applied
@@ -6222,4 +6262,9 @@ impl GpuCtx {
         st.unmap();
         out
     }
+}
+
+/// junto-fix H2: fraction of the no-progress window used by car `i` (0 without the clock).
+fn noprog_frac(clocks: &[crate::idle::IdleClock], i: usize) -> f32 {
+    clocks.get(i).map_or(0.0, |c| c.fraction(crate::idle::noprog_window_ticks()))
 }

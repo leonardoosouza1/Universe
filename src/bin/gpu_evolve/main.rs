@@ -290,7 +290,7 @@ fn avaliar_held_out(
     kan_knots: &[[f32; universe::kan::KAN_OUT_KNOTS]; 3],
     rules: EvalRules,
 ) -> f64 {
-    let mut world_ho = VoxelWorld::new(held_out_seed, track_width);
+    let mut world_ho = VoxelWorld::new(held_out_seed, width_for(held_out_seed, track_width));
     if let Some(o) = ctx.obstacles.as_mut() {
         o.set_pass_label("held_out", held_out_seed);
     }
@@ -301,7 +301,7 @@ fn avaliar_held_out(
         evolving_body,
         n_seres,
         n_ticks,
-        track_width,
+        width_for(held_out_seed, track_width),
         same_start,
         modo_fitness,
         wall_cost,
@@ -715,6 +715,7 @@ fn evaluate_on_world(
             "held-out warmup failed"
         );
     }
+    width_pass_line(ctx.pass_label.0, ctx.pass_label.1, track_width, world_ho, &states); // junto-fix H1
 
     let mut ticks_simulated = n_ticks;
     let dt = 1.0_f32 / 64.0;
@@ -850,7 +851,7 @@ fn evaluate_on_world(
     if let Some(o) = ctx.obstacles.as_mut() {
         o.finish(n_ticks);
     }
-    if crate::idle::end_when_all_dead() || crate::idle::idle_on() {
+    if crate::idle::end_when_all_dead() || crate::idle::idle_on() || crate::idle::noprog_on() {
         println!("  [ticks] pass {} track {} simulated {ticks_simulated}/{n_ticks}", ctx.pass_label.0, ctx.pass_label.1);
         ctx.pass_ticks.push(serde_json::json!({"kind": ctx.pass_label.0, "track": ctx.pass_label.1, "simulated": ticks_simulated, "horizon": n_ticks}));
     }
@@ -1149,7 +1150,7 @@ fn resolve_world(
         )
     } else {
         let seed = pista_da_gen(pistas, idx);
-        (VoxelWorld::new(seed, track_width), seed, seed)
+        (VoxelWorld::new(seed, width_for(seed, track_width)), seed, seed)
     }
 }
 
@@ -3217,6 +3218,15 @@ pub(crate) fn run(argv: Vec<String>) {
                     crate::idle::IDLE_MIN_SET.store(true, Ordering::Relaxed);
                     crate::idle::IDLE_MIN_PROGRESS_M.store(v, Ordering::Relaxed);
                 }
+                "--no-progress-timeout" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--no-progress-timeout", args.get(i));
+                    if v <= 0.0 {
+                        eprintln!("ERROR --no-progress-timeout needs seconds > 0");
+                        crate::batch::exit(2);
+                    }
+                    crate::idle::NOPROG_TIMEOUT_S.store(v, Ordering::Relaxed);
+                }
                 "--idle-mode" => {
                     i += 1;
                     match args.get(i).map(|s| s.as_str()) {
@@ -3263,6 +3273,9 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 "--heat-by-load" => {
                     crate::honest_car::HEAT_BY_LOAD.store(true, Ordering::Relaxed);
+                }
+                "--engine-brake-continuous" => {
+                    crate::honest_car::ENGINE_BRAKE_CONTINUOUS.store(true, Ordering::Relaxed);
                 }
                 "--holes-per-lap" => {
                     crate::dyn_holes::PER_LAP.store(true, Ordering::Relaxed);
@@ -4438,6 +4451,11 @@ pub(crate) fn run(argv: Vec<String>) {
             if widths.iter().all(|w| *w == Some(w0)) {
                 track_width = w0 as f32;
                 println!("[width] {w0} m taken from the track seed(s) (no --width given)");
+            } else if widths.iter().all(|w| w.is_some()) {
+                // junto-fix H1: mixed widths, each track its own.
+                PER_TRACK_WIDTH.store(true, Ordering::Relaxed);
+                let list: Vec<String> = seeds.iter().zip(&widths).map(|(s, w)| format!("{s}={}", w.unwrap())).collect();
+                println!("[width] per track, from each seed (no --width given): {}", list.join(" "));
             }
         }
     }
@@ -4458,7 +4476,7 @@ pub(crate) fn run(argv: Vec<String>) {
             }
             // Challenge seeds carry the width their clearance was validated for.
             if let Some(width_m) = universe::challenge_track::band_width_m(s) {
-                if (track_width - width_m as f32).abs() > 1e-3 {
+                if (width_for(s, track_width) - width_m as f32).abs() > 1e-3 {
                     alguma_falhou = true;
                     eprintln!(
                         "[pista_check] seed {s}: challenge track validated for width {} m, \
@@ -4470,10 +4488,10 @@ pub(crate) fn run(argv: Vec<String>) {
             }
             let w = {
                 let _q = universe::world::silence_map_diag();
-                VoxelWorld::new(s, track_width)
+                VoxelWorld::new(s, width_for(s, track_width))
             };
             let ate = w.lap_distance.max(1.0);
-            let defeitos = w.validar_pista(track_width, ate);
+            let defeitos = w.validar_pista(width_for(s, track_width), ate);
             if !defeitos.is_empty() {
                 alguma_falhou = true;
                 eprintln!(
@@ -5672,6 +5690,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 "wheel-slip" if !crate::honest_car::sense_wheel_slip() => Some("--sense-wheel-slip"),
                 "steer-limit" if !crate::honest_car::sense_steer_limit() => Some("--sense-steer-limit"),
                 "idle" if !crate::idle::idle_on() => Some("--idle-timeout"),
+                "no-progress" if !crate::idle::noprog_on() => Some("--no-progress-timeout"),
                 _ => None,
             };
             if let Some(flag) = missing {
@@ -5765,21 +5784,22 @@ pub(crate) fn run(argv: Vec<String>) {
             if hc::single_pedal() { "ONE signed pedal on output row 0 (+ throttle, - brake), output row 2 not read" } else { "two pedals (rows 0 and 2)" }
         );
     }
-    if crate::idle::IDLE_MIN_SET.load(Ordering::Relaxed) && !crate::idle::idle_on() {
+    if crate::idle::IDLE_MIN_SET.load(Ordering::Relaxed) && !crate::idle::idle_on() && !crate::idle::noprog_on() {
         eprintln!("[ERROR] --idle-min-progress needs --idle-timeout");
         crate::batch::exit(2);
     }
-    if crate::idle::idle_on() && (organism_taxi || ecology_on || bench.is_some()) {
+    if (crate::idle::idle_on() || crate::idle::noprog_on()) && (organism_taxi || ecology_on || bench.is_some()) {
         eprintln!("[ERROR] --idle-timeout runs on the race path only");
         crate::batch::exit(2);
     }
     if crate::idle::idle_on() || crate::idle::end_when_all_dead() {
         println!(
-            "  [idle] timeout={} s ({} ticks) mode={} (still: speed < {} m/s; progress: best centre-line progress + {} m) retired = life 0, sensed on ch75; end_when_all_dead={}",
+            "  [idle] timeout={} s ({} ticks) mode={} (still: net displacement < {} m over {} ticks; progress: best centre-line progress + {} m) retired = life 0, sensed on ch75; end_when_all_dead={}",
             crate::idle::IDLE_TIMEOUT_S.load(Ordering::Relaxed),
             if crate::idle::idle_on() { crate::idle::window_ticks() } else { 0 },
             if crate::idle::mode_progress() { "progress" } else { "still" },
-            crate::idle::STILL_SPEED_MPS,
+            crate::idle::STILL_NET_M,
+            crate::idle::STILL_SPAN_TICKS,
             crate::idle::min_progress_m(),
             crate::idle::end_when_all_dead()
         );
@@ -6660,7 +6680,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 "no_holes": universe::world::NO_HOLES.load(Ordering::Relaxed),
                 "terrain": universe::replay::terrain::snapshot(&world),
                 "terrain_provenance": "recorded_world_grid",
-                "track_width": track_width,
+                "track_width": width_for(world_seed_atual, track_width),
                 "frame_phase": "post_physics",
                 "sensor_phase": "pre_physics",
                 "sensor_source": "captured_cpu_queries",
@@ -7528,7 +7548,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     m_postos,
                     &world.waypoints_world,
                     &world.waypoint_arcs,
-                    track_width,
+                    width_for(world_seed_atual, track_width),
                     ctx.station_cfg.capacity,
                 )
             } else {
@@ -8127,6 +8147,15 @@ pub(crate) fn run(argv: Vec<String>) {
             eprintln!("[ERROR] warmup failed; no valid generation result can be reported");
             crate::batch::exit(1);
         }
+        width_pass_line("train", world_seed_atual, width_for(world_seed_atual, track_width), &world, &states); // junto-fix H1
+        // junto-fix K2 (review 2 N4): the torque the GPU physics holds after the warm-up tick must be
+        // the birth torque scaled ONCE by --engine-torque-scale (nothing else writes max_torque).
+        if shadow_host_check() && !organism_taxi {
+            for i in 0..n_seres {
+                let want = body_evolution::at_birth(&genomes[i], evolving_body, [0.0; 3], [0.0, 0.0, 1.0]).max_torque;
+                context::shadow_eq(1, i, "torque_scale", u64::from(states[i].phys.max_torque.to_bits()), u64::from(want.to_bits()));
+            }
+        }
 
         let mut first_tick = 0;
         if generation_idx == 0 {
@@ -8229,7 +8258,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     pos_prev: pos_prev[..n_seres].iter().map(|p| [p[0], p[2]]).collect(),
                     dist_acum: dist_acum[..n_seres].to_vec(),
                     centro_simetrico,
-                    half_track: (track_width * 0.5).max(1.0),
+                    half_track: (width_for(world_seed_atual, track_width) * 0.5).max(1.0),
                     tick_token: tick_i as u64,
                 });
             }
@@ -8539,7 +8568,7 @@ pub(crate) fn run(argv: Vec<String>) {
                     states[i].wp_near = melhor;
                     let dist_eixo = best_d.sqrt();
                     // Proximidade em [0,1]: 1 no eixo, 0 na meia-largura ou além.
-                    let half = (track_width * 0.5).max(1.0);
+                    let half = (width_for(world_seed_atual, track_width) * 0.5).max(1.0);
                     let prox = (1.0 - dist_eixo / half).clamp(0.0, 1.0) as f64;
                     // CATRACA vs SIMÉTRICO.
                     //
@@ -8734,7 +8763,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 pos_prev[i] = p1;
             }
-            dyn_holes_tick(&mut ctx, &mut world, &states, &prog_acum, n_seres, tick_i + 1, track_width); // junto-fix G2
+            dyn_holes_tick(&mut ctx, &mut world, &states, &prog_acum, n_seres, tick_i + 1, width_for(world_seed_atual, track_width)); // junto-fix G2
 
             if let Some(ecology) = ecology.as_mut() {
                 let birth_life = if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
@@ -8929,12 +8958,14 @@ pub(crate) fn run(argv: Vec<String>) {
         // loop (results equal to running the dead ticks); the ticks simulated are reported.
         // junto-fix #317: the training pass's clocks (later passes reuse ctx.idle).
         let idle_train = ctx.idle.clone();
+        let noprog_train = ctx.noprog.clone(); // junto-fix H2
         let ticks_simulated = executed_ticks;
         let executed_ticks = if episode_end_reason == "all_dead" { n_ticks } else { executed_ticks };
-        if crate::idle::end_when_all_dead() || crate::idle::idle_on() {
+        if crate::idle::end_when_all_dead() || crate::idle::idle_on() || crate::idle::noprog_on() {
             println!(
-                "  [ticks] gen {gen_abs} pass train simulated {ticks_simulated}/{n_ticks} end {episode_end_reason} idle_retired_total {}",
-                ctx.idle_retired_total
+                "  [ticks] gen {gen_abs} pass train simulated {ticks_simulated}/{n_ticks} end {episode_end_reason} idle_retired_total {}{}",
+                ctx.idle_retired_total,
+                if crate::idle::noprog_on() { format!(" no_progress_retired_total {}", ctx.noprog_retired_total) } else { String::new() }
             );
             ctx.pass_ticks.push(serde_json::json!({"gen": gen_abs, "kind": ctx.pass_label.0, "track": ctx.pass_label.1, "simulated": ticks_simulated, "horizon": n_ticks, "end": episode_end_reason}));
         }
@@ -9448,7 +9479,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 for &s in &seeds {
                     let w = multitrack_worlds.entry(s).or_insert_with(|| {
                         let _q = universe::world::silence_map_diag();
-                        VoxelWorld::new(s, track_width)
+                        VoxelWorld::new(s, width_for(s, track_width))
                     });
                     if let Some(o) = ctx.obstacles.as_mut() {
                         o.set_pass_label("multitrack", s);
@@ -9460,7 +9491,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         evolving_body,
                         n_seres,
                         n_ticks,
-                        track_width,
+                        width_for(s, track_width),
                         same_start,
                         &modo_fitness,
                         cost_w,
@@ -9649,6 +9680,9 @@ pub(crate) fn run(argv: Vec<String>) {
                 if crate::idle::idle_on() {
                     rec["idle_retired"] = serde_json::json!(idle_train.get(i).is_some_and(|c| c.retired));
                     rec["idle_best_progress_m"] = serde_json::json!(idle_train.get(i).map(|c| c.best));
+                }
+                if crate::idle::noprog_on() {
+                    rec["no_progress_retired"] = serde_json::json!(noprog_train.get(i).is_some_and(|c| c.retired));
                 }
                 rec
             })
@@ -11102,7 +11136,7 @@ pub(crate) fn run(argv: Vec<String>) {
     }
 
     // junto-fix #317 T2: ticks simulated by every evaluation pass (only with T1/T2 on).
-    if crate::idle::end_when_all_dead() || crate::idle::idle_on() {
+    if crate::idle::end_when_all_dead() || crate::idle::idle_on() || crate::idle::noprog_on() {
         let _ = std::fs::write(
             format!("{out_dir}/pass_ticks.json"),
             serde_json::to_vec_pretty(&serde_json::json!({"schema_version": 1, "idle_timeout_s": crate::idle::IDLE_TIMEOUT_S.load(Ordering::Relaxed), "idle_min_progress_m": crate::idle::min_progress_m(), "end_when_all_dead": crate::idle::end_when_all_dead(), "idle_retired_total": ctx.idle_retired_total, "passes": ctx.pass_ticks})).unwrap(),
@@ -11226,7 +11260,9 @@ fn dyn_holes_tick(ctx: &mut GpuCtx, world: &mut VoxelWorld, states: &[BeingState
     let (kind, track) = ctx.pass_label;
     let generation = ctx.cur_gen;
     let leader = (0..n).filter(|&i| states[i].life_left > 0.0).map(|i| prog[i]).fold(f64::MIN, f64::max);
-    let cars: Vec<(bool, f32, f32)> = (0..n).map(|i| (states[i].life_left > 0.0, states[i].phys.pos[0], states[i].phys.pos[2])).collect();
+    let cars: Vec<(bool, f32, f32, f32, f32)> = (0..n)
+        .map(|i| { let p = &states[i].phys; (states[i].life_left > 0.0, p.pos[0], p.pos[2], p.vel[0], p.vel[2]) })
+        .collect(); // junto-fix K4: velocity gives the travel direction
     let changed = ctx
         .dyn_holes
         .as_mut()
@@ -11234,6 +11270,7 @@ fn dyn_holes_tick(ctx: &mut GpuCtx, world: &mut VoxelWorld, states: &[BeingState
         .step(world, leader, &cars, tick, generation, kind, track, track_width, universe::world::hole_density());
     if changed {
         ctx.reload_world(world);
+        dyn_holes_to_observation(ctx); // junto-fix H3
         if shadow_host_check() {
             let fnv = |v: &[u32]| v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ u64::from(*x)).wrapping_mul(0x100_0000_01b3));
             let gpu = ctx.grid_gpu_readback();
@@ -11250,6 +11287,7 @@ fn dyn_holes_begin(ctx: &mut GpuCtx, world: &mut VoxelWorld) {
     if changed {
         ctx.reload_world(world);
     }
+    dyn_holes_to_observation(ctx); // junto-fix H3: layout 0 of every pass
 }
 
 /// junto-fix G2: a hole contact of car `i` at `pos` (x, z).
@@ -11257,5 +11295,33 @@ fn dyn_holes_hit(ctx: &mut GpuCtx, tick: usize, i: usize, x: f32, z: f32, cell: 
     let generation = ctx.cur_gen;
     if let Some(d) = ctx.dyn_holes.as_mut() {
         d.note_hit(tick, i, x, z, cell, generation);
+    }
+}
+
+/// junto-fix H1 evidence: the width this pass used, its hole cells, and the wall distances car 0
+/// senses after the warm-up tick (left + right ~ road width minus the car). Printed only with
+/// per-track widths.
+fn width_pass_line(kind: &str, seed: u64, width: f32, world: &VoxelWorld, states: &[BeingState]) {
+    if !PER_TRACK_WIDTH.load(Ordering::Relaxed) {
+        return;
+    }
+    let (l, r) = states.first().map_or((0.0, 0.0), |s| (s.dist_wall_l, s.dist_wall_r));
+    println!(
+        "  [width] pass {kind} track {seed} width {width} m | road cells {} | hole cells {} | car 0 senses walls left {l:.2} m right {r:.2} m (sum {:.2})",
+        world.grid.iter().filter(|v| matches!(v, universe::world::VoxelType::Road | universe::world::VoxelType::Hole)).count(),
+        world.hole_cells().len(),
+        l + r
+    );
+}
+
+/// junto-fix H3: the layout now in the grid goes to the observation recorder (id every sample,
+/// cells once after each change).
+fn dyn_holes_to_observation(ctx: &mut GpuCtx) {
+    let Some(d) = ctx.dyn_holes.as_ref() else { return };
+    let mut cells: Vec<[i32; 2]> = d.current_cells().iter().copied().collect();
+    cells.sort();
+    let id = d.layout;
+    if let Some(dd) = ctx.driving_diagnostics.as_mut() {
+        dd.hole_layout = Some((id, Some(cells)));
     }
 }

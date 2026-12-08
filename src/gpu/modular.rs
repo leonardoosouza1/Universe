@@ -168,6 +168,8 @@ pub const INPUT_PRESETS: &[(&str, &[u16])] = &[
     ("steer-limit", &[124]),
     // junto-fix #317 (needs --idle-timeout): fraction of the stuck-clock window used (75)
     ("idle", &[75]),
+    // junto-fix H2 (needs --no-progress-timeout): fraction of the no-progress window used (127)
+    ("no-progress", &[127]),
 ];
 
 /// Parses `--mod-inputs`: presets above, family names from `CHANNEL_FAMILIES`,

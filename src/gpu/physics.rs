@@ -112,6 +112,9 @@ pub const COULOMB_REST_FLAG: u32 = 1 << 16;
 pub const ROAD_GEARBOX_FLAG: u32 = 1 << 17;
 /// junto-fix F6 `--heat-by-load` (off): engine heat from the delivered torque fraction (physics_a.wgsl).
 pub const HEAT_BY_LOAD_FLAG: u32 = 1 << 18;
+/// junto-fix K3 `--engine-brake-continuous` (off): engine brake ∝ (1 − throttle) × max_torque/620 instead
+/// of the full step below 5 % throttle (physics_a.wgsl).
+pub const ENGINE_BRAKE_CONTINUOUS_FLAG: u32 = 1 << 19;
 /// Versioned resident stall, paid starter and gearbox contract. Input83 is starter authorization.
 pub const POWERTRAIN_V2_FLAG: u32 = 1 << 13;
 pub const STABLE_WHEEL_FLAGS: u32 = IMPLICIT_WHEEL_FLAG | BOUNDED_TCS_FLAG;
