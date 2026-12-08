@@ -2590,3 +2590,63 @@ mod challenge_tests {
         }
     }
 }
+
+// junto-fix G2 (owner: "colocar buracos dinamicos que surge a cada volta"): the hole layout of a
+// world can be replaced mid-pass. Protected cells (near a live car) keep their current state.
+impl VoxelWorld {
+    /// Every hole cell `[x, z]` of the grid.
+    pub fn hole_cells(&self) -> Vec<[i32; 2]> {
+        let mut v = Vec::new();
+        for z in 0..self.size {
+            for x in 0..self.size {
+                if self.grid[z * self.size + x] == VoxelType::Hole {
+                    v.push([x as i32, z as i32]);
+                }
+            }
+        }
+        v
+    }
+
+    /// Replace the hole layout: every hole cell that is not protected becomes road, then the
+    /// 2x2 block of each anchor (cells `round(a) + {0,1}^2`, the static overlay's block) becomes a
+    /// hole on road cells that are not protected. Returns (cells removed, cells added).
+    pub fn relayout_holes(&mut self, anchors: &[Vec2], protect: impl Fn(i32, i32) -> bool) -> (usize, usize) {
+        let n = self.size as i32;
+        let mut removed = 0;
+        for c in self.hole_cells() {
+            if !protect(c[0], c[1]) {
+                self.grid[c[1] as usize * self.size + c[0] as usize] = VoxelType::Road;
+                removed += 1;
+            }
+        }
+        let mut added = 0;
+        for a in anchors {
+            let (hx, hy) = (a.x.round() as i32, a.y.round() as i32);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let (cx, cy) = (hx + dx, hy + dy);
+                    if cx < 0 || cy < 0 || cx >= n || cy >= n || protect(cx, cy) {
+                        continue;
+                    }
+                    let idx = cy as usize * self.size + cx as usize;
+                    if self.grid[idx] == VoxelType::Road {
+                        self.grid[idx] = VoxelType::Hole;
+                        added += 1;
+                    }
+                }
+            }
+        }
+        (removed, added)
+    }
+
+    /// Restore an exact set of hole cells (the pass-start layout): every hole becomes road and the
+    /// listed cells become holes again.
+    pub fn restore_hole_cells(&mut self, cells: &[[i32; 2]]) {
+        for c in self.hole_cells() {
+            self.grid[c[1] as usize * self.size + c[0] as usize] = VoxelType::Road;
+        }
+        for c in cells {
+            self.grid[c[1] as usize * self.size + c[0] as usize] = VoxelType::Hole;
+        }
+    }
+}

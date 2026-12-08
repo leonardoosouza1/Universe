@@ -314,6 +314,8 @@ pub const FLAGS: &[Flag] = &[
     flag("--implicit-wheels",             &[],                             SWITCH, "junto-fix F4 (in --honest-car): implicit wheel integration (physics bits 11, 12): no period-2 wheel oscillation at low speed"),
     flag("--engine-torque-scale",         &[],                             VALUE,  "junto-fix F6/G1: multiply the engine torque at birth by X (default 1; needs --honest-car; owner approved 0.4 with --gearbox-road)"),
     flag("--heat-by-load",                &[],                             SWITCH, "junto-fix F6 (lead suggestion, off): engine heat from the delivered torque fraction instead of the pedal (physics bit 18)"),
+    flag("--holes-per-lap",               &[],                             SWITCH, "junto-fix G2 (owner): a NEW hole layout each time the leader of the pass completes a lap (gauntlet rule, deterministic from run seed, track, lap); nothing changes within 10 m behind / 40 m ahead of any live car; gauntlet tracks only"),
+    flag("--holes-redraw-every-m",        &[],                             VALUE,  "junto-fix G2: a new hole layout each D metres of the leader's progress (same rule and protection as --holes-per-lap; testable before any car laps)"),
     flag("--neuromod-regions",            &["--neuromod-regioes"],         SWITCH, "M4 region conductor: the slow brain gates regions"),
     flag("--no-neuromod-regions",         &[],                             SWITCH, "disable the slow-brain region conductor (default)"),
     flag("--observe",                     &["--observar"],                 VALUE,  "record the neural chain of being 0 per tick into this path"),

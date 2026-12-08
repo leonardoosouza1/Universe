@@ -158,6 +158,10 @@ pub struct GpuCtx {
     /// simulated by every pass (written to gputick.meta.json when T1/T2 are on).
     pub pass_label: (&'static str, u64),
     pub pass_ticks: Vec<serde_json::Value>,
+    /// junto-fix G2: dynamic hole layouts (`--holes-per-lap`, `--holes-redraw-every-m`).
+    pub dyn_holes: Option<crate::dyn_holes::DynHoles>,
+    /// Absolute generation of the pass being run (labels for G2 records).
+    pub cur_gen: u64,
     /// visao step B: host flag "the box set the front distance" of this tick (compare).
     obst_host_front: Vec<bool>,
     pub grid_size: u32,
@@ -716,7 +720,7 @@ impl GpuCtx {
         let buf_grid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("evolve-grid"),
             contents: bytemuck::cast_slice(&grid_u32),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         });
 
         let buf_poses_retina = device.create_buffer(&wgpu::BufferDescriptor {
@@ -889,6 +893,8 @@ impl GpuCtx {
             idle_retired_total: 0,
             pass_label: ("train", 0),
             pass_ticks: Vec::new(),
+            dyn_holes: None,
+            cur_gen: 0,
             obst_host_front: Vec::new(),
             brain_skip: 1,
             brain_control_direct: false,
@@ -6189,4 +6195,31 @@ pub(crate) fn host_yaw_step(fwd: &mut [f32; 3], lat: &mut [f32; 3], theta: f32) 
 /// junto-fix #317: fraction of the idle window used by car `i` (0 without the clock).
 fn idle_frac(clocks: &[crate::idle::IdleClock], i: usize) -> f32 {
     clocks.get(i).map_or(0.0, |c| c.fraction(crate::idle::window_ticks()))
+}
+
+impl GpuCtx {
+    /// junto-fix G2 (`--shadow-host-check` only): the grid the GPU sensors and race chain read,
+    /// copied back once (blocking) after a hole relayout, to compare with `grid_cpu`.
+    pub fn grid_gpu_readback(&self) -> Vec<u32> {
+        let size = (self.grid_cpu.len() * 4) as u64;
+        let st = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grid-readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("grid-readback") });
+        enc.copy_buffer_to_buffer(&self.buf_grid, 0, &st, 0, size);
+        self.queue.submit(Some(enc.finish()));
+        let slice = st.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().expect("grid readback").expect("grid map");
+        let out = bytemuck::cast_slice::<u8, u32>(&slice.get_mapped_range()).to_vec();
+        st.unmap();
+        out
+    }
 }

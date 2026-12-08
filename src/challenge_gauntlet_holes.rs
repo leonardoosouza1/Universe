@@ -65,7 +65,22 @@ pub fn holes_cells_scaled(seed: u64, wps_cells: &[Vec2], width_m: f32, density: 
     let Some(Ok(g)) = classify(seed) else {
         return Vec::new();
     };
-    if g.holes_per_km == 0 || width_m < HOLES_MIN_WIDTH_M - 1e-3 || wps_cells.len() < 4 {
+    holes_cells_draw(g.holes_per_km, seed ^ 0x4F1E_5B0C_A11E, wps_cells, width_m, density)
+}
+
+/// Holes per km of a gauntlet seed (`None` outside the band).
+pub fn holes_per_km(seed: u64) -> Option<u32> {
+    match classify(seed) {
+        Some(Ok(g)) => Some(g.holes_per_km as u32),
+        _ => None,
+    }
+}
+
+/// junto-fix G2: the band's hole rule (sites, start-free zone, 45 m spacing, axis clearance)
+/// driven by an explicit rng seed, so a track can get a NEW layout per lap / per distance.
+/// `holes_cells_scaled` is this with `seed ^ 0x4F1E_5B0C_A11E` (bit-identical).
+pub fn holes_cells_draw(holes_per_km: u32, rng_seed: u64, wps_cells: &[Vec2], width_m: f32, density: f32) -> Vec<Vec2> {
+    if holes_per_km == 0 || width_m < HOLES_MIN_WIDTH_M - 1e-3 || wps_cells.len() < 4 {
         return Vec::new();
     }
     let pts: Vec<Vec2> = wps_cells.iter().map(|p| *p * CELULA).collect();
@@ -100,9 +115,9 @@ pub fn holes_cells_scaled(seed: u64, wps_cells: &[Vec2], width_m: f32, density: 
             bends.push(c);
         }
     }
-    let count = (g.holes_per_km as f32 * density.max(0.0) * lap / 1000.0).round() as usize;
+    let count = (holes_per_km as f32 * density.max(0.0) * lap / 1000.0).round() as usize;
     let half = 0.5 * width_m;
-    let mut rng = Rng::novo(seed ^ 0x4F1E_5B0C_A11E);
+    let mut rng = Rng::novo(rng_seed);
     let mut placed: Vec<f32> = Vec::new();
     let mut out = Vec::new();
     for _ in 0..count {

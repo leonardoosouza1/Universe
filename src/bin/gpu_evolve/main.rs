@@ -111,6 +111,7 @@ mod wall_probes;
 mod obstacles;
 mod idle;
 mod drive;
+mod dyn_holes;
 
 use context::GpuCtx;
 use genome_io::{load_genome, population_seed_for, save_genome};
@@ -519,6 +520,7 @@ fn evaluate_on_world(
     // desta geração — mesmo contrato de "reset entre gerações" que já existe no
     // laço principal (main(), bloco "Reseta CfC entre gerações").
     ctx.reload_world(&world_ho);
+    dyn_holes_begin(ctx, world_ho); // junto-fix G2
     if rules.reset_decision_cache {
         ctx.last_intents.clear();
         ctx.brain_tick = 0;
@@ -758,6 +760,7 @@ fn evaluate_on_world(
                     if rules.training_tick {
                         state.joy_streak = 0.0;
                     }
+                    dyn_holes_hit(ctx, tick_i + 1, i, p1[0], p1[2], world_ho.cell_size); // junto-fix G2
                 }
 
                 let cur = world_ho.get_track_progress(p1[0], p1[2]);
@@ -835,6 +838,7 @@ fn evaluate_on_world(
             }
             pos_prev[i] = p1;
         }
+        dyn_holes_tick(ctx, world_ho, &states, &prog_acum, n_seres, tick_i + 1, track_width); // junto-fix G2
         // junto-fix #317 T2: nothing left to simulate in this pass.
         if crate::idle::end_when_all_dead() && states[..n_seres].iter().all(|s| !(s.life_left > 0.0)) {
             ticks_simulated = tick_i + 1;
@@ -3259,6 +3263,18 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 "--heat-by-load" => {
                     crate::honest_car::HEAT_BY_LOAD.store(true, Ordering::Relaxed);
+                }
+                "--holes-per-lap" => {
+                    crate::dyn_holes::PER_LAP.store(true, Ordering::Relaxed);
+                }
+                "--holes-redraw-every-m" => {
+                    i += 1;
+                    let v = crate::honest_car::parse_value("--holes-redraw-every-m", args.get(i));
+                    if v < 50.0 {
+                        eprintln!("ERROR --holes-redraw-every-m needs D >= 50 m");
+                        crate::batch::exit(2);
+                    }
+                    crate::dyn_holes::EVERY_M.store(v, Ordering::Relaxed);
                 }
                 "--brake-torque" => {
                     i += 1;
@@ -5986,6 +6002,36 @@ pub(crate) fn run(argv: Vec<String>) {
         o.run_seed = pop_seed;
         ctx.obstacles = Some(o);
     }
+    // junto-fix G2: dynamic holes (dyn_holes.rs), per scenario, switched by the leader.
+    if crate::dyn_holes::on() {
+        if crate::dyn_holes::PER_LAP.load(Ordering::Relaxed) && crate::dyn_holes::EVERY_M.load(Ordering::Relaxed) > 0.0 {
+            eprintln!("[ERROR] give one of --holes-per-lap / --holes-redraw-every-m");
+            crate::batch::exit(2);
+        }
+        if organism_taxi || ecology_on || bench.is_some() {
+            eprintln!("[ERROR] dynamic holes run on the race path only");
+            crate::batch::exit(2);
+        }
+        let all: Vec<u64> = pistas.iter().copied().chain(pista_held_out).collect();
+        if all.is_empty() || all.iter().any(|s| !universe::challenge_track::gauntlet::in_band(*s)) {
+            eprintln!("[ERROR] dynamic holes need gauntlet-band tracks (they carry holes per km): {all:?}");
+            crate::batch::exit(2);
+        }
+        std::fs::create_dir_all(&out_dir).expect("create output directory");
+        let path = format!("{out_dir}/dyn_holes.jsonl");
+        println!(
+            "  [dyn-holes] {} -> {path} (gauntlet rule, density {}, protection {} m behind / {} m ahead of every live car)",
+            if crate::dyn_holes::PER_LAP.load(Ordering::Relaxed) {
+                "new layout per lap of the leader".to_string()
+            } else {
+                format!("new layout every {} m of the leader", crate::dyn_holes::EVERY_M.load(Ordering::Relaxed))
+            },
+            universe::world::hole_density(),
+            crate::dyn_holes::PROTECT_BEHIND_M,
+            crate::dyn_holes::PROTECT_AHEAD_M
+        );
+        ctx.dyn_holes = Some(crate::dyn_holes::DynHoles::new(&path, pop_seed));
+    }
     if vision_dump_every > 0 {
         use std::io::Write;
         std::fs::create_dir_all(&out_dir).expect("create output directory");
@@ -8075,6 +8121,8 @@ pub(crate) fn run(argv: Vec<String>) {
             o.set_pass_label("train", world_seed_atual);
         }
         ctx.pass_label = ("train", world_seed_atual);
+        ctx.cur_gen = gen_abs as u64;
+        dyn_holes_begin(&mut ctx, &mut world);
         if !organism_taxi && !ctx.tick(&mut states, n_seres, 1.0 / 64.0, 0, &kan_knots_global) {
             eprintln!("[ERROR] warmup failed; no valid generation result can be reported");
             crate::batch::exit(1);
@@ -8444,6 +8492,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         if hole_hit {
                             state.hole_hits = state.hole_hits.saturating_add(1);
                             state.joy_streak = 0.0;
+                            dyn_holes_hit(&mut ctx, tick_i + 1, i, p1[0], p1[2], world.cell_size); // junto-fix G2
                         }
                         // C1 — hippocampus: one tick of evidence about the sector being
                         // traversed. Written HERE and not at the crossing because this is
@@ -8685,6 +8734,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 pos_prev[i] = p1;
             }
+            dyn_holes_tick(&mut ctx, &mut world, &states, &prog_acum, n_seres, tick_i + 1, track_width); // junto-fix G2
 
             if let Some(ecology) = ecology.as_mut() {
                 let birth_life = if LIFE_EARN.load(Ordering::Relaxed) > 0.0 {
@@ -10882,6 +10932,10 @@ pub(crate) fn run(argv: Vec<String>) {
             o.flush();
             println!("  [obstacles] gen {gen_abs} (cumulative, all passes) {}", o.summary());
         }
+        if let Some(d) = ctx.dyn_holes.as_mut() {
+            d.flush();
+            println!("  [dyn-holes] gen {gen_abs} (cumulative, all passes) {}", d.summary());
+        }
     }
 
     if let Some(b) = bench.as_mut() {
@@ -11160,4 +11214,48 @@ fn shadow_chain(
     shadow_eq(tick, i, "best_progress", c.best[i].to_bits(), best2.to_bits());
     shadow_eq(tick, i, "life_after_chain", c.life[i].to_bits(), life.to_bits());
     shadow_eq(tick, i, "fuel_after_chain", c.fuel[i].to_bits(), fuel.to_bits());
+}
+
+/// junto-fix G2: one tick of the dynamic hole layout (both pass loops). Switches the grid when the
+/// leader asks for a new layout, uploads it, and under `--shadow-host-check` compares the GPU
+/// grid with the host grid (family `hole_layout`, inject `hole_layout:TICK:0`).
+fn dyn_holes_tick(ctx: &mut GpuCtx, world: &mut VoxelWorld, states: &[BeingState], prog: &[f64], n: usize, tick: usize, track_width: f32) {
+    if ctx.dyn_holes.is_none() {
+        return;
+    }
+    let (kind, track) = ctx.pass_label;
+    let generation = ctx.cur_gen;
+    let leader = (0..n).filter(|&i| states[i].life_left > 0.0).map(|i| prog[i]).fold(f64::MIN, f64::max);
+    let cars: Vec<(bool, f32, f32)> = (0..n).map(|i| (states[i].life_left > 0.0, states[i].phys.pos[0], states[i].phys.pos[2])).collect();
+    let changed = ctx
+        .dyn_holes
+        .as_mut()
+        .unwrap()
+        .step(world, leader, &cars, tick, generation, kind, track, track_width, universe::world::hole_density());
+    if changed {
+        ctx.reload_world(world);
+        if shadow_host_check() {
+            let fnv = |v: &[u32]| v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ u64::from(*x)).wrapping_mul(0x100_0000_01b3));
+            let gpu = ctx.grid_gpu_readback();
+            context::shadow_eq(tick, 0, "hole_layout", fnv(&gpu), fnv(&ctx.grid_cpu));
+        }
+    }
+}
+
+/// junto-fix G2: start of a pass on `world`: layout 0 restored (uploaded when it changed).
+fn dyn_holes_begin(ctx: &mut GpuCtx, world: &mut VoxelWorld) {
+    let (kind, track) = ctx.pass_label;
+    let generation = ctx.cur_gen;
+    let changed = ctx.dyn_holes.as_mut().is_some_and(|d| d.begin_pass(world, track, generation, kind));
+    if changed {
+        ctx.reload_world(world);
+    }
+}
+
+/// junto-fix G2: a hole contact of car `i` at `pos` (x, z).
+fn dyn_holes_hit(ctx: &mut GpuCtx, tick: usize, i: usize, x: f32, z: f32, cell: f32) {
+    let generation = ctx.cur_gen;
+    if let Some(d) = ctx.dyn_holes.as_mut() {
+        d.note_hit(tick, i, x, z, cell, generation);
+    }
 }
