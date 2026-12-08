@@ -90,6 +90,7 @@ mod painel;
 mod piloto_forja;
 mod piloto_linear;
 mod pilots;
+mod scripted_pilot;
 mod pistas;
 mod research_contract;
 mod reverse_controller;
@@ -1423,6 +1424,8 @@ pub(crate) fn run(argv: Vec<String>) {
     let mut escada_on = false;
     let mut piloto_formula_path: Option<String> = None;
     let mut piloto_forja_path: Option<String> = None;
+    let mut scripted_pilot_spec: Option<String> = None;
+    let mut scripted_pilot_log: usize = 1;
     let mut portao_aleatorio: f32 = 0.0;
     let mut portao_semente: u64 = 0;
     /// Ticks de vida ganhos por METRO avançado. 0 = vida dada de graça (comportamento antigo).
@@ -2856,6 +2859,19 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 // PILOTO POR FÓRMULA (PILOTO_POR_FORMULA.md): ser 0 dirigido pelo
                 // controlador ridge destilado do replay do campeão.
+                // piloto: diagnostic sensor-only rule replacing the motor intents (scripted_pilot.rs).
+                "--scripted-pilot" => {
+                    i += 1;
+                    if i < args.len() {
+                        scripted_pilot_spec = Some(args[i].clone());
+                    }
+                }
+                "--scripted-pilot-log" => {
+                    i += 1;
+                    if i < args.len() {
+                        scripted_pilot_log = args[i].parse().unwrap_or(1);
+                    }
+                }
                 "--pilot-formula" => {
                     i += 1;
                     if i < args.len() {
@@ -4869,6 +4885,46 @@ pub(crate) fn run(argv: Vec<String>) {
         schema.wave_channels
     );
 
+    if let Some(ref spec) = scripted_pilot_spec {
+        // piloto: a test instrument, never a driving aid and never a training arm.
+        let refuse = |why: &str| {
+            eprintln!("[ERROR] --scripted-pilot {why}");
+            crate::batch::exit(2);
+        };
+        if n_gens != 1 {
+            refuse("is a diagnostic: only --gens 1 (no evolution/training)");
+        }
+        if !forward_fan() || !manual_reverse() {
+            refuse("needs --forward-fan and --manual-reverse (the rule reads their channels)");
+        }
+        if lifetime_flags != 0
+            || piloto != 0.0
+            || piloto_sensor != 0.0
+            || piloto_formula_path.is_some()
+            || piloto_forja_path.is_some()
+            || ctx.brain_control_direct
+            || ctx.fly.is_some()
+            || ctx.fly_spiking.is_some()
+            || steer_fixo != 0.0
+            || thr_fixo != 0.0
+            || steer_escala != 0.0
+        {
+            refuse("is refused with lifetime plasticity, other pilots, fly brains and fixed commands");
+        }
+        match scripted_pilot::Spec::parse(spec) {
+            Ok(s) => {
+                let log = format!("{out_dir}/pilot_ticks.csv");
+                match scripted_pilot::Runner::new(s, Some(&log), scripted_pilot_log) {
+                    Ok(r) => {
+                        println!("  [scripted-pilot] DIAGNOSTIC rule '{spec}' replaces the brain's motor intents (wave bytes only); log every {scripted_pilot_log} ticks");
+                        ctx.scripted_pilot = Some(r);
+                    }
+                    Err(e) => refuse(&e),
+                }
+            }
+            Err(e) => refuse(&e),
+        }
+    }
     if let Some(ref p) = piloto_formula_path {
         match piloto_linear::PilotoLinear::carregar(p) {
             Some(pl) => {

@@ -184,6 +184,9 @@ pub struct GpuCtx {
     pub piloto_formula: Option<crate::piloto_linear::PilotoLinear>,
     /// PILOTO v2 (não-linear). Mesma posição no tick, mesmo X.
     pub piloto_forja: Option<crate::piloto_forja::PilotoForja>,
+    /// piloto `--scripted-pilot`: diagnostic rule that replaces the motor intents from
+    /// the wave bytes only (scripted_pilot.rs). None = off.
+    pub scripted_pilot: Option<crate::scripted_pilot::Runner>,
     /// M4: pesos do maestro por ser (n×16), preenchidos pelo main por geração.
     pub gates_w: Vec<f32>,
     /// M4: último gate aplicado ao ser 0 (telemetria [neuromod] do main).
@@ -834,6 +837,7 @@ impl GpuCtx {
             fiacao_custo: Vec::new(),
             piloto_formula: None,
             piloto_forja: None,
+            scripted_pilot: None,
             gates_w: Vec::new(),
             ultimo_gate: [1.0; 4],
             slow_samples: Vec::new(),
@@ -2060,6 +2064,7 @@ impl GpuCtx {
             && !AUDITAR.load(Ordering::Relaxed)
             && self.piloto_forja.is_none()
             && self.piloto_formula.is_none()
+            && self.scripted_pilot.is_none()
             && self.mod_intent_dump.is_none()
             && self.obs_writer.is_none()
             && self.hip_writer.is_none()
@@ -3652,7 +3657,11 @@ impl GpuCtx {
         // gputick S1: the wave copy into the perception staging buffer is only
         // needed on ticks where `read_after_submit` maps it.
         self.percept
-            .set_wave_readback(AUDITAR.load(Ordering::Relaxed) || self.wave_writer.is_some());
+            .set_wave_readback(
+                AUDITAR.load(Ordering::Relaxed)
+                    || self.wave_writer.is_some()
+                    || self.scripted_pilot.is_some(),
+            );
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -4464,6 +4473,33 @@ impl GpuCtx {
             return false;
         }
 
+        // ── piloto `--scripted-pilot` (DIAGNOSTIC; scripted_pilot.rs) ─────────────
+        // The rule reads ONLY the wave each car's brain received this tick (the vision
+        // publish pass re-copied it to the readback buffer after its last writer) and
+        // writes the raw intents the brain would: rows 0..3 and the reverse row. Every
+        // stage below (head, pedals, rate limits, manual reverse, gearbox) is unchanged.
+        if self.scripted_pilot.is_some() {
+            use universe::gpu::perception::WAVE_U32S;
+            let bytes = (n * WAVE_U32S * 4) as u64;
+            let waves = self.percept.read_after_submit(&self.device, n, bytes);
+            if waves.len() != n {
+                eprintln!("[scripted-pilot] wave readback returned {} of {n}", waves.len());
+                return false;
+            }
+            let cmds = self.scripted_pilot.as_mut().unwrap().decide(&waves);
+            for i in 0..n {
+                let mut v = intents[i];
+                v[0] = cmds[i][0];
+                v[1] = cmds[i][1];
+                v[2] = cmds[i][2];
+                v[MANUAL_REVERSE_INTENT] = cmds[i][3];
+                intents[i] = v;
+                if self.last_intents.len() == n {
+                    self.last_intents[i] = v;
+                }
+            }
+        }
+
         // ── PILOTO POR FÓRMULA ────────────────────────────────────────────────
         // Substitui a DECISÃO do ser 0 mantendo percepção+KAN+CfC vivos. Lê pelo
         // mesmo canal do `--observar` (download_debug) → X idêntico ao do solve.
@@ -4972,6 +5008,34 @@ impl GpuCtx {
                 s
             })
             .collect();
+
+        // piloto: per-tick log of the rule next to the harness truth (never read back).
+        if let Some(sp) = self.scripted_pilot.as_mut() {
+            for i in 0..n {
+                let p = &states[i].phys;
+                let a = &phys_states[i];
+                let t = crate::scripted_pilot::Truth {
+                    alive: states[i].life_left > 0.0,
+                    applied: [a.throttle, a.steer, a.brake_cmd],
+                    gear: a.current_gear,
+                    speed: (p.vel[0] * p.vel[0] + p.vel[2] * p.vel[2]).sqrt(),
+                    v_long: p.vel[0] * p.fwd[0] + p.vel[2] * p.fwd[2],
+                    pos: [p.pos[0], p.pos[2]],
+                    fwd: [p.fwd[0], p.fwd[2]],
+                    av_y: p.av_y,
+                    rpm: p.current_rpm,
+                    life: states[i].life_left,
+                    damage: states[i].dano,
+                    fuel: states[i].fuel,
+                    holes: states[i].hole_hits,
+                    impacts: states[i].impact_count,
+                    energy: states[i].collision_energy_j,
+                    prog: states[i].center_prog,
+                };
+                sp.log_row(tick_idx, i, &t);
+            }
+            sp.flush();
+        }
 
         // ── LABORATÓRIO DE OBSERVAÇÃO (`--observar`) ──────────────────────────
         // Grava a cadeia neural COMPLETA do ser 0 neste tick, em f32 cru:

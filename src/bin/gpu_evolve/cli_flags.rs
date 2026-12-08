@@ -242,6 +242,8 @@ pub const FLAGS: &[Flag] = &[
     flag("--sensor-cost-cap",             &["--custo-sensor-cap"],         VALUE,  "ceiling of the sensor cost"),
     flag("--pilot-formula",               &["--piloto-formula"],           VALUE,  "path to a closed-form pilot"),
     flag("--pilot-forge",                 &["--piloto-forja"],             VALUE,  "path to a forged pilot"),
+    flag("--scripted-pilot",              &[],                             VALUE,  "piloto DIAGNOSTIC: NAME[:k=v,...] (cautious|recover|full|probe) replaces the motor intents with a rule that reads only the wave bytes; refused with --gens > 1; needs --forward-fan --manual-reverse; {out}/pilot_ticks.csv"),
+    flag("--scripted-pilot-log",          &[],                             VALUE,  "piloto: write pilot_ticks.csv every N ticks (0 = no log, default 1)"),
     flag("--random-gate",                 &["--portao-aleatorio"],         VALUE,  "probability a region gate is randomised"),
     flag("--gate-seed",                   &["--portao-semente"],           VALUE,  "seed of the random region gate"),
     flag("--life-earn",                   &[],                             VALUE,  "life earned per metre"),
