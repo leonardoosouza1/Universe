@@ -37,6 +37,11 @@ const SLOW_STATE_FLOATS: usize = 133;
 const SLOW_OUTPUT_OFFSET: usize = SLOW_STATE_OFFSET + SLOW_STATE_FLOATS * 4;
 const SLOW_OUTPUT_FLOATS: usize = 3;
 const SAMPLE_BYTES: usize = SLOW_OUTPUT_OFFSET + SLOW_OUTPUT_FLOATS * 4;
+/// Modular brain layer state (`ModularGpu::copy_state_into`), after the native sample.
+const MODULAR_OFFSET: usize = SAMPLE_BYTES;
+const MODULAR_BYTES: usize =
+    universe::gpu::modular::MAX_LAYERS * universe::gpu::modular::MAX_WIDTH * 4;
+const STAGING_BYTES: usize = MODULAR_OFFSET + MODULAR_BYTES;
 
 #[derive(Default, Clone)]
 struct Window {
@@ -203,6 +208,8 @@ pub struct DrivingDiagnostics {
     previous_service: Vec<Option<ServiceSnapshot>>,
     service_events: Vec<ServiceEvent>,
     slow_captured: std::cell::Cell<bool>,
+    /// Layers of the modular state copied into this sample: `(kind, width, offset)`.
+    modular_captured: std::cell::RefCell<Option<Vec<(&'static str, usize, usize)>>>,
 }
 
 impl DrivingDiagnostics {
@@ -273,7 +280,7 @@ impl DrivingDiagnostics {
             "reverse_controller":if reverse_controller_v2(){"v2"}else{"legacy"},
             "contact_semantics":"four physical probes in wall voxels; impact requires positive inward velocity",
             "near_wall_semantics":"CPU wall distance <=3 m; proximity is not a collision",
-            "extra_sample_readback_bytes":SAMPLE_BYTES,
+            "extra_sample_readback_bytes":STAGING_BYTES,
             "trace_gpu_bytes_per_sample":OBSERVATION_BYTES,
             "counterfactual_ablation":counterfactual});
         metadata["lifetime_layout"] = json!({"version":1,"stride":512,"genes":[0,16],
@@ -330,7 +337,7 @@ impl DrivingDiagnostics {
             out: out.to_path_buf(),
             staging: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("selected-brain-observation"),
-                size: SAMPLE_BYTES as u64,
+                size: STAGING_BYTES as u64,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -349,6 +356,7 @@ impl DrivingDiagnostics {
             previous_service: vec![None; beings],
             service_events: Vec::new(),
             slow_captured: std::cell::Cell::new(false),
+            modular_captured: std::cell::RefCell::new(None),
         })
     }
 
@@ -589,6 +597,7 @@ impl DrivingDiagnostics {
             }
         }
         self.slow_captured.set(slow.is_some());
+        self.modular_captured.replace(None);
         if let Some(slow) = slow {
             slow.copy_diagnostic_into(
                 encoder,
@@ -602,6 +611,34 @@ impl DrivingDiagnostics {
         }
     }
 
+    /// Adds the modular brain's layer state of the observed car to the sample being
+    /// recorded (call after `record_sample`, in the same encoder, after the modular
+    /// dispatch). Emitted as `"modular":{"layers":[{kind,width,state}]}`.
+    pub fn record_modular_state(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        modular: &universe::gpu::modular::ModularGpu,
+    ) {
+        let layers: Vec<(&'static str, usize, usize)> = modular
+            .state_layers()
+            .into_iter()
+            .map(|(kind, width, offset)| {
+                let name = match kind {
+                    universe::gpu::modular::LayerKind::Liquid => "liquid",
+                    universe::gpu::modular::LayerKind::Static => "static",
+                };
+                (name, width, offset)
+            })
+            .collect();
+        if layers.is_empty() {
+            return;
+        }
+        modular
+            .copy_state_into(encoder, &self.staging, self.selected, MODULAR_OFFSET as u64)
+            .expect("selected modular state must fit staging");
+        self.modular_captured.replace(Some(layers));
+    }
+
     pub fn attach_traffic(&mut self, values: &[f32; 16]) {
         if let Some(sample) = self.pending.as_mut() {
             sample["traffic_state"] = json!(values);
@@ -609,7 +646,7 @@ impl DrivingDiagnostics {
     }
 
     pub fn request_sample_read(&self) -> universe::gpu::readback::ReadbackTicket {
-        universe::gpu::readback::ReadbackTicket::request(&self.staging, SAMPLE_BYTES as u64)
+        universe::gpu::readback::ReadbackTicket::request(&self.staging, STAGING_BYTES as u64)
     }
 
     pub fn collect_sample(
@@ -676,6 +713,21 @@ impl DrivingDiagnostics {
             "phases": ["gather", "run_cfc", "run_dense"],
             })
         });
+        let modular = self.modular_captured.borrow().as_ref().map(|layers| {
+            let state: &[f32] = bytemuck::cast_slice(&bytes[MODULAR_OFFSET..STAGING_BYTES]);
+            let layers: Vec<serde_json::Value> = layers
+                .iter()
+                .map(|(kind, width, offset)| {
+                    let values = &state[*offset..offset + width];
+                    assert!(
+                        values.iter().all(|v| v.is_finite()),
+                        "nonfinite modular state"
+                    );
+                    json!({"kind": kind, "width": width, "state": values})
+                })
+                .collect();
+            json!({"phase": "post_brain", "layers": layers})
+        });
         self.pending = Some(
             json!({"generation":self.generation,"tick":tick,"being":self.selected,
             "genome_file":self.observed_genome_file,"lineage_id":self.lineage_id,
@@ -685,6 +737,9 @@ impl DrivingDiagnostics {
             "slow_brain":slow_brain,
             "sensor_pose":{"position":&pose.pos_gaze[..3],"forward":&pose.dirs[..2],"right":&pose.dirs[2..],"gaze_yaw":pose.pos_gaze[3]}}),
         );
+        if let (Some(modular), Some(sample)) = (modular, self.pending.as_mut()) {
+            sample["modular"] = modular;
+        }
         drop(bytes);
         self.staging.unmap();
     }
