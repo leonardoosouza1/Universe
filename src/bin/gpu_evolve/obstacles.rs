@@ -27,9 +27,12 @@ const CAR_HALF_LENGTH_M: f32 = 2.25;
 const LIFETIME_TICKS: u32 = 320;
 const PASS_MARGIN_M: f64 = 3.0;
 const POSTPONE_STEP_M: f64 = 6.0;
-const POSTPONE_MAX_M: f64 = 64.0;
+const POSTPONE_MAX_M: f64 = 240.0;
 const D_MIN_M: f32 = 10.0;
 const D_MAX_M: f32 = 45.0;
+/// Placement only where the car's predicted heading change and the racing line's heading
+/// change over the warning distance are both below this (rad, ≈ 8.6°).
+const MAX_TURN_RAD: f64 = 0.15;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObstacleConfig {
@@ -489,8 +492,30 @@ impl Obstacles {
                         .line
                         .project_at(bevy::math::Vec2::new(q[0], q[1]))
                         .map_or(lateral, |pr| track.line.lateral_offset_from(&pr, bevy::math::Vec2::new(q[0], q[1])));
-                    match place_at_point(track, q, self.cfg.size_cells) {
+                    // Straight-ahead gate: the prediction is reliable only where neither the
+                    // car (yaw rate) nor the track (line heading over [s, s+d]) turns much.
+                    let turn_car = (f64::from(yaw_rate) / f64::from(speed.max(0.5)) * f64::from(d)).abs();
+                    let (_, n0) = track.at_arc(s);
+                    let (_, n1) = track.at_arc(s + d);
+                    let turn_line = f64::from((n0[0] * n1[0] + n0[1] * n1[1]).clamp(-1.0, 1.0)).acos();
+                    let straight = turn_car < MAX_TURN_RAD && turn_line < MAX_TURN_RAD;
+                    let placed = if straight { place_at_point(track, q, self.cfg.size_cells) } else { None };
+                    // Arc of the box centre on the line (for "passed"), relative to the car.
+                    let box_ahead = |pl: &Placement| -> f64 {
+                        let cx = (pl.cells[0] + pl.cells[2]) as f32 * 0.5 * track.cell;
+                        let cz = (pl.cells[1] + pl.cells[3]) as f32 * 0.5 * track.cell;
+                        let sb = track.arc_of([cx, cz]).map_or(s + d, |a| a.0);
+                        let mut ds = f64::from(sb) - f64::from(s);
+                        if ds < -total * 0.5 {
+                            ds += total;
+                        } else if ds > total * 0.5 {
+                            ds -= total;
+                        }
+                        ds
+                    };
+                    match placed {
                         Some(pl) => {
+                            let ahead = box_ahead(&pl);
                             let hb = self.cfg.size_cells as f32 * track.cell * 0.5;
                             let (side, sname) = if pl.free_left >= pl.free_right { (1.0f32, "left") } else { (-1.0, "right") };
                             let shift = (hb + CAR_HALF_WIDTH_M) + side * (pl.center_offset - lateral);
@@ -501,7 +526,7 @@ impl Obstacles {
                             let a = Active {
                                 j,
                                 cells: pl.cells,
-                                far_prog: c.prog + f64::from(d) + f64::from(hb),
+                                far_prog: c.prog + ahead + f64::from(hb),
                                 tick_appear: tick,
                                 d,
                                 t_warn: tj,
@@ -531,7 +556,7 @@ impl Obstacles {
                             if c.postpone > POSTPONE_MAX_M {
                                 c.next_j += 1;
                                 c.postpone = 0.0;
-                                self.skip(i, j, tick, "no road cells with a 6 m gap within 64 m");
+                                self.skip(i, j, tick, "no straight stretch with road cells and a 6 m gap within 240 m");
                             }
                         }
                     }
