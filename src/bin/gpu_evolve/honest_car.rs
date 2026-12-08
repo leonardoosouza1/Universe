@@ -86,9 +86,23 @@ pub fn damage_kills() -> bool {
 pub fn hole_physics() -> bool {
     HOLE_PHYSICS.load(Ordering::Relaxed)
 }
+/// junto7 round 2: `--life-earn E` given with `--honest-car`: life is earned again, while every
+/// honest-car consequence stays (`NO_LIFE_REGEN` stays set: holes and impacts still lower the
+/// capacity for good, and earning never passes the lowered ceiling).
+pub static EARN_UNDER_HONEST: crate::tl::TlBool = crate::tl::TlBool::new(false);
+pub fn earn_under_honest() -> bool {
+    EARN_UNDER_HONEST.load(Ordering::Relaxed)
+}
+/// junto7 round 2: reference capacity of the impact cost (0 = absolute, historical). With
+/// earned life the cost is scaled by `life_cap() / reference` (reference = the fixed-life
+/// capacity of the same run, `n_ticks`), so an impact costs the same FRACTION of the life
+/// capacity as it does without earning.
+pub static IMPACT_REF_TICKS: crate::tl::TlI64 = crate::tl::TlI64::new(0);
 /// Life ticks per joule (`--impact-life-cost` is per kJ). 0 = off.
 pub fn impact_life_per_j() -> f64 {
-    IMPACT_LIFE_COST.load(Ordering::Relaxed) as f64 / 1000.0
+    let k = IMPACT_LIFE_COST.load(Ordering::Relaxed) as f64 / 1000.0;
+    let r = IMPACT_REF_TICKS.load(Ordering::Relaxed);
+    if r > 0 { k * (crate::statics::life_cap().max(1) as f64 / r as f64) } else { k }
 }
 /// Fraction of the life capacity one hole contact episode costs (today 1/3).
 pub fn hole_life_fraction() -> f64 {

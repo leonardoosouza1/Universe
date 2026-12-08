@@ -429,6 +429,16 @@ fn piece_table_for(
 /// aligned speed / 30 m/s; surface_factor from the voxel under the being (road 1, grass
 /// 0.2, wall -0.5, hole -1). Returns `(voxel, speed)` for the hole contact and the
 /// hippocampus that follow it in the training loop.
+/// junto7 round 2 (review finding 7): first tick a car is dead, record its damage then, so
+/// `--score-intact` ignores damage taken after death (impact damage has no alive guard).
+fn note_death_damage(states: &[BeingState], death_dano: &mut [Option<f32>]) {
+    for (s, d) in states.iter().zip(death_dano.iter_mut()) {
+        if d.is_none() && !(s.life_left > 0.0) {
+            *d = Some(s.dano);
+        }
+    }
+}
+
 fn joy_update(ctx: &GpuCtx, state: &mut BeingState) -> (u32, f32) {
     let p = &state.phys;
     let spd = (p.vel[0].powi(2) + p.vel[2].powi(2)).sqrt();
@@ -695,6 +705,8 @@ fn evaluate_on_world(
         .map(|i| world_ho.get_track_progress(states[i].phys.pos[0], states[i].phys.pos[2]))
         .collect();
     let mut pos_prev: Vec<[f32; 3]> = states.iter().map(|s| pos_of(&s.phys)).collect();
+    // junto7 round 2 (review finding 7): damage at the tick each car died (`--score-intact`).
+    let mut death_dano: Vec<Option<f32>> = vec![None; n_seres];
 
     // Tick de aquecimento — mesmo contrato do laço de treino (JIT/compilação
     // descartada, não entra na fitness).
@@ -844,6 +856,7 @@ fn evaluate_on_world(
             }
             pos_prev[i] = p1;
         }
+        note_death_damage(&states[..n_seres], &mut death_dano);
         dyn_holes_tick(ctx, world_ho, &states, &prog_acum, n_seres, tick_i + 1, track_width); // junto-fix G2
         // junto-fix #317 T2: nothing left to simulate in this pass.
         if crate::idle::end_when_all_dead() && states[..n_seres].iter().all(|s| !(s.life_left > 0.0)) {
@@ -976,7 +989,7 @@ fn evaluate_on_world(
     }
 
     TrackEval {
-        damage: states.iter().map(|s| s.dano).collect(),
+        damage: states.iter().zip(&death_dano).map(|(s, d)| d.unwrap_or(s.dano)).collect(),
         abuse_deaths,
         alive: states.iter().map(|s| s.life_left > 0.0).collect(),
         fitness: fitness_ho,
@@ -1608,6 +1621,7 @@ pub(crate) fn run(argv: Vec<String>) {
     let mut skip_train_pass = false;
     let mut score_intact = false;
     let mut life_earn_explicit = false;
+    let mut life_start_explicit = false;
     // `--held-out-own-tank`: held-out with its own tank and the training refuel.
     let mut held_out_own_tank = false;
     // `--piece-stats` (#292, piece_stats.rs): per piece type of a challenge/drill track.
@@ -3281,6 +3295,7 @@ pub(crate) fn run(argv: Vec<String>) {
                         crate::batch::exit(2);
                     }
                     LIFE_START_TICKS.store(((v * 64.0).round() as i64).max(1), Ordering::Relaxed);
+                    life_start_explicit = true;
                 }
                 "--skip-train-pass" => {
                     skip_train_pass = true;
@@ -3775,12 +3790,16 @@ pub(crate) fn run(argv: Vec<String>) {
             i += 1;
         }
     }
-    // junto7: an explicit `--life-earn E` (E > 0) means "life must be earned": it overrides
-    // the `--no-life-regen` that `--honest-car` implies (an explicit `--no-life-regen` loses too).
+    // junto7: an explicit `--life-earn E` (E > 0) with `--honest-car` / `--no-life-regen`: life
+    // is earned by new progress, and every honest-car consequence stays (round 2, review
+    // finding 1): holes and impacts still lower the capacity for good (earning never passes the
+    // lowered ceiling), and the impact cost scales with the capacity in use (same fraction of
+    // life as the fixed-life run of the same horizon, `n_ticks`).
     if life_earn_explicit && life_earn > 0.0 && crate::honest_car::no_life_regen() {
-        crate::honest_car::NO_LIFE_REGEN.store(false, Ordering::Relaxed);
+        crate::honest_car::EARN_UNDER_HONEST.store(true, Ordering::Relaxed);
+        crate::honest_car::IMPACT_REF_TICKS.store(n_ticks.max(1) as i64, Ordering::Relaxed);
         println!(
-            "  [life] --life-earn {life_earn} given: life regen ON (overrides the no-life-regen of --honest-car); birth {} ticks, cap {}",
+            "  [life] --life-earn {life_earn} given with --honest-car: life earned by new progress, capacity loss from holes/impacts kept, impact cost scaled by cap/{n_ticks}; birth {} ticks, cap {}",
             life_start(),
             if life_cap_arg > 0 { format!("{life_cap_arg} ticks") } else { "default".to_string() }
         );
@@ -5172,7 +5191,10 @@ pub(crate) fn run(argv: Vec<String>) {
     STAG_LIFE_DRAIN.store(stag_life, Ordering::Relaxed);
     // carro `--no-life-regen` (#307/#311): life is never added (no progress earning);
     // the budget is the whole episode, the historical `--life-earn 0` path.
-    LIFE_EARN.store(if crate::honest_car::no_life_regen() { 0.0 } else { life_earn }, Ordering::Relaxed);
+    LIFE_EARN.store(
+        if crate::honest_car::no_life_regen() && !crate::honest_car::earn_under_honest() { 0.0 } else { life_earn },
+        Ordering::Relaxed,
+    );
     STEER_ALPHA.store(steer_alpha.clamp(0.05, 1.0), Ordering::Relaxed);
     FUEL_ON.store(fuel_on, Ordering::Relaxed);
     REFUEL_LAPS.store(refuel_laps, Ordering::Relaxed);
@@ -5422,11 +5444,27 @@ pub(crate) fn run(argv: Vec<String>) {
     SLOW_STEER_AUTH.store(slow_steer_auth, Ordering::Relaxed);
     if life_cap_arg > 0 {
         LIFE_CAP_TICKS.store(life_cap_arg, Ordering::Relaxed);
-    } else if life_earn <= 0.0 || crate::honest_car::no_life_regen() {
+    } else if life_earn <= 0.0 || (crate::honest_car::no_life_regen() && !crate::honest_car::earn_under_honest()) {
         // Fixed-life episodes (also `--no-life-regen`, which forces life_earn 0) initialize `life_left` with `n_ticks`. The body sensor
         // must use the same capacity; the old 1,920 denominator kept ch67 saturated
         // at 1.0 through most long episodes and hid the organism's real remaining life.
         LIFE_CAP_TICKS.store(n_ticks.max(1) as i64, Ordering::Relaxed);
+    }
+    // junto7 round 2 (review finding 3): earned life is clamped to the cap every tick, so a
+    // birth life above the cap would be cut at tick 1.
+    if life_start_explicit && LIFE_EARN.load(Ordering::Relaxed) > 0.0 && life_start() > life_cap() {
+        eprintln!(
+            "ERROR --life-start-s gives {} ticks of birth life, above the life cap of {} ticks (--life-cap): raise --life-cap or lower --life-start-s",
+            life_start(),
+            life_cap()
+        );
+        crate::batch::exit(2);
+    }
+    // junto7 round 2 (review finding 8): without earned life the car is born with n_ticks of
+    // life, so an abuse ceiling taken from a smaller --life-cap would cut it at once.
+    if crate::abuse::on() && LIFE_EARN.load(Ordering::Relaxed) <= 0.0 && life_cap_arg > 0 {
+        eprintln!("ERROR --abuse-kill-s / --overheat-kill-s with --life-cap need earned life (--life-earn E > 0); drop --life-cap for a fixed-life run");
+        crate::batch::exit(2);
     }
     ctx.brain.linear_wave = research_linear;
     ctx.brain.silence_channels = silence_channels;
@@ -7786,6 +7824,8 @@ pub(crate) fn run(argv: Vec<String>) {
             .map(|i| world.get_track_progress(states[i].phys.pos[0], states[i].phys.pos[2]))
             .collect();
         let mut pos_prev: Vec<[f32; 3]> = states.iter().map(|s| pos_of(&s.phys)).collect();
+        // junto7 round 2: damage at the tick each car died (`--score-intact`).
+        let mut death_dano: Vec<Option<f32>> = vec![None; n_seres];
         // `--piece-stats` (#292): per piece type of this generation's training track.
         let mut piece_stats: Option<piece_stats::PieceStats> = if piece_stats_on {
             match piece_table_for(seed_gen, &world) {
@@ -8824,6 +8864,7 @@ pub(crate) fn run(argv: Vec<String>) {
                 }
                 pos_prev[i] = p1;
             }
+            note_death_damage(&states[..n_seres], &mut death_dano);
             dyn_holes_tick(&mut ctx, &mut world, &states, &prog_acum, n_seres, tick_i + 1, width_for(world_seed_atual, track_width)); // junto-fix G2
 
             if let Some(ecology) = ecology.as_mut() {
@@ -9582,8 +9623,8 @@ pub(crate) fn run(argv: Vec<String>) {
                         gen_abuse_deaths.1 += train_abuse_deaths.1;
                         let mut f = fitness[..n_seres].to_vec();
                         if score_intact {
-                            for (x, st) in f.iter_mut().zip(&states) {
-                                *x *= (1.0 - f64::from(st.dano)).max(0.0);
+                            for ((x, st), dd) in f.iter_mut().zip(&states).zip(&death_dano) {
+                                *x *= (1.0 - f64::from(dd.unwrap_or(st.dano))).max(0.0);
                             }
                         }
                         let laps: Vec<f64> = f.iter().map(|x| x / lap_dist).collect();

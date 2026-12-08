@@ -1,14 +1,20 @@
 //! junto7 (owner, literal, 12-08): "SE ESTÁ ACELERANDO E FREIANDO E O MOTOR ESTÁ SUPERQUENTE, A
 //! VIDA DEVE CAIR MUITO RAPIDO ASSIM SE FICAR 5 SEGUNDOS NISSO O CARRO JÁ TEM QUE MORRER".
 //!
-//! `--abuse-kill-s S` (opt-in): a tick in the ABUSE state (applied throttle |thr| > 0.1 AND
-//! applied brake > 0.1 AND engine above its derate temperature, 105 C) drains
-//! `life_capacity / (S * 64)` of life AND lowers the life ceiling by the same amount for the
-//! rest of the pass, so S seconds accumulated in that state kill the car whatever it earns in
-//! between (with `--life-earn` life can be refilled; the ceiling cannot). Death cause `abuse`.
+//! `--abuse-kill-s S` (opt-in). A tick is in the ABUSE state when the brain ASKS for both
+//! pedals (commanded |throttle| > 0.1 AND commanded brake > 0.1: the command after the head,
+//! before the actuator lag) AND both are APPLIED (> 0.1) AND the engine is above its derate
+//! temperature (105 C). A clean switch from throttle to brake never asks for both, so the
+//! actuator lag of that switch costs nothing (round 2, review finding 2).
 //!
-//! `--overheat-kill-s S` (lead SUGGESTION, opt-in, independent): a tick with the engine at or
-//! above 140 C, whatever the pedals, does the same with its own S. Death cause `overheat`.
+//! The abuse counter rises one tick per abuse tick and, outside the state, decays one tick per
+//! tick (forgiveness: "5 seconds in it" means sustained). Each abuse tick drains
+//! `life_capacity / (S * 64)` of life (never refunded), and the life ceiling is
+//! `capacity * (1 - counter / (S * 64))`: it follows the counter, so it comes back as the
+//! counter decays. When the counter reaches `S * 64` the car dies (cause `abuse`).
+//!
+//! `--overheat-kill-s S` (lead SUGGESTION, opt-in, independent): engine at or above 140 C,
+//! whatever the pedals, same counter rule with its own S. Death cause `overheat`.
 //!
 //! Nothing automatic acts on the car: the commands stay the brain's; the consequence is a
 //! life cost, and life is sensed (ch67 = life / capacity), as are the pedals it applied and
@@ -16,17 +22,17 @@
 //!
 //! Host arithmetic at the start of `Context::tick_body`, right after the idle clocks, on the
 //! state every path committed at the end of the previous tick (`states[i].phys`: applied
-//! throttle, applied brake, engine temperature) and on the life every path uploads to the
-//! GPU: the GPU-chain path, the fused path and the two-submission path see the same life.
+//! pedals, engine temperature; `Context::abuse_cmd`: the command of that tick) and on the life
+//! every path uploads to the GPU: GPU-chain, fused and two-submission paths see the same life.
 
 use std::sync::atomic::Ordering;
 
-/// Seconds of accumulated abuse that kill (0 = off).
+/// Seconds of sustained abuse that kill (0 = off).
 pub static ABUSE_KILL_S: crate::statics::AtomicF32 = crate::statics::AtomicF32::new();
-/// Seconds of accumulated overheat that kill (0 = off).
+/// Seconds of sustained overheat that kill (0 = off).
 pub static OVERHEAT_KILL_S: crate::statics::AtomicF32 = crate::statics::AtomicF32::new();
 
-/// Pedal thresholds of the abuse state (applied values).
+/// Pedal thresholds of the abuse state (commanded and applied values).
 pub const PEDAL_ON: f32 = 0.1;
 /// Engine derate temperature (physics `engine_temp > 105.0` starts the thermal derate).
 pub const DERATE_C: f32 = 105.0;
@@ -47,8 +53,13 @@ pub fn window(s: f32) -> u32 {
     ((s * 64.0).round() as u32).max(1)
 }
 
-pub fn is_abuse(throttle: f32, brake: f32, engine_c: f32) -> bool {
-    throttle.abs() > PEDAL_ON && brake > PEDAL_ON && engine_c > DERATE_C
+/// `cmd` = commanded (throttle, brake), `app` = applied (throttle, brake).
+pub fn is_abuse(cmd: [f32; 2], app: [f32; 2], engine_c: f32) -> bool {
+    cmd[0].abs() > PEDAL_ON
+        && cmd[1] > PEDAL_ON
+        && app[0].abs() > PEDAL_ON
+        && app[1] > PEDAL_ON
+        && engine_c > DERATE_C
 }
 pub fn is_overheat(engine_c: f32) -> bool {
     engine_c >= OVERHEAT_C
@@ -61,12 +72,14 @@ pub const CAUSE_OVERHEAT: &str = "overheat";
 /// One car's account for one pass.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AbuseClock {
-    /// Ticks spent in the abuse state while alive.
+    /// Current (decaying) abuse counter, ticks.
+    pub abuse_counter: u32,
+    /// Current (decaying) overheat counter, ticks.
+    pub overheat_counter: u32,
+    /// Total ticks spent in the abuse state while alive (report only).
     pub abuse_ticks: u32,
-    /// Ticks spent at/above `OVERHEAT_C` while alive.
+    /// Total ticks at/above `OVERHEAT_C` while alive (report only).
     pub overheat_ticks: u32,
-    /// Life ceiling lost so far (life ticks).
-    pub ceiling_loss: f64,
     /// Death cause, when this clock killed the car.
     pub cause: Option<&'static str>,
     /// Tick index at which it killed the car.
@@ -74,14 +87,14 @@ pub struct AbuseClock {
 }
 
 impl AbuseClock {
-    /// One tick of a live car: `capacity` is the nominal life capacity (`life_cap()`),
-    /// `(abuse_s, overheat_s)` the windows (0 = that rule off). Returns the cause when
-    /// this tick kills the car (life set to 0).
+    /// One tick: `capacity` is the nominal life capacity (`life_cap()`), `(abuse_s,
+    /// overheat_s)` the windows (0 = that rule off). Returns the cause when this tick kills the
+    /// car (life set to 0).
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
-        throttle: f32,
-        brake: f32,
+        cmd: [f32; 2],
+        app: [f32; 2],
         engine_c: f32,
         capacity: f64,
         abuse_s: f32,
@@ -89,37 +102,61 @@ impl AbuseClock {
         life: &mut f64,
         tick: usize,
     ) -> Option<&'static str> {
-        if self.cause.is_some() || !(*life > 0.0) {
+        if self.cause.is_some() {
+            if *life > 0.0 {
+                // review finding 5: a car alive again in this slot (ecology rebirth) is a new
+                // car with a fresh account.
+                *self = AbuseClock::default();
+            } else {
+                return None;
+            }
+        }
+        if !(*life > 0.0) {
             return None;
         }
         let cap = capacity.max(1.0);
         let mut killed = None;
-        if abuse_s > 0.0 && is_abuse(throttle, brake, engine_c) {
+        let mut ceiling = cap;
+        if abuse_s > 0.0 {
             let w = window(abuse_s);
-            let d = cap / f64::from(w);
-            self.abuse_ticks += 1;
-            *life -= d;
-            self.ceiling_loss += d;
-            if self.abuse_ticks >= w {
-                killed = Some(CAUSE_ABUSE);
+            if is_abuse(cmd, app, engine_c) {
+                self.abuse_counter += 1;
+                self.abuse_ticks += 1;
+                *life -= cap / f64::from(w);
+                if self.abuse_counter >= w {
+                    killed = Some(CAUSE_ABUSE);
+                }
+            } else {
+                self.abuse_counter = self.abuse_counter.saturating_sub(1);
             }
+            ceiling -= cap * f64::from(self.abuse_counter) / f64::from(w);
         }
-        if overheat_s > 0.0 && is_overheat(engine_c) {
+        if overheat_s > 0.0 {
             let w = window(overheat_s);
-            let d = cap / f64::from(w);
-            self.overheat_ticks += 1;
-            *life -= d;
-            self.ceiling_loss += d;
-            if killed.is_none() && self.overheat_ticks >= w {
-                killed = Some(CAUSE_OVERHEAT);
+            if is_overheat(engine_c) {
+                self.overheat_counter += 1;
+                self.overheat_ticks += 1;
+                *life -= cap / f64::from(w);
+                if killed.is_none() && self.overheat_counter >= w {
+                    killed = Some(CAUSE_OVERHEAT);
+                }
+            } else {
+                self.overheat_counter = self.overheat_counter.saturating_sub(1);
             }
+            ceiling -= cap * f64::from(self.overheat_counter) / f64::from(w);
         }
-        if self.ceiling_loss > 0.0 {
-            *life = life.min(cap - self.ceiling_loss);
+        if ceiling < cap {
+            *life = life.min(ceiling);
         }
-        if killed.is_none() && !(*life > 0.0) && self.ceiling_loss > 0.0 {
-            // the drain of this tick emptied it
-            killed = Some(if abuse_s > 0.0 && is_abuse(throttle, brake, engine_c) { CAUSE_ABUSE } else { CAUSE_OVERHEAT });
+        if killed.is_none() && !(*life > 0.0) {
+            // the drain or the ceiling of this tick emptied it
+            killed = Some(if self.abuse_counter > 0 && abuse_s > 0.0 && is_abuse(cmd, app, engine_c) {
+                CAUSE_ABUSE
+            } else if self.overheat_counter > 0 {
+                CAUSE_OVERHEAT
+            } else {
+                CAUSE_ABUSE
+            });
         }
         if killed.is_some() {
             *life = 0.0;
@@ -154,20 +191,20 @@ pub fn pass_line(kind: &str, track: u64, clocks: &[AbuseClock]) -> String {
 mod tests {
     use super::*;
 
+    const BOTH: ([f32; 2], [f32; 2]) = ([1.0, 0.5], [1.0, 0.5]);
+
     #[test]
-    fn five_seconds_of_abuse_kill_a_full_life() {
+    fn sustained_abuse_kills_within_the_window() {
         let mut c = AbuseClock::default();
         let mut life = 20_000.0;
         let mut died = None;
         for t in 0..1000 {
             life -= 1.0; // the ordinary life tick
-            if c.step(1.0, 0.5, 150.0, 20_000.0, 5.0, 0.0, &mut life, t).is_some() {
+            if c.step(BOTH.0, BOTH.1, 150.0, 20_000.0, 5.0, 0.0, &mut life, t).is_some() {
                 died = Some(t);
                 break;
             }
         }
-        // 320 ticks of drain of 62.5 plus 1/tick: dies when life reaches 0 (tick ~316) or
-        // at the 320th abuse tick at the latest.
         let d = died.expect("must die");
         assert!(d <= 319, "{d}");
         assert_eq!(c.cause, Some(CAUSE_ABUSE));
@@ -181,7 +218,7 @@ mod tests {
         let mut died = None;
         for t in 0..10_000 {
             life = (life + 50.0).min(640.0); // earns far more than the drain
-            if c.step(-0.8, 0.2, 110.0, 640.0, 5.0, 0.0, &mut life, t).is_some() {
+            if c.step([-0.8, 0.2], [-0.8, 0.2], 110.0, 640.0, 5.0, 0.0, &mut life, t).is_some() {
                 died = Some(t);
                 break;
             }
@@ -190,13 +227,57 @@ mod tests {
     }
 
     #[test]
+    fn a_clean_switch_is_not_abuse_even_with_the_actuator_lag() {
+        // full throttle -> full brake under --honest-car rates (5/s throttle down, 6.67/s
+        // brake up): the applied pedals overlap for ~11 ticks, the command never asks both.
+        let mut c = AbuseClock::default();
+        let mut life = 1000.0;
+        let (mut thr, mut brk) = (1.0f32, 0.0f32);
+        let (st, sb) = (5.0f32 / 64.0, 6.67f32 / 64.0);
+        let mut overlap = 0;
+        for t in 0..200 {
+            let cmd = [0.0, 1.0];
+            thr = (thr - st).max(0.0);
+            brk = (brk + sb).min(1.0);
+            overlap += u32::from(thr > 0.1 && brk > 0.1);
+            assert!(c.step(cmd, [thr, brk], 130.0, 1000.0, 5.0, 0.0, &mut life, t).is_none());
+        }
+        assert!(overlap >= 10, "{overlap}");
+        assert_eq!(c.abuse_ticks, 0);
+        assert_eq!(life, 1000.0);
+    }
+
+    #[test]
+    fn the_counter_forgives_and_the_ceiling_comes_back() {
+        let mut c = AbuseClock::default();
+        let mut life = 640.0;
+        // 4 s of abuse, 10 s clean, 4 s of abuse again: never 5 s sustained -> alive.
+        for t in 0..256 {
+            assert!(c.step(BOTH.0, BOTH.1, 150.0, 640.0, 5.0, 0.0, &mut life, t).is_none());
+        }
+        assert_eq!(c.abuse_counter, 256);
+        let drained = 640.0 - life;
+        assert!((drained - 512.0).abs() < 1e-9, "{drained}");
+        for t in 0..640 {
+            life = (life + 2.0).min(640.0);
+            assert!(c.step([1.0, 0.0], [1.0, 0.0], 150.0, 640.0, 5.0, 0.0, &mut life, t).is_none());
+        }
+        assert_eq!(c.abuse_counter, 0);
+        assert_eq!(life, 640.0, "ceiling back, life re-earned");
+        for t in 0..256 {
+            assert!(c.step(BOTH.0, BOTH.1, 150.0, 640.0, 5.0, 0.0, &mut life, t).is_none());
+        }
+        assert!(life > 0.0);
+    }
+
+    #[test]
     fn one_pedal_or_cool_engine_costs_nothing() {
         let mut c = AbuseClock::default();
         let mut life = 1000.0;
         for t in 0..5000 {
-            assert!(c.step(1.0, 0.0, 150.0, 1000.0, 5.0, 0.0, &mut life, t).is_none());
-            assert!(c.step(1.0, 0.5, 105.0, 1000.0, 5.0, 0.0, &mut life, t).is_none());
-            assert!(c.step(0.05, 0.9, 150.0, 1000.0, 5.0, 0.0, &mut life, t).is_none());
+            assert!(c.step([1.0, 0.0], [1.0, 0.0], 150.0, 1000.0, 5.0, 0.0, &mut life, t).is_none());
+            assert!(c.step(BOTH.0, BOTH.1, 105.0, 1000.0, 5.0, 0.0, &mut life, t).is_none());
+            assert!(c.step([0.05, 0.9], [0.05, 0.9], 150.0, 1000.0, 5.0, 0.0, &mut life, t).is_none());
         }
         assert_eq!(life, 1000.0);
         assert_eq!(c.abuse_ticks, 0);
@@ -208,12 +289,24 @@ mod tests {
         let mut life = 5000.0;
         let mut died = None;
         for t in 0..10_000 {
-            if c.step(0.0, 0.0, 140.0, 5000.0, 0.0, 10.0, &mut life, t).is_some() {
+            if c.step([0.0, 0.0], [0.0, 0.0], 140.0, 5000.0, 0.0, 10.0, &mut life, t).is_some() {
                 died = Some(t);
                 break;
             }
         }
         assert_eq!(died, Some(639));
         assert_eq!(c.cause, Some(CAUSE_OVERHEAT));
+    }
+
+    #[test]
+    fn a_reborn_car_gets_a_fresh_account() {
+        let mut c = AbuseClock::default();
+        let mut life = 100.0;
+        while c.step(BOTH.0, BOTH.1, 150.0, 100.0, 1.0, 0.0, &mut life, 0).is_none() {}
+        assert_eq!(c.cause, Some(CAUSE_ABUSE));
+        let mut reborn = 100.0;
+        assert!(c.step([1.0, 0.0], [1.0, 0.0], 90.0, 100.0, 1.0, 0.0, &mut reborn, 1).is_none());
+        assert_eq!(c.cause, None);
+        assert_eq!(c.abuse_ticks, 0);
     }
 }

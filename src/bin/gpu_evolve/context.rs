@@ -159,6 +159,9 @@ pub struct GpuCtx {
     pub noprog_retired_total: u64,
     /// junto7 `--abuse-kill-s` / `--overheat-kill-s`: one account per car of the current pass.
     pub abuse: Vec<crate::abuse::AbuseClock>,
+    /// junto7 round 2: commanded (throttle, brake) of the last tick (after the head, before the
+    /// actuator lag); empty = not recorded this tick (the applied pedals are the command).
+    pub abuse_cmd: Vec<[f32; 2]>,
     /// junto-fix #317 T2: kind and track seed of the current evaluation pass, and the ticks
     /// simulated by every pass (written to gputick.meta.json when T1/T2 are on).
     pub pass_label: (&'static str, u64),
@@ -899,6 +902,7 @@ impl GpuCtx {
             noprog: Vec::new(),
             noprog_retired_total: 0,
             abuse: Vec::new(),
+            abuse_cmd: Vec::new(),
             pass_label: ("train", 0),
             pass_ticks: Vec::new(),
             dyn_holes: None,
@@ -1415,6 +1419,10 @@ impl GpuCtx {
         let outs: &[PhysicsOutputGpu] = bytemuck::cast_slice(&words[..w(o_dig)]);
         let digest: &[f32] = bytemuck::cast_slice(&words[w(o_dig)..w(o_out)]);
         let race: &[RaceOut] = bytemuck::cast_slice(&words[w(o_out)..w(o_slow)]);
+        if crate::abuse::on() {
+            // junto7 round 2: the command of this tick, for the abuse rule of the next one.
+            self.abuse_cmd = race[..n].iter().map(|r| [r.cmd_thr, r.cmd_brake]).collect();
+        }
         let slow_raw: &[f32] = bytemuck::cast_slice(&words[w(o_slow)..w(o_state)]);
         let life_bits: Vec<u32> = (0..n).map(|i| words[w(o_state) + i * 8 + 5]).collect();
         let body_out: Vec<universe::gpu::race_action::BodyOut> =
@@ -2355,12 +2363,16 @@ impl GpuCtx {
                 crate::abuse::ABUSE_KILL_S.load(Ordering::Relaxed),
                 crate::abuse::OVERHEAT_KILL_S.load(Ordering::Relaxed),
             );
+            let use_cmd = self.abuse_cmd.len() == n && crate::honest_car::actuators_on();
             for i in 0..n {
                 let p = &states[i].phys;
-                let (thr, brk, temp) = (p.throttle, p.brake_cmd, p.engine_temp);
-                self.abuse[i].step(thr, brk, temp, cap, sa, so, &mut states[i].life_left, tick_idx);
+                let app = [p.throttle, p.brake_cmd];
+                // without actuators the command reaches the physics unchanged
+                let cmd = if use_cmd { self.abuse_cmd[i] } else { app };
+                self.abuse[i].step(cmd, app, p.engine_temp, cap, sa, so, &mut states[i].life_left, tick_idx);
             }
         }
+        self.abuse_cmd.clear();
         // gputick S3: one submission + one readback when nothing on the host needs the
         // command between the brain and the physics (see `fused_tick_eligible`).
         // Subnormal guard (review L2): the GPU may flush f32 subnormals to zero while the
@@ -4765,6 +4777,9 @@ impl GpuCtx {
             diagnostic_sample.then(|| self.driving_diagnostics.as_ref().unwrap().selected);
         let mut selected_motor_trace: Option<MotorTrace> = None;
         // MARCA-ORDEM-FISICA (lida pelo teste piloto_entra_antes_da_fisica)
+        // junto7 round 2: the command (after the head, before the actuators) per car, for the
+        // abuse rule of the next tick; a dead car commands (0, brake 1) like on the GPU.
+        let mut host_cmd: Vec<[f32; 2]> = vec![[0.0, 1.0]; n];
         let mut phys_states: Vec<PhysicsStateGpu> = (0..n)
             .map(|i| {
                 let mut s = states[i].phys;
@@ -5048,6 +5063,7 @@ impl GpuCtx {
                 // ── carro: one pedal axis and physical actuators (host reference of
                 // race_action.wgsl; the brain's command is the target) ───────────────
                 if crate::honest_car::actuators_on() {
+                    host_cmd[i] = [s.throttle, s.brake_cmd];
                     let p = &states[i].phys;
                     let single = crate::honest_car::single_pedal();
                     let (tt, tb) = if single {
@@ -5176,6 +5192,9 @@ impl GpuCtx {
                 s
             })
             .collect();
+        if crate::abuse::on() {
+            self.abuse_cmd = host_cmd;
+        }
 
         // ── LABORATÓRIO DE OBSERVAÇÃO (`--observar`) ──────────────────────────
         // Grava a cadeia neural COMPLETA do ser 0 neste tick, em f32 cru:
