@@ -40,6 +40,17 @@ pub fn life_gain_from_new_progress(
     delta * life_per_metre
 }
 
+/// junto9 (review finding 1): credits earned life, capped at `capacity`, ONLY to a car still
+/// alive after every cost of this tick. A death in this tick (a hole emptying the life, or any
+/// earlier cost) is final: `life_left <= 0` (or NaN) is left untouched. WGSL mirror:
+/// `race_body.wgsl` (life gain from new progress, same gate).
+pub fn credit_earned_life(life_left: &mut f64, earned: f64, capacity: f64) {
+    if !(*life_left > 0.0) {
+        return;
+    }
+    *life_left = (*life_left + earned).min(capacity);
+}
+
 /// Applies one recoverable hole injury and returns whether a new hit occurred.
 ///
 /// The cooldown represents a contact episode rather than charging every physics tick
@@ -98,6 +109,28 @@ mod tests {
         assert_eq!(life_gain_from_new_progress(10.0, &mut best, 12.0), 0.0);
         assert_eq!(life_gain_from_new_progress(10.5, &mut best, 12.0), 6.0);
         assert_eq!(best, 10.5);
+    }
+
+    #[test]
+    fn a_hole_death_is_final_even_with_new_progress_in_the_same_tick() {
+        // life below one hole cost (1/3 of 640 = 213.3): the hole empties it, then the same
+        // tick beats the frontier by 2 m at 16 life/m. The earned 32 must not revive it.
+        let mut life = 100.0;
+        let mut cooldown = 0;
+        assert!(apply_hole_contact(&mut life, &mut cooldown, true, 640.0));
+        assert_eq!(life, 0.0);
+        let mut best = 10.0;
+        let earned = life_gain_from_new_progress(12.0, &mut best, 16.0);
+        assert_eq!(earned, 32.0);
+        credit_earned_life(&mut life, earned, 640.0);
+        assert_eq!(life, 0.0);
+        // alive: credited and capped as before
+        let mut alive = 630.0;
+        credit_earned_life(&mut alive, 32.0, 640.0);
+        assert_eq!(alive, 640.0);
+        let mut nan = f64::NAN;
+        credit_earned_life(&mut nan, 32.0, 640.0);
+        assert!(nan.is_nan());
     }
 
     #[test]

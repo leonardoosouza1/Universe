@@ -164,6 +164,9 @@ pub struct GpuCtx {
     /// junto7 round 2: commanded (throttle, brake) of the last tick (after the head, before the
     /// actuator lag); empty = not recorded this tick (the applied pedals are the command).
     pub abuse_cmd: Vec<[f32; 2]>,
+    /// junto9 (review finding 4): life capacity of the abuse ceiling in the current pass;
+    /// None = `life_cap()` (training and earned-life passes).
+    pub abuse_capacity: Option<f64>,
     /// junto-fix #317 T2: kind and track seed of the current evaluation pass, and the ticks
     /// simulated by every pass (written to gputick.meta.json when T1/T2 are on).
     pub pass_label: (&'static str, u64),
@@ -906,6 +909,7 @@ impl GpuCtx {
             noprog_retired_total: 0,
             abuse: Vec::new(),
             abuse_cmd: Vec::new(),
+            abuse_capacity: None,
             pass_label: ("train", 0),
             pass_ticks: Vec::new(),
             dyn_holes: None,
@@ -2366,7 +2370,7 @@ impl GpuCtx {
             if tick_idx == 0 || self.abuse.len() != n {
                 self.abuse = vec![crate::abuse::AbuseClock::default(); n];
             }
-            let cap = life_cap().max(1) as f64;
+            let cap = self.abuse_capacity.unwrap_or_else(|| life_cap().max(1) as f64);
             let (sa, so) = (
                 crate::abuse::ABUSE_KILL_S.load(Ordering::Relaxed),
                 crate::abuse::OVERHEAT_KILL_S.load(Ordering::Relaxed),

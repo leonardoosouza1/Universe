@@ -681,7 +681,9 @@ fn race_post(@builtin(global_invocation_id) gid: vec3<u32>) {
             f64s[fb + 4u] = best;
             var cap_eff = f64s[2];
             if (cap_mode) { cap_eff = rmax64(cap_eff - cap_loss, 0.0lf); }
-            life = rmin64(life + nf64(earned), cap_eff);
+            // junto9 (review finding 1): a death in this tick (hole) is final; earned life is
+            // credited only to a car still alive (`survival::credit_earned_life`).
+            if (life > 0.0lf) { life = rmin64(life + nf64(earned), cap_eff); }
         }
     }
     if (numeric_edge) { flags = flags | BODY_EDGE; }

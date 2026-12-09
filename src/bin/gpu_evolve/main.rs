@@ -616,6 +616,10 @@ fn evaluate_on_world(
         }
     };
     let earned_life = rules.earned_life && LIFE_EARN.load(Ordering::Relaxed) > 0.0;
+    // junto9 (review finding 4): the abuse/overheat ceiling of this pass uses the life
+    // capacity in force in it: `n_ticks` when the pass runs on full fixed life (held-out
+    // legacy / own-tank), the earned-life cap otherwise. Restored after the tick loop.
+    ctx.abuse_capacity = if earned_life { None } else { Some(n_ticks.max(1) as f64) };
     let held_out_start = if same_start && !organism_taxi {
         Some(canonical_start(&world_ho).unwrap_or_else(|error| {
             panic!("invalid held-out canonical start: {error}");
@@ -853,8 +857,8 @@ fn evaluate_on_world(
                         &mut life_progress_max[i],
                         LIFE_EARN.load(Ordering::Relaxed) as f64,
                     );
-                    states[i].life_left = (states[i].life_left + earned)
-                        .min(crate::honest_car::effective_capacity(life_cap() as f64, states[i].life_cap_loss));
+                    let cap_eff = crate::honest_car::effective_capacity(life_cap() as f64, states[i].life_cap_loss);
+                    survival::credit_earned_life(&mut states[i].life_left, earned, cap_eff);
                 }
             }
             pos_prev[i] = p1;
@@ -877,6 +881,7 @@ fn evaluate_on_world(
         println!("  [ticks] pass {} track {} simulated {ticks_simulated}/{n_ticks}", ctx.pass_label.0, ctx.pass_label.1);
         ctx.pass_ticks.push(serde_json::json!({"kind": ctx.pass_label.0, "track": ctx.pass_label.1, "simulated": ticks_simulated, "horizon": n_ticks}));
     }
+    ctx.abuse_capacity = None;
     // junto7: abuse / overheat deaths of this pass (abuse.rs).
     let abuse_deaths = if crate::abuse::on() {
         println!("  {}", crate::abuse::pass_line(ctx.pass_label.0, ctx.pass_label.1, &ctx.abuse));
@@ -5886,6 +5891,18 @@ pub(crate) fn run(argv: Vec<String>) {
             hc::pedal_sense_on(),
             if hc::single_pedal() { "ONE signed pedal on output row 0 (+ throttle, - brake), output row 2 not read" } else { "two pedals (rows 0 and 2)" }
         );
+        // junto9 (review finding 3, not changed): state the impact cost scale in the log.
+        if hc::IMPACT_LIFE_COST.load(Ordering::Relaxed) > 0.0 {
+            let r = hc::IMPACT_REF_TICKS.load(Ordering::Relaxed);
+            println!(
+                "  [impact] cost {} ticks/kJ x scale {} = {} life/kJ (scale = life_cap {} / reference {}; the reference is --ticks, so runs at a different --ticks are not comparable)",
+                hc::IMPACT_LIFE_COST.load(Ordering::Relaxed),
+                if r > 0 { format!("{}", life_cap().max(1) as f64 / r as f64) } else { "1 (absolute)".to_string() },
+                hc::impact_life_per_j() * 1000.0,
+                life_cap(),
+                if r > 0 { r.to_string() } else { "none".to_string() }
+            );
+        }
     }
     if crate::idle::IDLE_MIN_SET.load(Ordering::Relaxed) && !crate::idle::idle_on() && !crate::idle::noprog_on() {
         eprintln!("[ERROR] --idle-min-progress needs --idle-timeout");
@@ -8803,12 +8820,15 @@ pub(crate) fn run(argv: Vec<String>) {
                         if !organism_taxi && fantasma_on {
                             let v = fantasma_atual
                                 .vantagem(checkpoint[i] % N_CHECKPOINTS.max(1), tick_i as u32);
-                            states[i].life_left = (states[i].life_left
-                                + fantasma_atual.bonus_vida(v) as f64)
-                                .min(crate::honest_car::effective_capacity(
-                                    life_cap() as f64,
-                                    states[i].life_cap_loss,
-                                ));
+                            let cap_eff = crate::honest_car::effective_capacity(
+                                life_cap() as f64,
+                                states[i].life_cap_loss,
+                            );
+                            survival::credit_earned_life(
+                                &mut states[i].life_left,
+                                fantasma_atual.bonus_vida(v) as f64,
+                                cap_eff,
+                            );
                         }
                         // REABASTECE A CADA SETOR, não só ao fechar volta.
                         //
@@ -8859,8 +8879,8 @@ pub(crate) fn run(argv: Vec<String>) {
                             ganho as f64,
                         );
                         // The cap prevents one fast straight from buying unlimited future.
-                        states[i].life_left = (states[i].life_left + earned)
-                        .min(crate::honest_car::effective_capacity(life_cap() as f64, states[i].life_cap_loss));
+                        let cap_eff = crate::honest_car::effective_capacity(life_cap() as f64, states[i].life_cap_loss);
+                        survival::credit_earned_life(&mut states[i].life_left, earned, cap_eff);
                     }
                 } else if let Some(ps) = piece_stats.as_mut() {
                     // life ran out (this tick or earlier): counted once, where it was
@@ -11437,7 +11457,7 @@ fn shadow_chain(
     let ganho = LIFE_EARN.load(Ordering::Relaxed);
     if ganho > 0.0 {
         let earned = survival::life_gain_from_new_progress(pa, &mut best2, ganho as f64);
-        life = (life + earned).min(crate::honest_car::effective_capacity(life_cap() as f64, cap_loss));
+        survival::credit_earned_life(&mut life, earned, crate::honest_car::effective_capacity(life_cap() as f64, cap_loss));
     }
     if crate::honest_car::no_life_regen() {
         shadow_eq(tick, i, "cap_loss", c.cap_loss[i].to_bits(), cap_loss.to_bits());
